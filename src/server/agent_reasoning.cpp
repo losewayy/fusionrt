@@ -38,9 +38,14 @@ struct Profile {
 std::string_view instruction(std::string_view tmpl, std::string_view prefix) {
     const auto pos = tmpl.find(prefix);
     if (pos == tmpl.npos || !pos || (tmpl[pos - 1] != '\'' && tmpl[pos - 1] != '"')) return {};
-    const auto end = tmpl.find(tmpl[pos - 1], pos);
-    if (end == tmpl.npos) return {};
-    return tmpl.substr(pos, end - pos);
+    const char quote = tmpl[pos - 1];
+    size_t i = pos;
+    while (i < tmpl.size()) {
+        if (tmpl[i] == '\\' && i + 1 < tmpl.size()) { i += 2; continue; }
+        if (tmpl[i] == quote) return tmpl.substr(pos, i - pos);
+        ++i;
+    }
+    return {};
 }
 
 Profile profile(const BpeTokenizer& tokenizer) {
@@ -222,11 +227,16 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
     } else if (arch == "minimax_m2") {
         set_preset(1.0f, 0.95f, 40, 0.0f, 0.0f, 1.0f);
     } else if (arch == "mimo_v2_flash") {
-        set_preset(thinking ? 1.0f : 0.8f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+        set_preset(0.8f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "seed_oss") {
+        set_preset(1.1f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "ernie4_5_moe") {
+        set_preset(0.8f, 0.8f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "smollm3" || arch == "olmo2" || arch == "olmo3") {
+        set_preset(0.6f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "llama" || arch == "llama4") {
         set_preset(0.6f, 0.9f, 0, 0.0f, 0.0f, 1.0f);
-    } else if (arch == "mistral" || arch == "phi3" || arch == "olmo2" || arch == "olmo3" ||
-               arch == "smollm3" || arch == "seed_oss" || arch == "ernie4_5_moe") {
+    } else if (arch == "mistral" || arch == "phi3") {
         set_preset(0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "glm4" || arch == "glm4_moe" || arch == "glm4_moe_lite" || arch == "glm_moe_dsa") {
         set_preset(thinking ? 1.0f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
@@ -252,6 +262,13 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         if (model.presence_penalty) resolved.presence_penalty = model.presence_penalty;
         if (model.repeat_penalty) resolved.repeat_penalty = model.repeat_penalty;
         if (model.repeat_last_n) resolved.repeat_last_n = model.repeat_last_n;
+        if (!has_preset && !is_synthetic_arch(arch)) {
+            if (!resolved.top_p) resolved.top_p = 0.95f;
+            if (!resolved.top_k) resolved.top_k = 40;
+            if (!resolved.min_p) resolved.min_p = thinking ? 0.0f : 0.05f;
+            if (!resolved.presence_penalty) resolved.presence_penalty = 0.0f;
+            if (!resolved.repeat_penalty) resolved.repeat_penalty = 1.0f;
+        }
         if (!resolved.temperature && (!is_synthetic_arch(arch) || model.top_p || model.top_k || model.min_p ||
                                       (model.do_sample.has_value() && *model.do_sample))) {
             // Partial metadata on an unknown model (e.g. top_p or do_sample=true without temperature):

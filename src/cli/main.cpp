@@ -96,6 +96,7 @@ void print_usage(std::string_view command = {}) {
         << sampling << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--dashboard-port N] (extra read-only loopback port for the bundled dashboard)\n"
+        << "  [--max-identical-token-run N] (abort identical-token loop after N tokens; 0 disables, default 256)\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
@@ -648,11 +649,23 @@ std::vector<Image> load_images(const std::vector<std::string>& paths) {
 }
 
 std::string format_run_prompt(std::string prompt, const BpeTokenizer& tok, bool chatml,
-                              size_t images, std::string_view architecture) {
+                              size_t images, std::string_view architecture,
+                              const ServeBehaviorDefaults& behavior = {}) {
     if (images && prompt.find(image_placeholder) == std::string::npos) {
         std::string prefix;
         for (size_t i = 0; i < images; ++i) prefix += image_placeholder;
         prompt.insert(0, prefix);
+    }
+    const bool explicit_chat_override =
+        tok.chat_template_source() == ChatTemplateSource::cli_file ||
+        tok.chat_template_source() == ChatTemplateSource::cli_override;
+    const bool explicit_reasoning =
+        !behavior.reasoning_effort.empty() || behavior.enable_thinking.has_value();
+    if (explicit_chat_override || explicit_reasoning ||
+        (chatml && tok.chat_format() == ChatFormat::jinja)) {
+        agent::AgentRequest req;
+        req.messages.push_back({agent::Role::user, {prompt}});
+        return agent::render_prompt(req, tok, {}, &behavior).text;
     }
     if (images && architecture == "gemma4" && !prompt.starts_with("<|turn>"))
         return tok.format_chat_messages({{"user", prompt}});
@@ -755,17 +768,19 @@ int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq
 
 int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tok,
                      const std::string& system, const SamplingParams& sampling,
-                     int steps, bool use_fused, std::optional<bool> graph, bool stop_on_eos) {
-    std::vector<ChatMessage> messages;
-    if (!system.empty()) messages.push_back({"system", system});
+                     int steps, bool use_fused, std::optional<bool> graph, bool stop_on_eos,
+                     const ServeBehaviorDefaults& behavior = {}) {
+    agent::AgentRequest req;
+    if (!system.empty()) req.messages.push_back({agent::Role::system, {system}});
     std::cout << "fusionrt interactive chat (type 'exit' to quit)\n> " << std::flush;
     for (std::string line; std::getline(std::cin, line);) {
         if (line == "exit" || line == "quit") break;
-        messages.push_back({"user", line});
-        auto prompt = tok.encode(tok.format_chat_messages(messages));
+        req.messages.push_back({agent::Role::user, {line}});
+        const auto rendered = agent::render_prompt(req, tok, {}, &behavior);
+        auto prompt = tok.encode(rendered.text, true);
         const int context = model.config().dense.max_seq_len;
         if (prompt.size() >= static_cast<size_t>(context)) {
-            messages.pop_back();
+            req.messages.pop_back();
             std::cerr << prompt_context_error(prompt.size(), context).what() << ". Start a new chat or use --max-seq.\n";
             std::cout << "> " << std::flush;
             continue;
@@ -789,7 +804,7 @@ int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& t
         model.generate_cuda(ctx, prompt, steps, use_fused, graph.value_or(model.recommended_cuda_graph()),
                             nullptr, false, 0, -1, options);
         emit(utf8.finish());
-        messages.push_back({"assistant", std::move(answer)});
+        req.messages.push_back({agent::Role::assistant, {std::move(answer)}});
         std::cout << "\n> " << std::flush;
     }
     std::cout << '\n';
@@ -956,6 +971,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
         else if (cmd == "serve" && arg == "--idle-sleep") idle_sleep = parse_nonnegative_seconds(arg, value);
         else if (cmd == "serve" && arg == "--idle-unload") idle_unload = parse_nonnegative_seconds(arg, value);
+        else if (cmd == "serve" && arg == "--max-identical-token-run") {
+            behavior_defaults.max_identical_token_run = parse_integer(arg, value);
+            if (behavior_defaults.max_identical_token_run < 0)
+                throw std::invalid_argument("Expected --max-identical-token-run >= 0");
+        }
         else if (cmd == "chat" && arg == "--system") system = value;
         else if (cmd == "chat" && arg == "--max-tokens") steps = parse_integer(arg, value);
         else if ((cmd == "chat" || cmd == "serve") && arg == "--chat-template") chat_template_name = value;
@@ -1290,7 +1310,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             sampling.temperature = 0.7f;
             sampling.top_p = 0.95f;
         }
-        return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true);
+        return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true, behavior_defaults);
     }
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
@@ -2275,7 +2295,7 @@ int cmd_run(int argc, char** argv) {
             load_tokenizer(tok, model_path);
             apply_chat_template_cli(tok, chat_template_name, chat_template_file);
             if (image_paths.empty() && !chat_mode) {
-                text_ids = tok.encode(format_run_prompt(prompt, tok, use_chatml, 0, {}), true);
+                text_ids = tok.encode(format_run_prompt(prompt, tok, use_chatml, 0, {}, cli_sampling_overrides), true);
                 auto requested = std::max(size_t{1}, text_ids.size()) + std::max(steps, warmup);
                 if (block_diffusion && std::max(steps, warmup) > 0) requested += BlockDiffusionConfig::max_block_size - 1;
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
@@ -2313,12 +2333,13 @@ int cmd_run(int argc, char** argv) {
             std::chrono::steady_clock::now() - load_start).count();
         if (chat_mode) {
             if (!model_path.empty()) apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, false);
-            return interactive_chat(ctx, model, tok, "", sampling, steps, use_fused, graph_option, stop_on_eos);
+            return interactive_chat(ctx, model, tok, "", sampling, steps, use_fused, graph_option, stop_on_eos,
+                                    cli_sampling_overrides);
         }
         if (!model_path.empty()) apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, !image_paths.empty());
 
         const auto final_prompt = format_run_prompt(prompt, tok, use_chatml, image_paths.size(),
-                                                    model.config().model_architecture);
+                                                    model.config().model_architecture, cli_sampling_overrides);
         VisionPrompt prepared;
         double vision_ms = 0;
         if (image_paths.empty()) prepared.tokens = text_ids.empty() ? tok.encode(final_prompt, true) : std::move(text_ids);
@@ -2531,7 +2552,10 @@ int cmd_run(int argc, char** argv) {
                       << ", backend=vulkan:" << vk_dev << ", type 'exit' to quit)\n> " << std::flush;
             while (std::getline(std::cin, line)) {
                 if (line == "exit" || line == "quit") break;
-                auto p_ids = tok.encode(tok.format_chat_messages({{"user", line}}), cur_pos == 0);
+                agent::AgentRequest turn_req;
+                turn_req.messages.push_back({agent::Role::user, {line}});
+                const auto rendered = agent::render_prompt(turn_req, tok, {}, &cli_sampling_overrides);
+                auto p_ids = tok.encode(rendered.text, cur_pos == 0);
                 options.sampling.prompt_tokens = p_ids.size();
                 GenerationStats st;
                 auto out_ids = model.generate_vulkan(ctx, p_ids, steps, &st, true, cur_pos, eos_stop, options);
@@ -2545,7 +2569,7 @@ int cmd_run(int argc, char** argv) {
         }
 
         const auto final_prompt = format_run_prompt(prompt, tok, use_chatml, image_paths.size(),
-                                                    model.config().model_architecture);
+                                                    model.config().model_architecture, cli_sampling_overrides);
         VulkanVisionPrompt prepared;
         std::unique_ptr<VulkanVisionEncoder> vision;
         if (!mmproj.empty())

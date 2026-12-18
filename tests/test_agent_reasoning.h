@@ -250,7 +250,11 @@ inline void test_native_reasoning() {
         check_family("gpt_oss", false, 1.0f, 1.0f, 0, "family_preset", "GPT-OSS preset");
         check_family("minimax_m2", true, 1.0f, 0.95f, 40, "family_preset", "MiniMax-M2 preset");
         check_family("mimo_v2_flash", false, 0.8f, 0.95f, 0, "family_preset", "MiMo-V2-Flash non-thinking preset");
-        check_family("mimo_v2_flash", true, 1.0f, 0.95f, 0, "family_preset", "MiMo-V2-Flash thinking preset");
+        check_family("mimo_v2_flash", true, 0.8f, 0.95f, 0, "family_preset", "MiMo-V2-Flash thinking preset");
+        check_family("seed_oss", false, 1.1f, 0.95f, 0, "family_preset", "Seed-OSS preset");
+        check_family("ernie4_5_moe", false, 0.8f, 0.8f, 0, "family_preset", "ERNIE-4.5 preset");
+        check_family("smollm3", false, 0.6f, 0.95f, 0, "family_preset", "SmolLM3 preset");
+        check_family("olmo3", false, 0.6f, 0.95f, 0, "family_preset", "OLMo3 preset");
         check_family("glm_moe_dsa", true, 1.0f, 0.95f, 0, "family_preset", "GLM-5 DSA thinking preset");
         check_family("kimi_linear", false, 1.0f, 0.95f, 0, "family_preset", "Kimi-Linear preset");
         check_family("llama4", false, 0.6f, 0.9f, 0, "family_preset", "Llama-4 preset");
@@ -260,23 +264,34 @@ inline void test_native_reasoning() {
         check_family("unknown_future_arch", false, 0.7f, 0.95f, 40, "fallback", "Unknown real arch non-greedy fallback");
         check_family("unknown_future_arch", true, 0.6f, 0.95f, 40, "fallback", "Unknown real arch thinking fallback");
 
-        // Partial sampling metadata on unknown arch (e.g. top_p only, or do_sample=true only) must not collapse to temp=0.
+        // Partial sampling metadata on unknown arch (e.g. top_p only, or do_sample=true only) must not collapse to temp=0
+        // and must fill unspecified sampling fields cleanly from the safe fallback.
         {
             ModelSamplingDefaults partial_top_p;
             partial_top_p.architecture = "unknown_future_arch";
             partial_top_p.top_p = 0.9f;
             SamplingParams ps;
             const auto pr = apply_sampling_defaults(ps, {}, {}, partial_top_p);
-            check(std::abs(ps.temperature - 0.7f) < 1e-4f && std::abs(ps.top_p - 0.9f) < 1e-4f && pr.source == "model_metadata",
-                  "Partial metadata (top_p without temperature) avoids silent greedy collapse");
+            check(std::abs(ps.temperature - 0.7f) < 1e-4f && std::abs(ps.top_p - 0.9f) < 1e-4f &&
+                  ps.top_k == 40 && std::abs(ps.min_p - 0.05f) < 1e-4f && pr.source == "model_metadata",
+                  "Partial metadata (top_p without temperature) avoids silent greedy collapse and fills unset defaults");
 
             ModelSamplingDefaults partial_dosample;
             partial_dosample.architecture = "unknown_future_arch";
             partial_dosample.do_sample = true;
             SamplingParams ds;
             apply_sampling_defaults(ds, {}, {}, partial_dosample);
-            check(std::abs(ds.temperature - 1.0f) < 1e-4f,
+            check(std::abs(ds.temperature - 1.0f) < 1e-4f && ds.top_k == 40,
                   "Partial metadata (do_sample=true without temperature) defaults temperature to 1.0");
+
+            // do_sample=true without temperature on a known family preserves the family preset temperature (not forced 1.0).
+            ModelSamplingDefaults llama_dosample;
+            llama_dosample.architecture = "llama";
+            llama_dosample.do_sample = true;
+            SamplingParams ls;
+            apply_sampling_defaults(ls, {}, {}, llama_dosample);
+            check(std::abs(ls.temperature - 0.6f) < 1e-4f,
+                  "do_sample=true without temperature preserves verified family preset temperature");
         }
 
         // Qwen3.8 preserves metadata in thinking mode (e.g. Bonsai min_p=0.05) and switches cleanly when thinking is off.
@@ -563,6 +578,37 @@ inline void test_native_reasoning() {
         check(g4_summary.at("tool_syntax").as_string() == "gemma4" &&
               g4_summary.at("sampling_defaults").as_object().at("top_k").as_int() == 64,
               "model_behavior_summary exposes Gemma4 native tool syntax and top_k=64");
+
+        // 8. Safety guards: Jinja deep nesting, string repetition bounds, Gemma4 deep nesting, and non-silent Jinja error.
+        {
+            std::string deep_expr;
+            for (int i = 0; i < 200; ++i) deep_expr += "(";
+            deep_expr += "1";
+            for (int i = 0; i < 200; ++i) deep_expr += ")";
+            bool threw_depth = false;
+            try { (void)render_jinja_template("{{ " + deep_expr + " }}", {}); }
+            catch (const JinjaError&) { threw_depth = true; }
+            check(threw_depth, "Jinja expression nesting guard prevents stack overflow");
+
+            check(render_jinja_template("{{ 3 * 'ab' }}", {}) == "ababab",
+                  "Jinja supports int * string repetition");
+            bool threw_rep = false;
+            try { (void)render_jinja_template("{{ 'abcdefgh' * 10000000 }}", {}); }
+            catch (const JinjaError&) { threw_rep = true; }
+            check(threw_rep, "Jinja string repetition rejects oversized output instead of silently clamping");
+
+            // Malformed deeply nested Gemma4 tool call does not overflow the stack.
+            std::string deep_g4 = "<|tool_call>call:get_weather";
+            for (int i = 0; i < 200; ++i) deep_g4 += "{a:";
+            for (int i = 0; i < 200; ++i) deep_g4 += "}";
+            deep_g4 += "<tool_call|>";
+            std::vector<ToolCall> nested_calls;
+            ToolParser nested_parser(g4_req, g4_prompt, [](std::string_view) {},
+                                     [&](ToolCall c) { nested_calls.push_back(std::move(c)); });
+            nested_parser.push(deep_g4);
+            nested_parser.finish();
+            check(nested_calls.empty(), "Gemma4 deep nesting guard safely rejects pathological tool call");
+        }
     }
 }
 

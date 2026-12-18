@@ -134,8 +134,10 @@ std::optional<JsonValue> parse_json(std::string_view raw) {
     return try_parse(repair_tool_json(raw));
 }
 
-void collect_schema_types(const JsonValue& schema, JsonArray& out) {
-    if (!schema.is_object()) return;
+constexpr int kMaxParseDepth = 128;
+
+void collect_schema_types(const JsonValue& schema, JsonArray& out, int depth = 0) {
+    if (depth >= kMaxParseDepth || !schema.is_object()) return;
     const auto& obj = schema.as_object();
     const auto& type = field(obj, "type");
     if (type.is_string()) out.push_back(type);
@@ -145,7 +147,7 @@ void collect_schema_types(const JsonValue& schema, JsonArray& out) {
     for (const char* key : {"anyOf", "oneOf"}) {
         const auto& u = field(obj, key);
         if (!u.is_array()) continue;
-        for (const auto& branch : u.as_array()) collect_schema_types(branch, out);
+        for (const auto& branch : u.as_array()) collect_schema_types(branch, out, depth + 1);
     }
 }
 
@@ -288,7 +290,8 @@ size_t partial_suffix(std::string_view s, std::string_view marker) {
     return 0;
 }
 
-std::string format_gemma4_value(const JsonValue& val, bool escape_keys) {
+std::string format_gemma4_value(const JsonValue& val, bool escape_keys, int depth = 0) {
+    if (depth >= kMaxParseDepth) throw std::invalid_argument("Gemma 4 tool value exceeds maximum nesting depth");
     if (val.is_string()) return std::string(gemma_quote) + val.as_string() + std::string(gemma_quote);
     if (val.is_bool()) return std::get<bool>(val.val) ? "true" : "false";
     if (val.is_null()) return "null";
@@ -298,7 +301,7 @@ std::string format_gemma4_value(const JsonValue& val, bool escape_keys) {
         const auto& arr = val.as_array();
         for (size_t i = 0; i < arr.size(); ++i) {
             if (i) out += ',';
-            out += format_gemma4_value(arr[i], escape_keys);
+            out += format_gemma4_value(arr[i], escape_keys, depth + 1);
         }
         return out + ']';
     }
@@ -311,14 +314,15 @@ std::string format_gemma4_value(const JsonValue& val, bool escape_keys) {
             if (escape_keys) out += std::string(gemma_quote) + k + std::string(gemma_quote);
             else out += k;
             out += ':';
-            out += format_gemma4_value(v, escape_keys);
+            out += format_gemma4_value(v, escape_keys, depth + 1);
         }
         return out + '}';
     }
     return "null";
 }
 
-std::string format_gemma4_schema(const JsonObject& obj) {
+std::string format_gemma4_schema(const JsonObject& obj, int depth = 0) {
+    if (depth >= kMaxParseDepth) throw std::invalid_argument("Gemma 4 tool schema exceeds maximum nesting depth");
     // Match Gemma 4's format_parameters (uppercase type names, unquoted schema keys, <|"|> string values).
     std::string out = "{";
     bool first = true;
@@ -337,20 +341,21 @@ std::string format_gemma4_schema(const JsonObject& obj) {
                 if (!pfirst) out += ',';
                 pfirst = false;
                 out += pk + ':';
-                if (pv.is_object()) out += format_gemma4_schema(pv.as_object());
-                else out += format_gemma4_value(pv, false);
+                if (pv.is_object()) out += format_gemma4_schema(pv.as_object(), depth + 1);
+                else out += format_gemma4_value(pv, false, depth + 1);
             }
             out += '}';
         } else if (v.is_object()) {
-            out += format_gemma4_schema(v.as_object());
+            out += format_gemma4_schema(v.as_object(), depth + 1);
         } else {
-            out += format_gemma4_value(v, false);
+            out += format_gemma4_value(v, false, depth + 1);
         }
     }
     return out + '}';
 }
 
-std::optional<JsonValue> parse_gemma4_value(std::string_view& s) {
+std::optional<JsonValue> parse_gemma4_value(std::string_view& s, int depth = 0) {
+    if (depth >= kMaxParseDepth) return {};
     skip_space(s);
     if (s.empty()) return {};
     if (s.starts_with(gemma_quote)) {
@@ -385,11 +390,11 @@ std::optional<JsonValue> parse_gemma4_value(std::string_view& s) {
             skip_space(s);
             std::string key;
             if (s.starts_with(gemma_quote)) {
-                auto kv = parse_gemma4_value(s);
+                auto kv = parse_gemma4_value(s, depth + 1);
                 if (!kv || !kv->is_string()) return {};
                 key = kv->as_string();
             } else if (s.front() == '"') {
-                auto kv = parse_gemma4_value(s);
+                auto kv = parse_gemma4_value(s, depth + 1);
                 if (!kv || !kv->is_string()) return {};
                 key = kv->as_string();
             } else {
@@ -401,7 +406,7 @@ std::optional<JsonValue> parse_gemma4_value(std::string_view& s) {
             skip_space(s);
             if (s.empty() || s.front() != ':') return {};
             s.remove_prefix(1);
-            auto val = parse_gemma4_value(s);
+            auto val = parse_gemma4_value(s, depth + 1);
             if (!val) return {};
             obj[std::move(key)] = std::move(*val);
             skip_space(s);
@@ -417,7 +422,7 @@ std::optional<JsonValue> parse_gemma4_value(std::string_view& s) {
         skip_space(s);
         if (!s.empty() && s.front() == ']') { s.remove_prefix(1); return JsonValue(std::move(arr)); }
         while (!s.empty()) {
-            auto item = parse_gemma4_value(s);
+            auto item = parse_gemma4_value(s, depth + 1);
             if (!item) return {};
             arr.push_back(std::move(*item));
             skip_space(s);
@@ -527,7 +532,8 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool q
                     "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 }
 
-JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, const AgentPrompt& prompt) {
+JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, const AgentPrompt& prompt,
+                               const ServeBehaviorDefaults* server_defaults) {
     JsonArray jmsgs;
     for (const auto& msg : req.messages) {
         JsonObject jm;
@@ -572,8 +578,12 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
     ctx["eos_token"] = tokenizer.eos_id() >= 0 ? tokenizer.decode_token(tokenizer.eos_id()) : std::string{};
     if (req.generation.thinking_mode == ThinkingMode::disabled) ctx["enable_thinking"] = false;
     else if (req.generation.thinking_mode == ThinkingMode::enabled) ctx["enable_thinking"] = true;
+    else if (server_defaults && server_defaults->enable_thinking.has_value())
+        ctx["enable_thinking"] = *server_defaults->enable_thinking;
     else if (prompt.thinking_enabled) ctx["enable_thinking"] = true;
     if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
+    else if (server_defaults && !server_defaults->reasoning_effort.empty())
+        ctx["reasoning_effort"] = server_defaults->reasoning_effort;
     if (req.generation.preserve_thinking.has_value()) {
         ctx["preserve_thinking"] = *req.generation.preserve_thinking;
         ctx["preserve_reasoning"] = *req.generation.preserve_thinking;
@@ -669,20 +679,52 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     } else {
         prompt.tool_syntax = ToolSyntax::tagged_json;
     }
+    auto append_forced_tool_prefix = [&]() {
+        if (!forced_tool) return;
+        if (prompt.tool_syntax == ToolSyntax::gemma4) {
+            prompt.call_prefix = std::string(gemma_call_open) + "call:";
+            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "{";
+        } else if (prompt.tool_syntax == ToolSyntax::deepseek) {
+            prompt.call_prefix = std::string(ds_calls_open) + std::string(ds_call_open) + "function" + std::string(ds_sep);
+            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "\n```json\n";
+        } else if (prompt.tool_syntax == ToolSyntax::mistral) {
+            prompt.call_prefix = std::string(mistral_calls_open) + "[";
+            if (req.choice == Choice::named)
+                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) + ",\"arguments\":";
+        } else {
+            const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
+            if (!bare_json) prompt.call_prefix = "<tool_call>\n";
+            if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
+                // '=' can merge with the first letters of the name. With an
+                // unknown tool, stop at the same boundary used by history replay.
+                if (req.choice == Choice::named) {
+                    if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
+                    prompt.call_prefix += function_open;
+                    prompt.call_prefix += req.tool_name + ">\n";
+                }
+            } else if (req.choice == Choice::named) {
+                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) +
+                                      (bare_json ? ",\"parameters\":" : ",\"arguments\":");
+            } else if (bare_json) prompt.call_prefix = "{";
+        }
+        prompt.text += prompt.call_prefix;
+    };
     if (format == ChatFormat::jinja && !tmpl.empty()) {
         try {
-            prompt.text = render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt));
-            if (prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>")) {
+            prompt.text = render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt, server_defaults));
+            const bool opens_thought =
+                prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>") ||
+                prompt.text.ends_with("<|channel>thought\n") || prompt.text.ends_with("<|channel>thought") ||
+                prompt.text.ends_with("[THINK]\n") || prompt.text.ends_with("[THINK]") ||
+                prompt.text.ends_with("<|channel|>analysis<|message|>");
+            if (opens_thought) {
                 prompt.open_thought = true;
                 prompt.thinking_enabled = true;
             }
+            if (!prompt.open_thought) append_forced_tool_prefix();
             return prompt;
         } catch (const JinjaError& e) {
-            if (tokenizer.chat_template_source() == ChatTemplateSource::cli_file ||
-                tokenizer.chat_template_source() == ChatTemplateSource::cli_override) {
-                throw std::invalid_argument(std::string("Failed rendering chat template: ") + e.what());
-            }
-            std::clog << "chat_template: Jinja rendering failed (" << e.what() << "); falling back to plain format\n";
+            throw std::invalid_argument(std::string("Failed rendering chat template: ") + e.what());
         }
     }
     const auto instructions = tool_instructions(req, prompt.tool_syntax, qwen4);
@@ -941,35 +983,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     if (format == ChatFormat::chatml && prompt.text.ends_with(opening))
         prompt.text.resize(prompt.text.size() - opening.size());
     prompt.text += reasoning.generation_prefix;
-    if (forced_tool) {
-        if (prompt.tool_syntax == ToolSyntax::gemma4) {
-            prompt.call_prefix = std::string(gemma_call_open) + "call:";
-            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "{";
-        } else if (prompt.tool_syntax == ToolSyntax::deepseek) {
-            prompt.call_prefix = std::string(ds_calls_open) + std::string(ds_call_open) + "function" + std::string(ds_sep);
-            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "\n```json\n";
-        } else if (prompt.tool_syntax == ToolSyntax::mistral) {
-            prompt.call_prefix = std::string(mistral_calls_open) + "[";
-            if (req.choice == Choice::named)
-                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) + ",\"arguments\":";
-        } else {
-            const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
-            if (!bare_json) prompt.call_prefix = "<tool_call>\n";
-            if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
-                // '=' can merge with the first letters of the name. With an
-                // unknown tool, stop at the same boundary used by history replay.
-                if (req.choice == Choice::named) {
-                    if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
-                    prompt.call_prefix += function_open;
-                    prompt.call_prefix += req.tool_name + ">\n";
-                }
-            } else if (req.choice == Choice::named) {
-                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) +
-                                      (bare_json ? ",\"parameters\":" : ",\"arguments\":");
-            } else if (bare_json) prompt.call_prefix = "{";
-        }
-        prompt.text += prompt.call_prefix;
-    }
+    append_forced_tool_prefix();
     return prompt;
 }
 

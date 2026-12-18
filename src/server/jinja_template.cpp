@@ -17,8 +17,11 @@ namespace fusionrt::agent {
 namespace {
 
 constexpr int kMaxEvalDepth = 64;
-constexpr size_t kMaxEvalSteps = 2000000;
-constexpr size_t kMaxOutputBytes = 32 * 1024 * 1024;
+constexpr int kMaxAstDepth = 128;
+constexpr size_t kMinEvalSteps = 2000000;
+constexpr size_t kMaxEvalStepsCap = 50000000;
+constexpr size_t kMaxRangeLen = 1048576;
+constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
 
 struct Value {
     JsonValue json;
@@ -77,7 +80,8 @@ struct Value {
     }
 };
 
-bool values_equal(const Value& a, const Value& b) {
+bool values_equal(const Value& a, const Value& b, int depth = 0) {
+    if (depth >= kMaxAstDepth) throw JinjaError("Value equality nesting limit exceeded in Jinja template");
     if (!a.defined && !b.defined) return true;
     if (!a.defined || !b.defined) return false;
     if (a.is_null() && b.is_null()) return true;
@@ -89,7 +93,7 @@ bool values_equal(const Value& a, const Value& b) {
         const auto& lb = b.json.as_array();
         if (la.size() != lb.size()) return false;
         for (size_t i = 0; i < la.size(); ++i)
-            if (!values_equal(Value::from_json(la[i]), Value::from_json(lb[i]))) return false;
+            if (!values_equal(Value::from_json(la[i]), Value::from_json(lb[i]), depth + 1)) return false;
         return true;
     }
     if (a.is_object() && b.is_object()) {
@@ -98,7 +102,7 @@ bool values_equal(const Value& a, const Value& b) {
         if (oa.size() != ob.size()) return false;
         for (const auto& [k, v] : oa) {
             auto it = ob.find(k);
-            if (it == ob.end() || !values_equal(Value::from_json(v), Value::from_json(it->second))) return false;
+            if (it == ob.end() || !values_equal(Value::from_json(v), Value::from_json(it->second), depth + 1)) return false;
         }
         return true;
     }
@@ -454,7 +458,9 @@ bool starts_with_kw(std::string_view s, std::string_view kw) {
 }
 
 NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
-                     const std::vector<std::string_view>& stop_kws, std::string* stopped_at = nullptr) {
+                     const std::vector<std::string_view>& stop_kws, std::string* stopped_at = nullptr,
+                     int depth = 0) {
+    if (depth >= kMaxAstDepth) throw JinjaError("Template block nesting limit exceeded in Jinja template");
     NodeList list;
     while (idx < parts.size()) {
         const auto& p = parts[idx];
@@ -498,7 +504,7 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
                 // Block form {% set x %}...{% endset %}
                 n->text = rest;
                 std::string stop;
-                auto body = parse_nodes(parts, idx, {"endset"}, &stop);
+                auto body = parse_nodes(parts, idx, {"endset"}, &stop, depth + 1);
                 if (stop != "endset") throw JinjaError("Missing endset in Jinja template");
                 ++idx;
                 n->branches.push_back({"", std::move(body)});
@@ -513,14 +519,14 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
             std::string cond = trim_chars(st.substr(2), " \t\r\n", true, true);
             while (true) {
                 std::string stop;
-                auto body = parse_nodes(parts, idx, {"elif", "else", "endif"}, &stop);
+                auto body = parse_nodes(parts, idx, {"elif", "else", "endif"}, &stop, depth + 1);
                 n->branches.push_back({std::move(cond), std::move(body)});
                 if (stop == "elif") {
                     cond = trim_chars(std::string_view(parts[idx].content).substr(4), " \t\r\n", true, true);
                     ++idx;
                 } else if (stop == "else") {
                     ++idx;
-                    n->else_body = parse_nodes(parts, idx, {"endif"}, &stop);
+                    n->else_body = parse_nodes(parts, idx, {"endif"}, &stop, depth + 1);
                     if (stop != "endif") throw JinjaError("Missing endif in Jinja template");
                     ++idx;
                     break;
@@ -541,11 +547,11 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
             n->vars = split_top_level(std::string_view(rest).substr(0, in_pos), ',');
             n->expr = trim_chars(std::string_view(rest).substr(in_pos + 4), " \t\r\n", true, true);
             std::string stop;
-            auto body = parse_nodes(parts, idx, {"else", "endfor"}, &stop);
+            auto body = parse_nodes(parts, idx, {"else", "endfor"}, &stop, depth + 1);
             n->branches.push_back({"", std::move(body)});
             if (stop == "else") {
                 ++idx;
-                n->else_body = parse_nodes(parts, idx, {"endfor"}, &stop);
+                n->else_body = parse_nodes(parts, idx, {"endfor"}, &stop, depth + 1);
             }
             if (stop != "endfor") throw JinjaError("Unclosed for block in Jinja template");
             ++idx;
@@ -572,7 +578,7 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
                 }
             }
             std::string stop;
-            def->body = parse_nodes(parts, idx, {"endmacro"}, &stop);
+            def->body = parse_nodes(parts, idx, {"endmacro"}, &stop, depth + 1);
             if (stop != "endmacro") throw JinjaError("Unclosed macro block in Jinja template");
             ++idx;
             auto n = std::make_unique<Node>();
@@ -581,7 +587,7 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
             list.push_back(std::move(n));
         } else if (starts_with_kw(st, "generation")) {
             std::string stop;
-            auto body = parse_nodes(parts, idx, {"endgeneration"}, &stop);
+            auto body = parse_nodes(parts, idx, {"endgeneration"}, &stop, depth + 1);
             if (stop != "endgeneration") throw JinjaError("Unclosed generation block in Jinja template");
             ++idx;
             for (auto& child : body) list.push_back(std::move(child));
@@ -607,12 +613,13 @@ struct Env {
     std::vector<std::map<std::string, Value>> scopes;
     std::map<std::string, std::shared_ptr<MacroDef>> macros;
     size_t steps = 0;
+    size_t max_steps = kMinEvalSteps;
     int depth = 0;
     bool hit_break = false;
     bool hit_continue = false;
 
     void tick() {
-        if (++steps > kMaxEvalSteps) throw JinjaError("Jinja template exceeded maximum step limit");
+        if (++steps > max_steps) throw JinjaError("Jinja template exceeded maximum step limit");
     }
     Value lookup(const std::string& name) const {
         for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
@@ -667,6 +674,24 @@ private:
         ~ScopedEval() { flag = prev; }
     };
 
+    struct ScopedExprDepth {
+        int& depth;
+        explicit ScopedExprDepth(int& d) : depth(d) {
+            if (++depth > kMaxAstDepth) throw JinjaError("Expression nesting limit exceeded in Jinja template");
+        }
+        ~ScopedExprDepth() { --depth; }
+    };
+
+    static std::string concat_bounded(const std::string& a, const std::string& b) {
+        if (a.size() > kMaxOutputBytes || b.size() > kMaxOutputBytes - a.size())
+            throw JinjaError("Jinja string operation exceeded maximum output limit");
+        std::string out;
+        out.reserve(a.size() + b.size());
+        out += a;
+        out += b;
+        return out;
+    }
+
     bool has_top_level_ternary_if() const {
         int depth = 0;
         for (size_t i = pos_; i < toks_.size(); ++i) {
@@ -684,6 +709,7 @@ private:
     }
 
     Value parse_ternary() {
+        ScopedExprDepth depth_guard(expr_depth_);
         if (eval_ && has_top_level_ternary_if()) {
             const size_t lhs_pos = pos_;
             {
@@ -745,6 +771,7 @@ private:
 
     Value parse_not() {
         if (match_kw("not")) {
+            ScopedExprDepth depth_guard(expr_depth_);
             Value v = parse_not();
             return eval_ ? Value::from_json(JsonValue(!v.truthy())) : Value::undef();
         }
@@ -785,7 +812,7 @@ private:
         Value v = parse_add();
         while (match(TokKind::tilde)) {
             Value r = parse_add();
-            v = Value::from_json(JsonValue(v.to_string() + r.to_string()));
+            if (eval_) v = Value::from_json(JsonValue(concat_bounded(v.to_string(), r.to_string())));
         }
         return v;
     }
@@ -795,8 +822,9 @@ private:
         while (true) {
             if (match(TokKind::plus)) {
                 Value r = parse_mul();
+                if (!eval_) continue;
                 if (v.is_string() || r.is_string()) {
-                    v = Value::from_json(JsonValue(v.to_string() + r.to_string()));
+                    v = Value::from_json(JsonValue(concat_bounded(v.to_string(), r.to_string())));
                 } else if (v.is_array() && r.is_array()) {
                     JsonArray arr = v.json.as_array();
                     const auto& rb = r.json.as_array();
@@ -807,10 +835,11 @@ private:
                 } else if (v.is_number() && r.is_number()) {
                     v = Value::from_json(JsonValue(v.json.as_double() + r.json.as_double()));
                 } else {
-                    v = Value::from_json(JsonValue(v.to_string() + r.to_string()));
+                    v = Value::from_json(JsonValue(concat_bounded(v.to_string(), r.to_string())));
                 }
             } else if (match(TokKind::minus)) {
                 Value r = parse_mul();
+                if (!eval_) continue;
                 if (v.is_int() && r.is_int()) v = Value::from_json(JsonValue(v.json.as_int() - r.json.as_int()));
                 else v = Value::from_json(JsonValue(v.json.as_double() - r.json.as_double()));
             } else break;
@@ -823,10 +852,18 @@ private:
         while (true) {
             if (match(TokKind::star)) {
                 Value r = parse_unary();
-                if (v.is_string() && r.is_int()) {
+                if (!eval_) continue;
+                if ((v.is_string() && r.is_int()) || (v.is_int() && r.is_string())) {
+                    const std::string& str = v.is_string() ? v.json.as_string() : r.json.as_string();
+                    const int64_t count = v.is_int() ? v.json.as_int() : r.json.as_int();
                     std::string out;
-                    const int64_t n = std::max<int64_t>(0, std::min<int64_t>(r.json.as_int(), 10000));
-                    for (int64_t k = 0; k < n; ++k) out += v.json.as_string();
+                    if (count > 0 && !str.empty()) {
+                        const uint64_t ucount = static_cast<uint64_t>(count);
+                        if (ucount > kMaxOutputBytes / str.size())
+                            throw JinjaError("String repetition exceeded maximum output limit");
+                        out.reserve(static_cast<size_t>(ucount) * str.size());
+                        for (int64_t k = 0; k < count; ++k) out += str;
+                    }
                     v = Value::from_json(JsonValue(std::move(out)));
                 } else if (v.is_int() && r.is_int()) {
                     v = Value::from_json(JsonValue(v.json.as_int() * r.json.as_int()));
@@ -861,11 +898,16 @@ private:
 
     Value parse_unary() {
         if (match(TokKind::minus)) {
+            ScopedExprDepth depth_guard(expr_depth_);
             Value v = parse_unary();
+            if (!eval_) return Value::undef();
             if (v.is_int()) return Value::from_json(JsonValue(-v.json.as_int()));
             return Value::from_json(JsonValue(-v.json.as_double()));
         }
-        if (match(TokKind::plus)) return parse_unary();
+        if (match(TokKind::plus)) {
+            ScopedExprDepth depth_guard(expr_depth_);
+            return parse_unary();
+        }
         return parse_postfix();
     }
 
@@ -887,7 +929,7 @@ private:
     }
 
     Value parse_postfix() {
-        env_.tick();
+        if (eval_) env_.tick();
         Value v = parse_primary();
         while (true) {
             if (match(TokKind::dot)) {
@@ -1147,8 +1189,15 @@ private:
                 std::string res;
                 const auto& arr = args.pos[0].json.as_array();
                 for (size_t i = 0; i < arr.size(); ++i) {
-                    if (i) res += s;
-                    res += Value::from_json(arr[i]).to_string();
+                    if (i) {
+                        if (s.size() > kMaxOutputBytes - res.size())
+                            throw JinjaError("join() exceeded maximum output limit");
+                        res += s;
+                    }
+                    const std::string item = Value::from_json(arr[i]).to_string();
+                    if (item.size() > kMaxOutputBytes - res.size())
+                        throw JinjaError("join() exceeded maximum output limit");
+                    res += item;
                 }
                 return Value::from_json(JsonValue(std::move(res)));
             }
@@ -1258,8 +1307,15 @@ private:
             std::string res;
             const auto& arr = v.json.as_array();
             for (size_t i = 0; i < arr.size(); ++i) {
-                if (i) res += sep;
-                res += Value::from_json(arr[i]).to_string();
+                if (i) {
+                    if (sep.size() > kMaxOutputBytes - res.size())
+                        throw JinjaError("join filter exceeded maximum output limit");
+                    res += sep;
+                }
+                const std::string item = Value::from_json(arr[i]).to_string();
+                if (item.size() > kMaxOutputBytes - res.size())
+                    throw JinjaError("join filter exceeded maximum output limit");
+                res += item;
             }
             return Value::from_json(JsonValue(std::move(res)));
         }
@@ -1325,7 +1381,8 @@ private:
                 }
                 return cur;
             };
-            auto cmp_val = [&](const auto& self, const Value& a, const Value& b) -> int {
+            auto cmp_val = [&](const auto& self, const Value& a, const Value& b, int depth) -> int {
+                if (depth >= kMaxAstDepth) throw JinjaError("Sort comparison nesting limit exceeded in Jinja template");
                 if (a.is_number() && b.is_number()) return compare_values(a, b);
                 if (a.is_string() && b.is_string()) {
                     std::string sa = a.json.as_string(), sb = b.json.as_string();
@@ -1341,7 +1398,7 @@ private:
                     const auto& lb = b.json.as_array();
                     const size_t n = std::min(la.size(), lb.size());
                     for (size_t i = 0; i < n; ++i) {
-                        const int c = self(self, Value::from_json(la[i]), Value::from_json(lb[i]));
+                        const int c = self(self, Value::from_json(la[i]), Value::from_json(lb[i]), depth + 1);
                         if (c != 0) return c;
                     }
                     return la.size() < lb.size() ? -1 : la.size() > lb.size() ? 1 : 0;
@@ -1351,7 +1408,7 @@ private:
                 return c < 0 ? -1 : c > 0 ? 1 : 0;
             };
             std::stable_sort(arr.begin(), arr.end(), [&](const JsonValue& lhs, const JsonValue& rhs) {
-                const int c = cmp_val(cmp_val, resolve_key(lhs), resolve_key(rhs));
+                const int c = cmp_val(cmp_val, resolve_key(lhs), resolve_key(rhs), 0);
                 return reverse ? (c > 0) : (c < 0);
             });
             return Value::from_json(JsonValue(std::move(arr)));
@@ -1384,8 +1441,9 @@ private:
             if (step == 0) throw JinjaError("range() step cannot be zero");
             JsonArray out;
             for (int64_t x = start; step > 0 ? x < stop : x > stop; x += step) {
+                env_.tick();
                 out.emplace_back(x);
-                if (out.size() > 65536) throw JinjaError("range() exceeded safety limit");
+                if (out.size() > kMaxRangeLen) throw JinjaError("range() exceeded safety limit");
             }
             return Value::from_json(JsonValue(std::move(out)));
         }
@@ -1426,6 +1484,7 @@ private:
     size_t pos_ = 0;
     Env& env_;
     bool eval_ = true;
+    int expr_depth_ = 0;
 };
 
 Value eval_expr(std::string_view expr_src, Env& env) {
@@ -1534,6 +1593,28 @@ void exec_nodes(const NodeList& nodes, Env& env, std::string& out) {
     }
 }
 
+size_t estimate_json_work(const JsonValue& v, int depth = 0) {
+    if (depth >= 32) return 1;
+    if (v.is_string()) return std::max<size_t>(1, v.as_string().size() / 8);
+    if (v.is_array()) {
+        size_t total = 1;
+        for (const auto& item : v.as_array()) {
+            total += estimate_json_work(item, depth + 1);
+            if (total >= kMaxEvalStepsCap) return kMaxEvalStepsCap;
+        }
+        return total;
+    }
+    if (v.is_object()) {
+        size_t total = 1;
+        for (const auto& [k, val] : v.as_object()) {
+            total += 1 + estimate_json_work(val, depth + 1);
+            if (total >= kMaxEvalStepsCap) return kMaxEvalStepsCap;
+        }
+        return total;
+    }
+    return 1;
+}
+
 }  // namespace
 
 std::string render_jinja_template(std::string_view source, const JsonObject& context) {
@@ -1541,6 +1622,13 @@ std::string render_jinja_template(std::string_view source, const JsonObject& con
     size_t idx = 0;
     const auto ast = parse_nodes(parts, idx, {});
     Env env;
+    size_t work = source.size();
+    for (const auto& [k, v] : context) {
+        work += estimate_json_work(v);
+        if (work >= kMaxEvalStepsCap) break;
+    }
+    const size_t scaled = work > kMaxEvalStepsCap / 64 ? kMaxEvalStepsCap : work * 64;
+    env.max_steps = std::clamp(scaled, kMinEvalSteps, kMaxEvalStepsCap);
     env.scopes.emplace_back();
     for (const auto& [k, v] : context) env.set_local(k, Value::from_json(v));
     std::string out;

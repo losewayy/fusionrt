@@ -213,6 +213,7 @@ struct Completion {
     int reasoning_tokens = 0;
     agent::Finish finish = agent::Finish::length;
     std::string stop_sequence;
+    std::string aborted_reason;
     std::vector<int32_t> emitted_tokens;
 };
 
@@ -250,6 +251,9 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
                         image && speculation.enabled() && !speculation.supports_images() ? "vision" : "disabled"}};
+    if (!result.aborted_reason.empty()) {
+        data["aborted_reason"] = result.aborted_reason;
+    }
     if (stats.diffusion_blocks > 0) {
         data["diffusion_rounds"] = stats.diffusion_rounds;
         data["cuda_graph"] = stats.used_cuda_graph;
@@ -288,7 +292,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             connected = on_keepalive();
         }
     };
-    constexpr int kMaxIdenticalTokenRun = 256;
+    const int max_identical_run = backend.behavior.max_identical_token_run;
     int32_t last_token_id = -1;
     int identical_run = 0;
     auto opts = speculation.for_inputs(embeds);
@@ -326,18 +330,24 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
         }
         const std::string piece = tokenizer.decode_token(id);
         completion.emitted_tokens.push_back(id);
-        if (id == last_token_id) {
-            const bool pure_ws = !piece.empty() && std::all_of(piece.begin(), piece.end(), [](unsigned char c) {
-                return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-            });
-            const int run_limit = pure_ws ? (kMaxIdenticalTokenRun * 4) : kMaxIdenticalTokenRun;
-            if (++identical_run >= run_limit) {
-                completion.finish = agent::Finish::length;
-                return false;
+        if (max_identical_run > 0) {
+            if (id == last_token_id) {
+                const bool pure_ws = !piece.empty() && std::all_of(piece.begin(), piece.end(), [](unsigned char c) {
+                    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+                });
+                const int run_limit = pure_ws ? (max_identical_run * 4) : max_identical_run;
+                if (++identical_run >= run_limit) {
+                    std::clog << "warning: aborting generation after " << identical_run
+                              << " identical consecutive tokens (token_id=" << id
+                              << ", limit=" << run_limit << ")\n";
+                    completion.aborted_reason = "identical_token_run";
+                    completion.finish = agent::Finish::length;
+                    return false;
+                }
+            } else {
+                last_token_id = id;
+                identical_run = 1;
             }
-        } else {
-            last_token_id = id;
-            identical_run = 1;
         }
         const bool was_thought = in_thought && in_thought();
         connected = emit(stop.push(utf8.push(piece)));
@@ -494,7 +504,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         // and continue once from the live KV cache (no re-prefill).
         const int remaining_after_thought = limit - completion.stats.generated_tokens;
         if (!constraint && completion.finish == agent::Finish::stop && parser.in_thought() &&
-            !emitted_answer && rendered.think_close_id >= 0 && remaining_after_thought >= 16 &&
+            !emitted_answer && rendered.think_close_id >= 0 && remaining_after_thought >= 2 &&
             !cancelled.load(std::memory_order_relaxed)) {
             std::vector<int32_t> retry_prompt;
             retry_prompt.reserve(prompt.size() + completion.emitted_tokens.size() + 2);
@@ -514,13 +524,14 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 [&] { return parser.in_thought(); }, sse_keepalive, watchdog);
             for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
             if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
-            completion.stats.generated_tokens += retry_comp.stats.generated_tokens;
+            completion.stats.generated_tokens += 1 + retry_comp.stats.generated_tokens;
             completion.stats.decode_ms += retry_comp.stats.decode_ms;
             completion.stats.spec_proposed += retry_comp.stats.spec_proposed;
             completion.stats.spec_accepted += retry_comp.stats.spec_accepted;
             completion.reasoning_tokens += retry_comp.reasoning_tokens;
             completion.finish = retry_comp.finish;
             completion.stop_sequence = retry_comp.stop_sequence;
+            if (!retry_comp.aborted_reason.empty()) completion.aborted_reason = retry_comp.aborted_reason;
         }
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&

@@ -30,6 +30,8 @@ struct ServeBehaviorDefaults {
     std::optional<int> top_k;
     std::string reasoning_effort;
     std::optional<bool> enable_thinking;
+    // Identical consecutive token loop guard (0 disables).
+    int max_identical_token_run = 256;
 
     bool has_sampling_override() const {
         return temperature || top_p || min_p || repeat_penalty || presence_penalty || top_k;
