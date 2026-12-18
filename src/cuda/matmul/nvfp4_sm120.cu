@@ -1,5 +1,6 @@
 #include "nvfp4_quantize.cuh"
 #include "nvfp4_sm120.cuh"
+#include "nvfp4_verify_tc.cuh"
 #include "moe_window_mmq.h"
 
 #include <cmath>
@@ -82,9 +83,11 @@ __device__ __forceinline__ float gelu_tanh_fn(float x) {
     return (0.5f * x) * (1.0f + tanhf(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
 }
 
-template <bool HasSwiglu, bool Geglu, bool HasNorm, int Terms = 2>
-__global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float* __restrict__ norm_w,
-                                      float eps, Nvfp4Act2 dst, int rows, int K) {
+template <bool HasSwiglu, bool Geglu, bool HasNorm, int Terms = 2, bool HasRes = false>
+__global__ void k_quantize_nvfp4_act2(const float* src, const float* __restrict__ norm_w,
+                                      float eps, Nvfp4Act2 dst, int rows, int K,
+                                      const float* residual = nullptr,
+                                      float* res_out = nullptr) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -109,8 +112,16 @@ __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float
         }
     } else {
         const float* x_row = src + static_cast<int64_t>(row) * K;
+        const float* r_row = HasRes ? (residual + static_cast<int64_t>(row) * K) : nullptr;
+        float* ro_row = (HasRes && res_out) ? (res_out + static_cast<int64_t>(row) * K) : nullptr;
         for (int i = lane; i < K / 4; i += 32) {
-            const float4 xv = __ldg(reinterpret_cast<const float4*>(x_row) + i);
+            float4 xv = HasRes ? reinterpret_cast<const float4*>(x_row)[i]
+                               : __ldg(reinterpret_cast<const float4*>(x_row) + i);
+            if constexpr (HasRes) {
+                const float4 rv = reinterpret_cast<const float4*>(r_row)[i];
+                xv.x += rv.x; xv.y += rv.y; xv.z += rv.z; xv.w += rv.w;
+                if (ro_row) reinterpret_cast<float4*>(ro_row)[i] = xv;
+            }
             if constexpr (HasNorm) {
                 const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w) + i);
                 sum_sq += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
@@ -120,6 +131,9 @@ __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float
                 row_amax = fmaxf(row_amax, fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)),
                                                  fmaxf(fabsf(xv.z), fabsf(xv.w))));
             }
+        }
+        if constexpr (HasRes) {
+            if (ro_row) __syncwarp();
         }
     }
 
@@ -161,9 +175,23 @@ __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float
             }
         } else {
             const float* x_row = src + static_cast<int64_t>(row) * K;
+            const float* r_row = HasRes ? (residual + static_cast<int64_t>(row) * K) : nullptr;
+            const float* ro_row = (HasRes && res_out) ? (res_out + static_cast<int64_t>(row) * K) : nullptr;
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                float4 xv = __ldg(reinterpret_cast<const float4*>(x_row) + base4 + q);
+                float4 xv;
+                if constexpr (HasRes) {
+                    if (ro_row) {
+                        // Read back from res_out via coherent L1 load (handles res_out == x or res_out == residual).
+                        xv = reinterpret_cast<const float4*>(ro_row)[base4 + q];
+                    } else {
+                        xv = __ldg(reinterpret_cast<const float4*>(x_row) + base4 + q);
+                        const float4 rv = __ldg(reinterpret_cast<const float4*>(r_row) + base4 + q);
+                        xv.x += rv.x; xv.y += rv.y; xv.z += rv.z; xv.w += rv.w;
+                    }
+                } else {
+                    xv = __ldg(reinterpret_cast<const float4*>(x_row) + base4 + q);
+                }
                 if constexpr (HasNorm) {
                     const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w) + base4 + q);
                     xv.x *= inv_rms * nw.x;
@@ -718,6 +746,142 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     }
 }
 
+// Narrow-batch (M = 2..8) SM120 NVFP4 / NVFP4_SCALED Tensor Core verify kernel.
+// Transposed m16n8k64 orientation: operand A holds 16 output weight rows (n0..n0+15)
+// and operand B holds M <= 8 activation rows, eliminating M-dimension padding waste,
+// SMEM weight round-trips, and K-loop barriers while saturating all SMs (grid.x = ceil(N/16)).
+template <bool Scaled, int Warps = 4>
+__global__ void __launch_bounds__(Warps * 32)
+k_nvfp4_sm120_verify_tc(Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
+                        int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __shared__ float s_red[Warps][16][9];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int word = lane & 3;
+    const int n0 = blockIdx.x * 16;
+    if (n0 >= N) return;
+
+    const int groups = K / kBlockElems;
+    constexpr size_t blk_bytes = Scaled ? 40 : 36;
+    const int64_t row_stride = static_cast<int64_t>(groups) * blk_bytes;
+    const bool valid_lo = (n0 + group) < N;
+    const bool valid_hi = (n0 + group + 8) < N;
+    const uint8_t* w_lo_row = valid_lo ? (w + static_cast<int64_t>(n0 + group) * row_stride) : nullptr;
+    const uint8_t* w_hi_row = valid_hi ? (w + static_cast<int64_t>(n0 + group + 8) * row_stride) : nullptr;
+
+    const int base_lane = group << 2;
+    const int src_lo = base_lane + (word >> 1);
+    const int src_hi = base_lane + 2 + (word >> 1);
+    const bool active_m = group < M;
+    const int64_t act_row_w = active_m ? static_cast<int64_t>(group) * groups * 8 : 0;
+    const int64_t act_row_s = active_m ? static_cast<int64_t>(group) * groups : 0;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int kb = wid; kb < groups; kb += Warps) {
+        unsigned lo_even = 0u, lo_odd = 0u;
+        unsigned hi_even = 0u, hi_odd = 0u;
+        unsigned sfa = 0u;
+        float wg_lo = 0.0f, wg_hi = 0.0f;
+
+        if (valid_lo) {
+            const uint8_t* blk = w_lo_row + static_cast<int64_t>(kb) * blk_bytes;
+            const unsigned* qp = reinterpret_cast<const unsigned*>(blk + 4 + word * 8);
+            const unsigned u0 = __ldg(qp);
+            const unsigned u1 = __ldg(qp + 1);
+            lo_even = compact_nibbles(u0) | (compact_nibbles(u1) << 16);
+            lo_odd = compact_nibbles(u0 >> 4) | (compact_nibbles(u1 >> 4) << 16);
+            if ((lane & 1) == 0) {
+                sfa = clean_ue4m3_x4(__ldg(reinterpret_cast<const unsigned*>(blk)));
+            }
+            if constexpr (Scaled) {
+                wg_lo = __ldg(reinterpret_cast<const float*>(blk + 36));
+            }
+        }
+        if (valid_hi) {
+            const uint8_t* blk = w_hi_row + static_cast<int64_t>(kb) * blk_bytes;
+            const unsigned* qp = reinterpret_cast<const unsigned*>(blk + 4 + word * 8);
+            const unsigned u0 = __ldg(qp);
+            const unsigned u1 = __ldg(qp + 1);
+            hi_even = compact_nibbles(u0) | (compact_nibbles(u1) << 16);
+            hi_odd = compact_nibbles(u0 >> 4) | (compact_nibbles(u1 >> 4) << 16);
+            if ((lane & 1) == 1) {
+                sfa = clean_ue4m3_x4(__ldg(reinterpret_cast<const unsigned*>(blk)));
+            }
+            if constexpr (Scaled) {
+                wg_hi = __ldg(reinterpret_cast<const float*>(blk + 36));
+            }
+        }
+
+        uint4 av;
+        {
+            const unsigned e0 = __shfl_sync(0xffffffffu, lo_even, src_lo);
+            const unsigned o0 = __shfl_sync(0xffffffffu, lo_odd, src_lo);
+            const unsigned e1 = __shfl_sync(0xffffffffu, lo_even, src_hi);
+            const unsigned o1 = __shfl_sync(0xffffffffu, lo_odd, src_hi);
+            av.x = (word & 1) ? o0 : e0;
+            av.z = (word & 1) ? o1 : e1;
+        }
+        {
+            const unsigned e0 = __shfl_sync(0xffffffffu, hi_even, src_lo);
+            const unsigned o0 = __shfl_sync(0xffffffffu, hi_odd, src_lo);
+            const unsigned e1 = __shfl_sync(0xffffffffu, hi_even, src_hi);
+            const unsigned o1 = __shfl_sync(0xffffffffu, hi_odd, src_hi);
+            av.y = (word & 1) ? o0 : e0;
+            av.w = (word & 1) ? o1 : e1;
+        }
+
+        uint2 bv0 = make_uint2(0u, 0u);
+        uint2 bv1 = make_uint2(0u, 0u);
+        unsigned sfb0 = 0u, sfb1 = 0u;
+        if (active_m) {
+            const int64_t woff = act_row_w + static_cast<int64_t>(kb) * 8;
+            const int64_t soff = act_row_s + kb;
+            bv0.x = __ldg(act.hi_words + woff + word);
+            bv0.y = __ldg(act.hi_words + woff + 4 + word);
+            sfb0 = clean_ue4m3_x4(__ldg(act.hi_scales + soff));
+            bv1.x = __ldg(act.lo_words + woff + word);
+            bv1.y = __ldg(act.lo_words + woff + 4 + word);
+            sfb1 = clean_ue4m3_x4(__ldg(act.lo_scales + soff));
+        }
+
+        if constexpr (Scaled) {
+            float4 p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            mma_nvfp4(p, av, bv0, sfa, sfb0);
+            mma_nvfp4(p, av, bv1, sfa, sfb1);
+            acc.x = fmaf(p.x, wg_lo, acc.x);
+            acc.y = fmaf(p.y, wg_lo, acc.y);
+            acc.z = fmaf(p.z, wg_hi, acc.z);
+            acc.w = fmaf(p.w, wg_hi, acc.w);
+        } else {
+            mma_nvfp4(acc, av, bv0, sfa, sfb0);
+            mma_nvfp4(acc, av, bv1, sfa, sfb1);
+        }
+    }
+
+    s_red[wid][group][2 * word] = acc.x;
+    s_red[wid][group][2 * word + 1] = acc.y;
+    s_red[wid][group + 8][2 * word] = acc.z;
+    s_red[wid][group + 8][2 * word + 1] = acc.w;
+    __syncthreads();
+
+    static_assert(Warps == 4);
+    const int r = tid >> 3;
+    const int m = tid & 7;
+    if (n0 + r < N && m < M) {
+        const float sum01 = s_red[0][r][m] + s_red[1][r][m];
+        const float sum23 = s_red[2][r][m] + s_red[3][r][m];
+        const float ag = __ldg(&act.globals[m]);
+        y[static_cast<int64_t>(m) * N + n0 + r] = (sum01 + sum23) * ag;
+    }
+#else
+    (void)act; (void)w; (void)y; (void)M; (void)N; (void)K;
+#endif
+}
+
 }  // namespace
 
 size_t act_bytes(int rows, int K) {
@@ -736,7 +900,7 @@ void quantize_f32(const float* x, const float* norm_w, float eps, void* act_buf,
     if (K <= 0 || K % kBlockElems != 0)
         throw std::invalid_argument("nvfp4_sm120::quantize_f32 requires K divisible by 64");
     const auto dst = make_act_layout(act_buf, rows, K);
-    constexpr int warps = 4;
+    const int warps = rows <= 8 ? 1 : 4;
     const int grid = (rows + warps - 1) / warps;
     if (single_term) {
         if (norm_w)
@@ -749,6 +913,39 @@ void quantize_f32(const float* x, const float* norm_w, float eps, void* act_buf,
         k_quantize_nvfp4_act2<false, false, true, 2><<<grid, warps * 32, 0, stream>>>(x, norm_w, eps, dst, rows, K);
     else
         k_quantize_nvfp4_act2<false, false, false, 2><<<grid, warps * 32, 0, stream>>>(x, nullptr, eps, dst, rows, K);
+}
+
+void quantize_add_rmsnorm_f32(const float* x, const float* residual, const float* norm_w,
+                              float* res_out, float eps, void* act_buf,
+                              int rows, int K, cudaStream_t stream) {
+    if (rows <= 0) return;
+    if (!residual) {
+        quantize_f32(x, norm_w, eps, act_buf, rows, K, stream, false);
+        return;
+    }
+    if (K <= 0 || K % kBlockElems != 0)
+        throw std::invalid_argument("nvfp4_sm120::quantize_add_rmsnorm_f32 requires K divisible by 64");
+    const auto dst = make_act_layout(act_buf, rows, K);
+    const int warps = rows <= 8 ? 1 : 4;
+    const int grid = (rows + warps - 1) / warps;
+    if (norm_w)
+        k_quantize_nvfp4_act2<false, false, true, 2, true><<<grid, warps * 32, 0, stream>>>(
+            x, norm_w, eps, dst, rows, K, residual, res_out);
+    else
+        k_quantize_nvfp4_act2<false, false, false, 2, true><<<grid, warps * 32, 0, stream>>>(
+            x, nullptr, eps, dst, rows, K, residual, res_out);
+}
+
+void gemm_verify_tc(const void* act_buf, const void* w, DType w_dtype, float* y,
+                    int M, int N, int K, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) return;
+    const auto act = make_act_layout(const_cast<void*>(act_buf), M, K);
+    const auto* wb = static_cast<const uint8_t*>(w);
+    const dim3 grid(static_cast<unsigned>((N + 15) / 16));
+    if (w_dtype == DType::NVFP4_SCALED)
+        k_nvfp4_sm120_verify_tc<true, 4><<<grid, 128, 0, stream>>>(act, wb, y, M, N, K);
+    else
+        k_nvfp4_sm120_verify_tc<false, 4><<<grid, 128, 0, stream>>>(act, wb, y, M, N, K);
 }
 
 void swiglu_quantize_f32(const float* gate_up, void* act_buf, int rows, int inter,

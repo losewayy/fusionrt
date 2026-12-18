@@ -21,10 +21,12 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../cuda/matmul/moe_device_dispatch.cuh"
 #include "../cuda/matmul/moe_router_fast.cuh"
+#include "../cuda/matmul/nvfp4_verify_tc.cuh"
 #ifdef FUSIONRT_NVFP4_SM120
 #include "../cuda/matmul/nvfp4_moe_tile.cuh"
 #endif
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -349,6 +351,28 @@ bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K
                                   bool use_fused, bool verify) {
     (void)verify;
     if (targets.empty() || !x || M < 1 || M > 8 || !use_fused || K <= 0 || K % 32 != 0) return false;
+    if (M >= 2 && K % 64 == 0 && targets.size() <= 8) {
+        bool all_nvfp4 = true;
+        size_t total_weight_bytes = 0;
+        std::array<cuda_ops::Nvfp4VerifyTarget, 8> fp4_targets{};
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto& t = targets[i];
+            if (!t.w || !t.w->data || !t.y || t.w->hadamard_block ||
+                (t.w->dtype != DType::NVFP4 && t.w->dtype != DType::NVFP4_SCALED)) {
+                all_nvfp4 = false;
+                break;
+            }
+            const int N = static_cast<int>(t.w->shape[0]);
+            total_weight_bytes += static_cast<size_t>(N) * row_nbytes(t.w->dtype, K);
+            fp4_targets[i] = {t.w->ptr(), t.w->dtype, t.y, N};
+        }
+        if (all_nvfp4 && total_weight_bytes >= size_t{1u << 15} &&
+            cuda_ops::try_nvfp4_verify_tc_shared_f32(x, fp4_targets.data(),
+                                                     static_cast<int>(targets.size()), M, K,
+                                                     ctx.scratch_arena(), ctx.stream())) {
+            return true;
+        }
+    }
     for (const auto& t : targets) {
         if (!t.w || !t.w->data || !t.y || t.w->hadamard_block) return false;
         const DType dt = t.w->dtype;
@@ -550,6 +574,35 @@ bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool u
            (use_codec_mmq(ctx, rows, true) || (rows == 1 && has_weight_codec_int8(w.dtype)));
 }
 
+static bool try_fp4_verify_tc_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
+                                     float* y, int M, int N, int K, float eps, bool use_fused,
+                                     CudaLinearObservation* observed, const float* residual = nullptr,
+                                     float* residual_out = nullptr) {
+    if (!use_fused || w.hadamard_block || M < 2 || M > 8 || N <= 0 || K <= 0) return false;
+    const bool nvfp4 = w.dtype == DType::NVFP4 || w.dtype == DType::NVFP4_SCALED;
+    const bool mxfp4 = w.dtype == DType::MXFP4;
+    if (!nvfp4 && !mxfp4) return false;
+    const size_t min_bytes = nvfp4 ? size_t{1u << 15} : size_t{1u << 20};
+    if (static_cast<size_t>(N) * row_nbytes(w.dtype, K) < min_bytes) return false;
+    auto& arena = ctx.scratch_arena();
+    if (nvfp4 && cuda_ops::try_nvfp4_verify_tc_f32(x, residual, norm, residual_out, w.ptr(), w.dtype, y,
+                                                   M, N, K, eps, arena, ctx.stream())) {
+        CudaLinearObservation::record(observed, CudaLinearExecution::Mxfp4Tensor);
+        if (observed) observed->batched = true;
+        return true;
+    }
+    // Keep MXFP4 M=2..4 on paired DP4A (bandwidth-bound and tested against packed_gemv);
+    // switch M=5..8 to SM120 FP4 Tensor Cores to bypass the Outputs=1 DP4A cliff.
+    if (mxfp4 && M >= 5 && cuda_ops::mxfp4_native_enabled() &&
+        cuda_ops::try_mxfp4_verify_tc_f32(x, residual, norm, residual_out, w.ptr(), w.mxfp4_panel, y,
+                                          M, N, K, eps, arena, ctx.stream())) {
+        CudaLinearObservation::record(observed, CudaLinearExecution::Mxfp4Tensor);
+        if (observed) observed->batched = true;
+        return true;
+    }
+    return false;
+}
+
 static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
                                     float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
                                     CudaLinearObservation* observed, const float* residual = nullptr,
@@ -729,7 +782,8 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
                             1, N, K, use_fused, verify, observed);
         return;
     }
-    if (try_packed_q8_1_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed)) return;
+    if (try_fp4_verify_tc_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, observed) ||
+        try_packed_q8_1_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
         return;
@@ -795,7 +849,8 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
                                     y + static_cast<size_t>(row) * N, 1, N, K, eps, use_fused, verify, observed);
         return;
     }
-    if (try_packed_q8_1_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed)) return;
+    if (try_fp4_verify_tc_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, observed) ||
+        try_packed_q8_1_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
         return;
@@ -873,6 +928,7 @@ void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* 
         }
     }
     if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed, jit) ||
+        try_fp4_verify_tc_linear(ctx, a, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, observed, b, res_out) ||
         try_packed_q8_1_linear(ctx, a, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed, b, res_out)) return;
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::add_rmsnorm_f32(a, b, norm_w.ptr<float>(), res_out, x_norm.ptr<float>(), M, K, eps, ctx.stream());

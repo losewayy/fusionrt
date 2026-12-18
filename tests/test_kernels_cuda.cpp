@@ -4,9 +4,11 @@
 #include "../src/cuda/sequence/flash_attention.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/cuda/sequence/gdn_output.h"
+#include "../src/cuda/matmul/nvfp4_verify_tc.cuh"
 #endif
 #include "../src/models/cuda_ir.h"
 
+#include <array>
 #include <cstring>
 
 namespace fusionrt::test {
@@ -1990,7 +1992,230 @@ static void test_gqa_dispatch_trace(CudaContext& ctx) {
 
 void test_dense_upload(CudaContext& ctx);
 
+static void test_nvfp4_mxfp4_narrow_verify_tc(CudaContext& ctx) {
+    auto make_fp4_weight = [](DType dtype, int N, int K, uint64_t seed) {
+        std::mt19937_64 rng(seed);
+        HostTensor ht({N, K}, dtype);
+        const size_t blk_elems = dtype_block_size(dtype);
+        const size_t blk_bytes = dtype_type_size(dtype);
+        const size_t n_blocks = static_cast<size_t>(N) * (static_cast<size_t>(K) / blk_elems);
+        uint8_t* p = ht.storage.data();
+        for (size_t b = 0; b < n_blocks; ++b) {
+            uint8_t* blk = p + b * blk_bytes;
+            if (dtype == DType::MXFP4) {
+                blk[0] = static_cast<uint8_t>(122 + (rng() % 9));  // UE8M0 in [2^-5, 2^+3]
+                for (size_t j = 1; j < 17; ++j) blk[j] = static_cast<uint8_t>(rng() & 0xffu);
+            } else {
+                for (size_t s = 0; s < 4; ++s) {
+                    // Valid positive non-NaN E4M3 scales in [0x24..0x40] (~0.1875..2.0)
+                    blk[s] = static_cast<uint8_t>(0x24u + (rng() % 29u));
+                }
+                for (size_t j = 4; j < 36; ++j) blk[j] = static_cast<uint8_t>(rng() & 0xffu);
+                if (dtype == DType::NVFP4_SCALED) {
+                    const float g = ((b & 3u) == 0 ? -1.0f : 1.0f) * (0.25f + 0.125f * static_cast<float>(b % 7u));
+                    std::memcpy(blk + 36, &g, sizeof(float));
+                }
+            }
+        }
+        return ht;
+    };
+
+    auto check_parity = [](const float* got, const float* ref, size_t count, const std::string& label,
+                           double max_rel_l2 = 0.015, double min_cos = 0.9998) {
+        double err_sq = 0.0, ref_sq = 0.0, got_sq = 0.0, dot = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const double g = got[i], r = ref[i];
+            if (!std::isfinite(g)) throw std::runtime_error(label + ": non-finite output at " + std::to_string(i));
+            const double d = g - r;
+            err_sq += d * d;
+            ref_sq += r * r;
+            got_sq += g * g;
+            dot += g * r;
+        }
+        const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+        const double cos_sim = dot / std::sqrt(std::max(got_sq * ref_sq, 1e-30));
+        if (!(rel_l2 < max_rel_l2) || !(cos_sim > min_cos)) {
+            throw std::runtime_error(label + " failed parity: rel_l2=" + std::to_string(rel_l2) +
+                                     " cos=" + std::to_string(cos_sim));
+        }
+        return std::pair{rel_l2, cos_sim};
+    };
+
+    auto& arena = ctx.scratch_arena();
+    std::mt19937_64 rng(20261218);
+    double worst_rel_l2 = 0.0;
+    double worst_cos = 1.0;
+
+    // 1. NVFP4 & NVFP4_SCALED across real Qwen4 dimensions + non-16-aligned tail N, M = 2, 4, 6, 8.
+    const std::array<std::pair<int, int>, 5> nv_shapes{{
+        {1024, 2048}, {2048, 2048}, {4096, 2048}, {2048, 4096}, {1027, 2048},
+    }};
+    for (const DType dt : {DType::NVFP4, DType::NVFP4_SCALED}) {
+        for (const auto& [N, K] : nv_shapes) {
+            const HostTensor hw = make_fp4_weight(dt, N, K, 1000u + static_cast<uint64_t>(dt) * 100 + N + K);
+            const Tensor dw = ctx.upload(hw, false);
+            const Tensor dw_f32 = ctx.upload(model_io::to_f32_host(hw), false);
+            const HostTensor hnw = rand_f32({K}, rng, 0.7f);
+            const Tensor dnw = ctx.upload(hnw, false);
+
+            for (const int M : {2, 4, 6, 8}) {
+                auto rewind = arena.scoped_rewind();
+                const HostTensor hx = rand_f32({M, K}, rng, 0.6f);
+                const Tensor dx = ctx.upload(hx, false);
+                Tensor dy_got = arena.alloc_tensor({M, N}, DType::F32);
+                Tensor dy_ref = arena.alloc_tensor({M, N}, DType::F32);
+
+                CudaLinearObservation obs{};
+                dispatch_linear(ctx, dx.ptr<float>(), dw, dy_got.ptr<float>(), M, N, K, true, true, &obs);
+                if (cuda_ops::nvfp4_native_supported() &&
+                    (obs.execution != CudaLinearExecution::Mxfp4Tensor || !obs.batched)) {
+                    throw std::runtime_error(std::string(dtype_name(dt)) + " M=" + std::to_string(M) +
+                                             " did not select SM120 FP4 Tensor Core verify path");
+                }
+                cuda_ops::linear_f32(dx.ptr<float>(), dw_f32.ptr<float>(), dy_ref.ptr<float>(), M, N, K, ctx.stream());
+                const auto got = ctx.download(dy_got);
+                const auto ref = ctx.download(dy_ref);
+                const auto [rl2, cs] = check_parity(
+                    got.data<float>(), ref.data<float>(), static_cast<size_t>(M) * N,
+                    std::string(dtype_name(dt)) + " linear M=" + std::to_string(M) +
+                        " N=" + std::to_string(N) + " K=" + std::to_string(K));
+                worst_rel_l2 = std::max(worst_rel_l2, rl2);
+                worst_cos = std::min(worst_cos, cs);
+
+                // Verify fused RMSNorm + in-place residual add + CUDA Graph determinism on representative shape.
+                if (N == 1027 && K == 2048) {
+                    const HostTensor hres = rand_f32({M, K}, rng, 0.4f);
+                    Tensor dx_mut = ctx.upload(hx, false);
+                    const Tensor dres = ctx.upload(hres, false);
+                    Tensor dx_ref_res = arena.alloc_tensor({M, K}, DType::F32);
+                    Tensor dx_ref_norm = arena.alloc_tensor({M, K}, DType::F32);
+                    cuda_ops::add_rmsnorm_f32(dx.ptr<float>(), dres.ptr<float>(), dnw.ptr<float>(),
+                                              dx_ref_res.ptr<float>(), dx_ref_norm.ptr<float>(),
+                                              M, K, 1e-6f, ctx.stream());
+                    cuda_ops::linear_f32(dx_ref_norm.ptr<float>(), dw_f32.ptr<float>(),
+                                         dy_ref.ptr<float>(), M, N, K, ctx.stream());
+
+                    CudaLinearObservation obs_ar{};
+                    // In-place residual output (res_out == a) tests L1 write-read coherence.
+                    dispatch_add_rmsnorm_linear(ctx, dx_mut.ptr<float>(), dres.ptr<float>(), dnw, dw,
+                                                dx_mut.ptr<float>(), dy_got.ptr<float>(), M, N, K, 1e-6f,
+                                                true, true, &obs_ar);
+                    if (cuda_ops::nvfp4_native_supported() &&
+                        obs_ar.execution != CudaLinearExecution::Mxfp4Tensor) {
+                        throw std::runtime_error("Fused add+rmsnorm NVFP4 verify did not use SM120 FP4 TC");
+                    }
+                    const auto res_got = ctx.download(dx_mut);
+                    const auto res_ref = ctx.download(dx_ref_res);
+                    check_parity(res_got.data<float>(), res_ref.data<float>(), static_cast<size_t>(M) * K,
+                                 std::string(dtype_name(dt)) + " in-place residual out", 1e-5, 0.999999);
+                    const auto ar_got = ctx.download(dy_got);
+                    const auto ar_ref = ctx.download(dy_ref);
+                    check_parity(ar_got.data<float>(), ar_ref.data<float>(), static_cast<size_t>(M) * N,
+                                 std::string(dtype_name(dt)) + " add+rmsnorm M=" + std::to_string(M));
+
+                    // CUDA graph capture/replay must be bitwise identical to eager execution.
+                    Tensor dy_graph = arena.alloc_tensor({M, N}, DType::F32);
+                    CudaGraphExec graph;
+                    graph.capture(ctx.stream(), [&] {
+                        dispatch_linear(ctx, dx.ptr<float>(), dw, dy_graph.ptr<float>(), M, N, K, true, true);
+                    });
+                    graph.launch(ctx.stream());
+                    if (ctx.download(dy_graph).storage != got.storage) {
+                        throw std::runtime_error(std::string(dtype_name(dt)) + " SM120 verify graph replay mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Shared-input NVFP4/NVFP4_SCALED dispatch_shared_q8_1_linears parity (Q/K/V-style).
+    {
+        constexpr int M = 6, K = 2048, N0 = 2048, N1 = 1024;
+        auto rewind = arena.scoped_rewind();
+        const Tensor dw0 = ctx.upload(make_fp4_weight(DType::NVFP4, N0, K, 7701), false);
+        const Tensor dw1 = ctx.upload(make_fp4_weight(DType::NVFP4_SCALED, N1, K, 7702), false);
+        const Tensor dx = ctx.upload(rand_f32({M, K}, rng, 0.5f), false);
+        Tensor y0_sh = arena.alloc_tensor({M, N0}, DType::F32);
+        Tensor y1_sh = arena.alloc_tensor({M, N1}, DType::F32);
+        Tensor y0_ind = arena.alloc_tensor({M, N0}, DType::F32);
+        Tensor y1_ind = arena.alloc_tensor({M, N1}, DType::F32);
+        const std::array<SharedLinearTarget, 2> targets{{
+            {&dw0, y0_sh.ptr<float>()}, {&dw1, y1_sh.ptr<float>()},
+        }};
+        if (!dispatch_shared_q8_1_linears(ctx, dx.ptr<float>(), M, K, targets, true, true)) {
+            throw std::runtime_error("Shared NVFP4 verify dispatch declined");
+        }
+        dispatch_linear(ctx, dx.ptr<float>(), dw0, y0_ind.ptr<float>(), M, N0, K, true, true);
+        dispatch_linear(ctx, dx.ptr<float>(), dw1, y1_ind.ptr<float>(), M, N1, K, true, true);
+        if (ctx.download(y0_sh).storage != ctx.download(y0_ind).storage ||
+            ctx.download(y1_sh).storage != ctx.download(y1_ind).storage) {
+            throw std::runtime_error("Shared NVFP4 verify output differs from individual dispatch");
+        }
+    }
+
+    // 3. MXFP4 SM120 narrow-batch Tensor Core verify (raw + prepacked + odd-K32 tail, M = 2, 4, 6, 8).
+    if (cuda_ops::mxfp4_native_supported()) {
+        const std::array<std::pair<int, int>, 5> mx_shapes{{
+            {1024, 2048}, {2048, 2048}, {4096, 2048}, {2048, 4096}, {1027, 2016},
+        }};
+        for (const auto& [N, K] : mx_shapes) {
+            const HostTensor hw = make_fp4_weight(DType::MXFP4, N, K, 9000u + N + K);
+            const Tensor dw = ctx.upload(hw, false);
+            const Tensor dw_f32 = ctx.upload(model_io::to_f32_host(hw), false);
+            auto rewind_w = arena.scoped_rewind();
+            void* prepacked = arena.alloc(cuda_ops::mxfp4_native_weight_bytes(N, K));
+            cuda_ops::pack_mxfp4_native_weights(dw.ptr(), prepacked, N, K, ctx.stream());
+
+            for (const int M : {2, 4, 6, 8}) {
+                auto rewind = arena.scoped_rewind();
+                const HostTensor hx = rand_f32({M, K}, rng, 0.6f);
+                const Tensor dx = ctx.upload(hx, false);
+                Tensor dy_raw = arena.alloc_tensor({M, N}, DType::F32);
+                Tensor dy_pre = arena.alloc_tensor({M, N}, DType::F32);
+                Tensor dy_ref = arena.alloc_tensor({M, N}, DType::F32);
+
+                if (!cuda_ops::try_mxfp4_verify_tc_f32(dx.ptr<float>(), nullptr, nullptr, nullptr,
+                                                       dw.ptr(), nullptr, dy_raw.ptr<float>(),
+                                                       M, N, K, 0.0f, arena, ctx.stream())) {
+                    throw std::runtime_error("SM120 MXFP4 raw verify TC declined");
+                }
+                if (!cuda_ops::try_mxfp4_verify_tc_f32(dx.ptr<float>(), nullptr, nullptr, nullptr,
+                                                       nullptr, prepacked, dy_pre.ptr<float>(),
+                                                       M, N, K, 0.0f, arena, ctx.stream())) {
+                    throw std::runtime_error("SM120 MXFP4 prepacked verify TC declined");
+                }
+                cuda_ops::linear_f32(dx.ptr<float>(), dw_f32.ptr<float>(), dy_ref.ptr<float>(), M, N, K, ctx.stream());
+                const auto raw_host = ctx.download(dy_raw);
+                const auto pre_host = ctx.download(dy_pre);
+                const auto ref_host = ctx.download(dy_ref);
+                if (raw_host.storage != pre_host.storage) {
+                    throw std::runtime_error("SM120 MXFP4 raw vs prepacked verify TC outputs differ");
+                }
+                const auto [rl2, cs] = check_parity(
+                    raw_host.data<float>(), ref_host.data<float>(), static_cast<size_t>(M) * N,
+                    "MXFP4 TC verify M=" + std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K));
+                worst_rel_l2 = std::max(worst_rel_l2, rl2);
+                worst_cos = std::min(worst_cos, cs);
+
+                // Verify dispatch_linear routes MXFP4 M=6,8 (>= 1 MiB) onto SM120 FP4 TC.
+                if (M >= 6 && N == 2048 && K == 2048 && cuda_ops::mxfp4_native_enabled()) {
+                    CudaLinearObservation obs{};
+                    Tensor dy_disp = arena.alloc_tensor({M, N}, DType::F32);
+                    dispatch_linear(ctx, dx.ptr<float>(), dw, dy_disp.ptr<float>(), M, N, K, true, true, &obs);
+                    if (obs.execution != CudaLinearExecution::Mxfp4Tensor || !obs.batched ||
+                        ctx.download(dy_disp).storage != raw_host.storage) {
+                        throw std::runtime_error("MXFP4 dispatch_linear M>=5 did not match SM120 FP4 TC");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "  [PASS] SM120 NVFP4/NVFP4_SCALED/MXFP4 narrow-batch verify TC (M=2,4,6,8): "
+              << "worst_rel_l2=" << worst_rel_l2 << " min_cos=" << worst_cos << "\n";
+}
+
 void test_review_cuda_kernels(CudaContext& ctx) {
+    test_nvfp4_mxfp4_narrow_verify_tc(ctx);
     test_dense_upload(ctx);
     test_wave_d_fused_projection(ctx);
     test_wave_d_mla(ctx);

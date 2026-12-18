@@ -4,6 +4,7 @@
 #include "mmq_stream_k.cuh"
 #include "moe_grouped_mmq.cuh"
 #include "nvfp4_sm120.cuh"
+#include "nvfp4_verify_tc.cuh"
 #include "../epilogue/epilogue_common.cuh"
 #include "../epilogue/gated_residual.h"
 
@@ -1382,7 +1383,8 @@ bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N,
         reinterpret_cast<uintptr_t>(prepacked) % 16 || (M - 1) / 64 >= 65535 || !mxfp4_native_supported())
         return false;
     const auto aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
-    const auto bytes = mxfp4_sm120::panel_bytes(M, K) + (prepacked ? 0 : mxfp4_sm120::panel_bytes(N, K));
+    const bool need_weight_panel = !prepacked && M > 8;
+    const auto bytes = mxfp4_sm120::panel_bytes(M, K) + (need_weight_panel ? mxfp4_sm120::panel_bytes(N, K) : 0);
     if (aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
     auto rewind = scratch.scoped_rewind();
     mxfp4_sm120::launch(static_cast<const BlockQ8_1*>(x), w, prepacked, y, M, N, K, scratch.alloc(bytes), stream);
@@ -1402,9 +1404,113 @@ bool nvfp4_native_supported() {
 #endif
 }
 
+bool try_nvfp4_verify_tc_f32(const float* x, const float* residual, const float* norm_w,
+                             float* res_out, const void* w, DType w_dtype, float* y,
+                             int M, int N, int K, float eps,
+                             CudaArena& scratch, cudaStream_t stream) {
+#ifdef FUSIONRT_NVFP4_SM120
+    if ((w_dtype != DType::NVFP4 && w_dtype != DType::NVFP4_SCALED) ||
+        M < 2 || M > 8 || N <= 0 || K <= 0 || K % 64 != 0 ||
+        !x || !w || !y || (!residual && res_out) ||
+        reinterpret_cast<uintptr_t>(w) % 4 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 ||
+        (residual && reinterpret_cast<uintptr_t>(residual) % 16 != 0) ||
+        (res_out && reinterpret_cast<uintptr_t>(res_out) % 16 != 0) ||
+        (norm_w && reinterpret_cast<uintptr_t>(norm_w) % 16 != 0) ||
+        reinterpret_cast<uintptr_t>(y) % alignof(float) != 0 ||
+        !nvfp4_native_supported()) {
+        return false;
+    }
+    const size_t bytes = nvfp4_sm120::act_bytes(M, K);
+    const size_t aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
+    if (bytes == 0 || aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
+    auto rewind = scratch.scoped_rewind();
+    void* act_buf = scratch.alloc(bytes);
+    nvfp4_sm120::quantize_add_rmsnorm_f32(x, residual, norm_w, res_out, eps, act_buf, M, K, stream);
+    nvfp4_sm120::gemm_verify_tc(act_buf, w, w_dtype, y, M, N, K, stream);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void)x; (void)residual; (void)norm_w; (void)res_out; (void)w; (void)w_dtype; (void)y;
+    (void)M; (void)N; (void)K; (void)eps; (void)scratch; (void)stream;
+    return false;
+#endif
+}
+
+bool try_nvfp4_verify_tc_shared_f32(const float* x, const Nvfp4VerifyTarget* targets,
+                                    int target_count, int M, int K,
+                                    CudaArena& scratch, cudaStream_t stream) {
+#ifdef FUSIONRT_NVFP4_SM120
+    if (!x || !targets || target_count <= 0 || M < 2 || M > 8 || K <= 0 || K % 64 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || !nvfp4_native_supported()) {
+        return false;
+    }
+    for (int i = 0; i < target_count; ++i) {
+        const auto& t = targets[i];
+        if (!t.weight || !t.output || t.N <= 0 ||
+            (t.dtype != DType::NVFP4 && t.dtype != DType::NVFP4_SCALED) ||
+            reinterpret_cast<uintptr_t>(t.weight) % 4 != 0 ||
+            reinterpret_cast<uintptr_t>(t.output) % alignof(float) != 0) {
+            return false;
+        }
+    }
+    const size_t bytes = nvfp4_sm120::act_bytes(M, K);
+    const size_t aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
+    if (bytes == 0 || aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
+    auto rewind = scratch.scoped_rewind();
+    void* act_buf = scratch.alloc(bytes);
+    nvfp4_sm120::quantize_f32(x, nullptr, 0.0f, act_buf, M, K, stream, false);
+    for (int i = 0; i < target_count; ++i) {
+        const auto& t = targets[i];
+        nvfp4_sm120::gemm_verify_tc(act_buf, t.weight, t.dtype, t.output, M, t.N, K, stream);
+    }
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void)x; (void)targets; (void)target_count; (void)M; (void)K; (void)scratch; (void)stream;
+    return false;
+#endif
+}
+
+bool try_mxfp4_verify_tc_f32(const float* x, const float* residual, const float* norm_w,
+                             float* res_out, const void* w, const void* prepacked, float* y,
+                             int M, int N, int K, float eps,
+                             CudaArena& scratch, cudaStream_t stream) {
+#ifdef FUSIONRT_MXFP4_SM120
+    if (M < 2 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
+        !x || (!w && !prepacked) || !y || (!residual && res_out) ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 ||
+        (residual && reinterpret_cast<uintptr_t>(residual) % 16 != 0) ||
+        (res_out && reinterpret_cast<uintptr_t>(res_out) % 16 != 0) ||
+        (norm_w && reinterpret_cast<uintptr_t>(norm_w) % 16 != 0) ||
+        (prepacked && reinterpret_cast<uintptr_t>(prepacked) % 16 != 0) ||
+        reinterpret_cast<uintptr_t>(y) % alignof(float) != 0 ||
+        !mxfp4_native_supported()) {
+        return false;
+    }
+    const size_t bytes = mxfp4_sm120::verify_act_bytes(M, K);
+    const size_t aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
+    if (bytes == 0 || aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
+    auto rewind = scratch.scoped_rewind();
+    void* act_buf = scratch.alloc(bytes);
+    mxfp4_sm120::launch_verify_tc_f32(x, residual, norm_w, res_out, w, prepacked, y,
+                                      M, N, K, eps, act_buf, stream);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void)x; (void)residual; (void)norm_w; (void)res_out; (void)w; (void)prepacked; (void)y;
+    (void)M; (void)N; (void)K; (void)eps; (void)scratch; (void)stream;
+    return false;
+#endif
+}
+
 bool try_nvfp4_native_f32(const float* x, const float* norm_w, const void* w, DType w_dtype, float* y,
                           int M, int N, int K, float eps, CudaArena& scratch, cudaStream_t stream) {
 #ifdef FUSIONRT_NVFP4_SM120
+    if (M >= 2 && M <= 8) {
+        return try_nvfp4_verify_tc_f32(x, nullptr, norm_w, nullptr, w, w_dtype, y,
+                                       M, N, K, eps, scratch, stream);
+    }
     if ((w_dtype != DType::NVFP4 && w_dtype != DType::NVFP4_SCALED) ||
         M < 16 || N <= 0 || K <= 0 || K % 64 != 0 ||
         !x || !w || !y || reinterpret_cast<uintptr_t>(w) % 4 != 0 ||
