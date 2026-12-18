@@ -463,6 +463,12 @@ void test_thinking_and_prefix_anchor() {
         };
         if (opts.open_thought) {
             emit_seq(think_tokens);
+            if (captured.size() == 5) {
+                // Simulate EOS inside unclosed <think> on the 5th request to verify reasoning_close_retry.
+                ++stats.generated_tokens;
+                (void)opts.on_token(qwen_tok.eos_id());
+                return;
+            }
             emit_seq({opts.think_close_id});
         }
         emit_seq(answer_tokens);
@@ -503,12 +509,19 @@ void test_thinking_and_prefix_anchor() {
     const auto chat_min_sse = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"minimal","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}})");
     const auto resp_low = post("/v1/responses", R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32})");
     const auto msg_budget = post("/v1/messages", R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})");
+    const auto close_retry = post(chat_route, R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"low","max_tokens":64})");
 
     server.request_stop();
     server.join();
     outcome.get();
 
-    check(captured.size() == 4, "Expected one call per exercised HTTP request");
+    check(captured.size() == 6, "Expected 4 baseline calls + 2 calls for reasoning_close_retry");
+    {
+        const auto cr_json = JsonValue::parse(close_retry.substr(close_retry.find("\r\n\r\n") + 4)).as_object();
+        const auto& cr_msg = cr_json.at("choices").as_array().front().as_object().at("message").as_object();
+        check(cr_msg.at("reasoning_content").as_string() == "step1step2" && cr_msg.at("content").as_string() == "final",
+              "reasoning_close_retry did not recover final answer after unclosed <think> EOS");
+    }
     check(!captured[0].open_thought && captured[0].thinking_budget == 0 && captured[0].prefix_anchor_tokens > 0 &&
           captured[0].think_close_id == close_id, "Chat reasoning_effort=none options mismatch");
     check(captured[1].open_thought && captured[1].thinking_budget == 0 && captured[1].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,

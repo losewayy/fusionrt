@@ -476,6 +476,41 @@ void test_agent_protocols() {
     named.push("</function></tool_call>");
     named.finish();
     check(calls.size() == 3 && calls.back().arguments.empty(), "Forced XML zero-argument tool");
+    {
+        // Strata-inspired ToolParser resilience: code-fence isolation, quoted
+        // </parameter> inside file edits, unambiguous MCP alias, drifted openers,
+        // <arguments> JSON body, anyOf + Python booleans.
+        AgentRequest rec_req;
+        rec_req.tools.push_back({"mcp__fs__edit", "", JsonValue::parse(
+            R"({"type":"object","properties":{"content":{"type":"string"},"flag":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}})").as_object()});
+        AgentPrompt rec_prompt;
+        rec_prompt.tool_syntax = ToolSyntax::tagged_xml;
+        rec_prompt.reasoning_template = ReasoningTemplate::qwen4;
+        std::vector<ToolCall> rec_calls;
+        std::string rec_plain;
+        ToolParser rec_parser(rec_req, rec_prompt,
+            [&](std::string_view s) { rec_plain += s; },
+            [&](ToolCall c) { rec_calls.push_back(std::move(c)); });
+        const std::string payload =
+            "Example:\n```xml\n<tool_call>\n<function=mcp__fs__edit><parameter=content>ignored</parameter></function>\n</tool_call>\n```\n"
+            "<tool_call>\n<function:mcp_fs_edit>\n"
+            "<parameter=content>\nline1\n</parameter>\nline2\n</parameter>\n"
+            "<parameter=flag>True</parameter>\n"
+            "</tool_call>"
+            "<tool_call>\n<=functions.mcp__fs__edit>\n<arguments>{\"content\":\"via_args\"}</arguments></function>\n</tool_call>";
+        for (size_t i = 0; i < payload.size(); i += 7)
+            rec_parser.push(std::string_view(payload).substr(i, std::min<size_t>(7, payload.size() - i)));
+        rec_parser.finish();
+        check(rec_calls.size() == 2 && !rec_parser.truncated_call(), "ToolParser recovery call count");
+        check(rec_calls[0].name == "mcp__fs__edit" &&
+              rec_calls[0].arguments.at("content").as_string() == "line1\n</parameter>\nline2" &&
+              rec_calls[0].arguments.at("flag").is_bool() && std::get<bool>(rec_calls[0].arguments.at("flag").val),
+              "ToolParser quoted </parameter>, alias, missing </function>, and anyOf Python bool");
+        check(rec_calls[1].name == "mcp__fs__edit" &&
+              rec_calls[1].arguments.at("content").as_string() == "via_args",
+              "ToolParser <=functions.NAME> and <arguments> recovery");
+        check(rec_plain.find("<tool_call>") != std::string::npos, "Code-fenced <tool_call> must stay literal text");
+    }
     std::cout << "[agent] Request replay, tool extraction, and SSE completion passed\n";
 }
 

@@ -130,6 +130,8 @@ private:
     ReasoningTemplate reasoning_template_;
     bool quoted_ = false, escape_ = false;
     bool saw_text_ = false, truncated_call_ = false;
+    bool at_line_start_ = true, in_code_fence_ = false;
+    int fence_ticks_ = 0, line_indent_ = 0;
 };
 
 enum class Finish { stop, length, truncated_tool_call, stop_sequence, cancelled };

@@ -212,6 +212,7 @@ struct Completion {
     int reasoning_tokens = 0;
     agent::Finish finish = agent::Finish::length;
     std::string stop_sequence;
+    std::vector<int32_t> emitted_tokens;
 };
 
 int validate_output_budget(const ServeBackend& backend, const agent::GenerationParams& params, int context, size_t prompt) {
@@ -271,10 +272,23 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
-                       std::function<bool()> in_thought = {}) {
+                       std::function<bool()> in_thought = {}, std::function<bool()> on_keepalive = {}) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     bool connected = true;
+    auto last_wire = Clock::now();
+    constexpr auto kKeepaliveInterval = 10s;
+    const auto maybe_keepalive = [&]() {
+        if (!on_keepalive || !connected) return;
+        const auto now = Clock::now();
+        if (now - last_wire >= kKeepaliveInterval) {
+            last_wire = now;
+            connected = on_keepalive();
+        }
+    };
+    constexpr int kMaxIdenticalTokenRun = 256;
+    int32_t last_token_id = -1;
+    int identical_run = 0;
     auto opts = speculation.for_inputs(embeds);
     opts.sampling = params.sampling;
     opts.sampling.prompt_tokens = prompt.size();
@@ -286,11 +300,15 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.open_thought = open_thought;
     opts.prefix_anchor_tokens = prefix_anchor_tokens;
     turn.prefill(static_cast<int>(prompt.size()));
-    opts.on_prefill_progress = [&](int cached, int done, double partial) { turn.progress(cached, done, partial); };
+    opts.on_prefill_progress = [&](int cached, int done, double partial) {
+        turn.progress(cached, done, partial);
+        maybe_keepalive();
+    };
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
         turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
+        last_wire = Clock::now();
         return connected && !cancelled.load(std::memory_order_relaxed);
     };
     opts.on_token = [&](int32_t id) {
@@ -299,11 +317,22 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             completion.finish = agent::Finish::stop;
             return false;
         }
+        completion.emitted_tokens.push_back(id);
+        if (id == last_token_id) {
+            if (++identical_run >= kMaxIdenticalTokenRun) {
+                completion.finish = agent::Finish::length;
+                return false;
+            }
+        } else {
+            last_token_id = id;
+            identical_run = 1;
+        }
         const bool was_thought = in_thought && in_thought();
         connected = emit(stop.push(utf8.push(tokenizer.decode_token(id))));
         if (was_thought && in_thought && in_thought()) {
             ++completion.reasoning_tokens;
         }
+        maybe_keepalive();
         return connected && !stop.matched && !cancelled.load(std::memory_order_relaxed);
     };
     if (backend.begin) {
@@ -400,16 +429,35 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
     const auto id = prefix + std::to_string(created) + "-" + std::to_string(turn.id());
     const int limit = validate_output_budget(backend, request.generation, context, prompt.size());
     agent::EventSink event;
+    auto last_sse = Clock::now();
     if (request.generation.stream) {
         if (!start_stream(write, turn.id())) co_return;
-        event = [&write](std::string_view type, std::string_view data) { return send_event(write, type, data); };
+        event = [&write, &last_sse](std::string_view type, std::string_view data) {
+            last_sse = Clock::now();
+            return send_event(write, type, data);
+        };
     }
+    const std::function<bool()> sse_keepalive = request.generation.stream
+        ? std::function<bool()>([&write, &last_sse] {
+              if (Clock::now() - last_sse < 10s) return true;
+              last_sse = Clock::now();
+              return write(": keep-alive\n\n");
+          })
+        : std::function<bool()>{};
     agent::AgentResponse response(protocol, id, name, created, request.stream_usage, std::move(event));
     if (protocol != agent::Protocol::messages) response.start(static_cast<int>(prompt.size()));
     if (!response.connected()) co_return;
-    agent::ToolParser parser(request, rendered, [&](std::string_view text) { response.text(text); },
-                             [&](agent::ToolCall call) { response.call(std::move(call)); },
-                             [&](std::string_view thought) { response.thought(thought); });
+    bool emitted_answer = false;
+    agent::ToolParser parser(request, rendered,
+        [&](std::string_view text) {
+            if (text.find_first_not_of(" \t\r\n") != std::string_view::npos) emitted_answer = true;
+            response.text(text);
+        },
+        [&](agent::ToolCall call) {
+            emitted_answer = true;
+            response.call(std::move(call));
+        },
+        [&](std::string_view thought) { response.thought(thought); });
     try {
         Completion completion;
         auto generation = request.generation;
@@ -424,9 +472,42 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
             }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
-            [&] { return !constraint && parser.in_thought(); });
+            [&] { return !constraint && parser.in_thought(); }, sse_keepalive);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
+        // Reasoning close recovery: if the model emitted EOS inside an unclosed
+        // thinking block with zero answer/tool output, close reasoning in place
+        // and continue once from the live KV cache (no re-prefill).
+        const int remaining_after_thought = limit - completion.stats.generated_tokens;
+        if (!constraint && completion.finish == agent::Finish::stop && parser.in_thought() &&
+            !emitted_answer && rendered.think_close_id >= 0 && remaining_after_thought >= 16 &&
+            !cancelled.load(std::memory_order_relaxed)) {
+            std::vector<int32_t> retry_prompt;
+            retry_prompt.reserve(prompt.size() + completion.emitted_tokens.size() + 2);
+            retry_prompt.insert(retry_prompt.end(), prompt.begin(), prompt.end());
+            retry_prompt.insert(retry_prompt.end(), completion.emitted_tokens.begin(), completion.emitted_tokens.end());
+            retry_prompt.push_back(rendered.think_close_id);
+            parser.push(tokenizer.decode_token(rendered.think_close_id));
+            Completion retry_comp;
+            auto retry_gen = generation;
+            retry_gen.thinking_budget = 0;
+            auto retry_task = generate(backend, tokenizer, retry_prompt, retry_gen, remaining_after_thought - 1,
+                [&](const std::string& text) {
+                    parser.push(text);
+                    return response.connected();
+                }, nullptr, embeds, speculation, cancelled, retry_comp, turn, {},
+                system_prefix_tokens, false, rendered.think_close_id,
+                [&] { return parser.in_thought(); }, sse_keepalive);
+            for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
+            if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
+            completion.stats.generated_tokens += retry_comp.stats.generated_tokens;
+            completion.stats.decode_ms += retry_comp.stats.decode_ms;
+            completion.stats.spec_proposed += retry_comp.stats.spec_proposed;
+            completion.stats.spec_accepted += retry_comp.stats.spec_accepted;
+            completion.reasoning_tokens += retry_comp.reasoning_tokens;
+            completion.finish = retry_comp.finish;
+            completion.stop_sequence = retry_comp.stop_sequence;
+        }
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&
             !response.result().has_calls() && completion.finish == agent::Finish::stop) {

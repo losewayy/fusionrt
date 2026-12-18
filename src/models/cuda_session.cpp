@@ -1569,17 +1569,26 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     auto& slot = active();
     int prefix = best.prefix;
     // An automatically added second device slot is still part of the single-slot
-    // user's cache policy. A short request may not discard both long histories.
+    // user's cache policy. A short request may not discard both long histories,
+    // and evicting a long live slot preserves it in the archive tier.
     const bool short_turn = static_cast<size_t>(length) < kProtectedPrefixTokens;
     const auto archive_if_needed = [&](int keep_prefix) {
         const auto kept = static_cast<size_t>(keep_prefix);
-        return secondary_cache_slot_enabled_ && (cuda_slots_.size() == 1 || short_turn) && !best.append &&
+        return secondary_cache_slot_enabled_ && !best.append &&
             slot.cached_tokens.size() >= kept && slot.cached_tokens.size() - kept >= kProtectedPrefixTokens &&
             // A short unrelated turn may use free capacity, but must not evict a long archive.
             archive_slot(ctx, slot, mtp_hidden != nullptr, keep_prefix,
                          !short_turn);
     };
     if (best.from_archive) {
+        // Non-destructive subagent borrow: when an incoming request matches only
+        // an interior prefix (e.g., pinned system-prompt anchor) of a much longer
+        // archived conversation, fork [0, prefix) via paged-KV CoW while keeping
+        // the archived donor intact and guarded from self-eviction.
+        const auto& candidate_archive = archived_slots_[best.index];
+        const bool borrow_archive = prefix > 0 &&
+            static_cast<size_t>(prefix) < candidate_archive.cached_tokens.size() &&
+            candidate_archive.cached_tokens.size() - static_cast<size_t>(prefix) >= kProtectedPrefixTokens;
         auto incoming = std::move(archived_slots_[best.index]);
         archived_slots_.erase(archived_slots_.begin() + static_cast<std::ptrdiff_t>(best.index));
         try {
@@ -1595,10 +1604,22 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         cuda_kv_pool_.truncate(slot.pages, 0);
         forget_tokens();
         slot.last_used = ++slot_clock_;
-        slot.checkpoints = std::move(incoming.checkpoints);
-        slot.pages = std::move(incoming.pages);
-        slot.mtp_kv_valid_len = incoming.mtp_kv_valid_len;
-        truncate(prefix);
+        if (borrow_archive) {
+            incoming.last_used = ++slot_clock_;
+            archived_slots_.push_back(std::move(incoming));
+            const auto& donor = archived_slots_.back();
+            slot.checkpoints.clear();
+            for (const auto& entry : donor.checkpoints) {
+                if (entry.tokens <= prefix) slot.checkpoints.push_back(entry);
+            }
+            cuda_kv_pool_.fork(slot.pages, donor.pages, prefix);
+            slot.mtp_kv_valid_len = std::min(donor.mtp_kv_valid_len, prefix);
+        } else {
+            slot.checkpoints = std::move(incoming.checkpoints);
+            slot.pages = std::move(incoming.pages);
+            slot.mtp_kv_valid_len = incoming.mtp_kv_valid_len;
+            truncate(prefix);
+        }
     } else {
         if (target == best.index || short_turn) archive_if_needed(target == best.index ? prefix : 0);
         forget_tokens();
