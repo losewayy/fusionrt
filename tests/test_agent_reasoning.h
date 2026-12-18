@@ -449,6 +449,23 @@ inline void test_native_reasoning() {
             {"enable_thinking", true}};
         check(render_jinja_template(jinja_src, jctx) == "<USER>hello</USER><THINK>",
               "Jinja2 evaluator handles macros, namespace, loops, filters, and conditionals");
+        const std::string jinja_adv = R"jinja(
+{%- for m in items[::-1] -%}
+{%- if m is not none and m.get('pos') is not none -%}{{ m.pos }}{%- endif -%}
+{%- if loop.previtem and loop.previtem.pos != m.pos -%}-{%- endif -%}
+{%- if loop.nextitem -%},{%- endif -%}
+{%- endfor -%}|
+{%- for x in items | sort(attribute='pos') -%}{{ x.tag }}{%- endfor -%}|
+{{- (missing.get('x') if missing is mapping else 'ok') -}}
+)jinja";
+        JsonObject jadv_ctx{
+            {"items", JsonArray{
+                JsonObject{{"pos", 2}, {"tag", "b"}},
+                JsonObject{{"pos", 1}, {"tag", "a"}},
+                JsonObject{{"pos", 3}, {"tag", "c"}}}},
+            {"missing", JsonValue(nullptr)}};
+        check(render_jinja_template(jinja_adv, jadv_ctx) == "3,1-,2-|abc|ok",
+              "Jinja2 evaluator handles negative slice step, loop.previtem/nextitem, |sort(attribute), and short-circuit");
         TestTempDirectory jtmp{"jinja_override"};
         const auto jfile = jtmp.dir / "custom.jinja";
         {

@@ -660,15 +660,63 @@ private:
         if (!match(k)) throw JinjaError(std::string("Expected ") + what + " in Jinja expression");
     }
 
+    struct ScopedEval {
+        bool& flag;
+        bool prev;
+        ScopedEval(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+        ~ScopedEval() { flag = prev; }
+    };
+
+    bool has_top_level_ternary_if() const {
+        int depth = 0;
+        for (size_t i = pos_; i < toks_.size(); ++i) {
+            const auto k = toks_[i].kind;
+            if (k == TokKind::lparen || k == TokKind::lbrack || k == TokKind::lbrace) ++depth;
+            else if (k == TokKind::rparen || k == TokKind::rbrack || k == TokKind::rbrace) {
+                if (depth == 0) return false;
+                --depth;
+            } else if (depth == 0) {
+                if (k == TokKind::eof || k == TokKind::comma || k == TokKind::colon) return false;
+                if (k == TokKind::ident && toks_[i].text == "if") return true;
+            }
+        }
+        return false;
+    }
+
     Value parse_ternary() {
+        if (eval_ && has_top_level_ternary_if()) {
+            const size_t lhs_pos = pos_;
+            {
+                ScopedEval skip(eval_, false);
+                (void)parse_or();
+            }
+            if (match_kw("if")) {
+                Value cond = parse_or();
+                if (cond.truthy()) {
+                    if (match_kw("else")) {
+                        ScopedEval skip(eval_, false);
+                        (void)parse_ternary();
+                    }
+                    const size_t end_pos = pos_;
+                    pos_ = lhs_pos;
+                    Value lhs = parse_or();
+                    pos_ = end_pos;
+                    return lhs;
+                }
+                if (match_kw("else")) return parse_ternary();
+                return Value::from_json(JsonValue(std::string{}));
+            }
+            pos_ = lhs_pos;
+        }
         Value lhs = parse_or();
         if (match_kw("if")) {
             Value cond = parse_or();
             if (match_kw("else")) {
+                ScopedEval guard(eval_, eval_ && !cond.truthy());
                 Value rhs = parse_ternary();
-                return cond.truthy() ? lhs : rhs;
+                return !eval_ ? Value::undef() : (cond.truthy() ? lhs : rhs);
             }
-            return cond.truthy() ? lhs : Value::from_json(JsonValue(std::string{}));
+            return !eval_ ? Value::undef() : (cond.truthy() ? lhs : Value::from_json(JsonValue(std::string{})));
         }
         return lhs;
     }
@@ -676,8 +724,10 @@ private:
     Value parse_or() {
         Value v = parse_and();
         while (match_kw("or")) {
+            const bool eval_rhs = eval_ && !v.truthy();
+            ScopedEval guard(eval_, eval_rhs);
             Value r = parse_and();
-            if (!v.truthy()) v = std::move(r);
+            if (eval_rhs) v = std::move(r);
         }
         return v;
     }
@@ -685,39 +735,47 @@ private:
     Value parse_and() {
         Value v = parse_not();
         while (match_kw("and")) {
+            const bool eval_rhs = eval_ && v.truthy();
+            ScopedEval guard(eval_, eval_rhs);
             Value r = parse_not();
-            if (v.truthy()) v = std::move(r);
+            if (eval_rhs) v = std::move(r);
         }
         return v;
     }
 
     Value parse_not() {
-        if (match_kw("not")) return Value::from_json(JsonValue(!parse_not().truthy()));
+        if (match_kw("not")) {
+            Value v = parse_not();
+            return eval_ ? Value::from_json(JsonValue(!v.truthy())) : Value::undef();
+        }
         return parse_compare();
     }
 
     Value parse_compare() {
         Value v = parse_concat();
         while (true) {
-            if (match(TokKind::eq)) { v = Value::from_json(JsonValue(values_equal(v, parse_concat()))); }
-            else if (match(TokKind::ne)) { v = Value::from_json(JsonValue(!values_equal(v, parse_concat()))); }
-            else if (match(TokKind::lt)) { v = Value::from_json(JsonValue(compare_values(v, parse_concat()) < 0)); }
-            else if (match(TokKind::le)) { v = Value::from_json(JsonValue(compare_values(v, parse_concat()) <= 0)); }
-            else if (match(TokKind::gt)) { v = Value::from_json(JsonValue(compare_values(v, parse_concat()) > 0)); }
-            else if (match(TokKind::ge)) { v = Value::from_json(JsonValue(compare_values(v, parse_concat()) >= 0)); }
-            else if (match_kw("in")) { v = Value::from_json(JsonValue(contains_value(parse_concat(), v))); }
+            if (match(TokKind::eq)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(values_equal(v, r))); }
+            else if (match(TokKind::ne)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(!values_equal(v, r))); }
+            else if (match(TokKind::lt)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(compare_values(v, r) < 0)); }
+            else if (match(TokKind::le)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(compare_values(v, r) <= 0)); }
+            else if (match(TokKind::gt)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(compare_values(v, r) > 0)); }
+            else if (match(TokKind::ge)) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(compare_values(v, r) >= 0)); }
+            else if (match_kw("in")) { Value r = parse_concat(); if (eval_) v = Value::from_json(JsonValue(contains_value(r, v))); }
             else if (cur().kind == TokKind::ident && cur().text == "not" &&
                      peek().kind == TokKind::ident && peek().text == "in") {
                 pos_ += 2;
-                v = Value::from_json(JsonValue(!contains_value(parse_concat(), v)));
+                Value r = parse_concat();
+                if (eval_) v = Value::from_json(JsonValue(!contains_value(r, v)));
             } else if (match_kw("is")) {
                 bool neg = match_kw("not");
                 if (cur().kind != TokKind::ident) throw JinjaError("Expected test name after 'is'");
                 std::string test_name = take().text;
                 CallArgs args;
                 if (cur().kind == TokKind::lparen) args = parse_call_args();
-                bool ok = apply_test(v, test_name, args);
-                v = Value::from_json(JsonValue(neg ? !ok : ok));
+                if (eval_) {
+                    bool ok = apply_test(v, test_name, args);
+                    v = Value::from_json(JsonValue(neg ? !ok : ok));
+                }
             } else break;
         }
         return v;
@@ -777,19 +835,25 @@ private:
                 }
             } else if (match(TokKind::slash)) {
                 Value r = parse_unary();
-                const double d = r.json.as_double();
-                if (d == 0.0) throw JinjaError("Division by zero in Jinja template");
-                v = Value::from_json(JsonValue(v.json.as_double() / d));
+                if (eval_) {
+                    const double d = r.json.as_double();
+                    if (d == 0.0) throw JinjaError("Division by zero in Jinja template");
+                    v = Value::from_json(JsonValue(v.json.as_double() / d));
+                }
             } else if (match(TokKind::dslash)) {
                 Value r = parse_unary();
-                const double d = r.json.as_double();
-                if (d == 0.0) throw JinjaError("Division by zero in Jinja template");
-                v = Value::from_json(JsonValue(static_cast<int64_t>(std::floor(v.json.as_double() / d))));
+                if (eval_) {
+                    const double d = r.json.as_double();
+                    if (d == 0.0) throw JinjaError("Division by zero in Jinja template");
+                    v = Value::from_json(JsonValue(static_cast<int64_t>(std::floor(v.json.as_double() / d))));
+                }
             } else if (match(TokKind::percent)) {
                 Value r = parse_unary();
-                const int64_t d = r.json.as_int();
-                if (d == 0) throw JinjaError("Modulo by zero in Jinja template");
-                v = Value::from_json(JsonValue(v.json.as_int() % d));
+                if (eval_) {
+                    const int64_t d = r.json.as_int();
+                    if (d == 0) throw JinjaError("Modulo by zero in Jinja template");
+                    v = Value::from_json(JsonValue(v.json.as_int() % d));
+                }
             } else break;
         }
         return v;
@@ -831,30 +895,30 @@ private:
                 std::string attr = take().text;
                 if (cur().kind == TokKind::lparen) {
                     CallArgs args = parse_call_args();
-                    v = call_method(v, attr, args);
+                    if (eval_) v = call_method(v, attr, args);
                 } else {
-                    v = get_attr(v, attr);
+                    if (eval_) v = get_attr(v, attr);
                 }
             } else if (match(TokKind::lbrack)) {
-                // Support both index [i] and slice [start:stop]
-                std::optional<Value> start, stop;
+                // Support both index [i] and slice [start:stop:step]
+                std::optional<Value> start, stop, step;
                 bool is_slice = false;
                 if (cur().kind != TokKind::colon) start = parse_ternary();
                 if (match(TokKind::colon)) {
                     is_slice = true;
                     if (cur().kind != TokKind::rbrack && cur().kind != TokKind::colon) stop = parse_ternary();
                     if (match(TokKind::colon)) {
-                        if (cur().kind != TokKind::rbrack) (void)parse_ternary();  // step (ignored if 1)
+                        if (cur().kind != TokKind::rbrack) step = parse_ternary();
                     }
                 }
                 expect(TokKind::rbrack, "']'");
-                v = is_slice ? apply_slice(v, start, stop) : get_index(v, start ? *start : Value::undef());
+                if (eval_) v = is_slice ? apply_slice(v, start, stop, step) : get_index(v, start ? *start : Value::undef());
             } else if (match(TokKind::pipe)) {
                 if (cur().kind != TokKind::ident) throw JinjaError("Expected filter name after '|'");
                 std::string fname = take().text;
                 CallArgs args;
                 if (cur().kind == TokKind::lparen) args = parse_call_args();
-                v = apply_filter(v, fname, args);
+                if (eval_) v = apply_filter(v, fname, args);
             } else break;
         }
         return v;
@@ -912,9 +976,9 @@ private:
             if (name == "none" || name == "None") return Value::from_json(JsonValue(nullptr));
             if (cur().kind == TokKind::lparen) {
                 CallArgs args = parse_call_args();
-                return call_global(name, args);
+                return eval_ ? call_global(name, args) : Value::undef();
             }
-            return env_.lookup(name);
+            return eval_ ? env_.lookup(name) : Value::undef();
         }
         throw JinjaError("Unexpected token in Jinja primary expression: " + t.text);
     }
@@ -966,28 +1030,46 @@ private:
         return Value::undef();
     }
 
-    static Value apply_slice(const Value& obj, const std::optional<Value>& start, const std::optional<Value>& stop) {
-        auto clamp_idx = [](int64_t idx, int64_t len) -> size_t {
-            if (idx < 0) idx += len;
-            if (idx < 0) idx = 0;
-            if (idx > len) idx = len;
-            return static_cast<size_t>(idx);
+    static Value apply_slice(const Value& obj, const std::optional<Value>& start,
+                             const std::optional<Value>& stop, const std::optional<Value>& step_opt) {
+        const int64_t step = (step_opt && step_opt->is_int()) ? step_opt->json.as_int() : 1;
+        if (step == 0) throw JinjaError("Slice step cannot be zero in Jinja template");
+        auto slice_bounds = [&](int64_t len) -> std::pair<int64_t, int64_t> {
+            int64_t lo = 0, hi = 0;
+            if (step > 0) {
+                lo = (start && start->is_int()) ? start->json.as_int() : 0;
+                hi = (stop && stop->is_int()) ? stop->json.as_int() : len;
+                if (lo < 0) lo += len;
+                if (hi < 0) hi += len;
+                lo = std::clamp<int64_t>(lo, 0, len);
+                hi = std::clamp<int64_t>(hi, 0, len);
+            } else {
+                lo = (start && start->is_int()) ? start->json.as_int() : (len - 1);
+                hi = (stop && stop->is_int()) ? stop->json.as_int() : -len - 1;
+                if (lo < 0) lo += len;
+                if (stop && stop->is_int() && hi < 0) hi += len;
+                lo = std::clamp<int64_t>(lo, -1, len - 1);
+                hi = std::clamp<int64_t>(hi, -1, len - 1);
+            }
+            return {lo, hi};
         };
         if (obj.is_array()) {
             const auto& a = obj.json.as_array();
             const int64_t len = static_cast<int64_t>(a.size());
-            const size_t lo = start && start->is_int() ? clamp_idx(start->json.as_int(), len) : 0;
-            const size_t hi = stop && stop->is_int() ? clamp_idx(stop->json.as_int(), len) : a.size();
+            const auto [lo, hi] = slice_bounds(len);
             JsonArray out;
-            if (lo < hi) out.insert(out.end(), a.begin() + static_cast<ptrdiff_t>(lo), a.begin() + static_cast<ptrdiff_t>(hi));
+            for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step)
+                out.push_back(a[static_cast<size_t>(i)]);
             return Value::from_json(JsonValue(std::move(out)));
         }
         if (obj.is_string()) {
             const auto& s = obj.json.as_string();
             const int64_t len = static_cast<int64_t>(s.size());
-            const size_t lo = start && start->is_int() ? clamp_idx(start->json.as_int(), len) : 0;
-            const size_t hi = stop && stop->is_int() ? clamp_idx(stop->json.as_int(), len) : s.size();
-            return Value::from_json(JsonValue(lo < hi ? s.substr(lo, hi - lo) : std::string{}));
+            const auto [lo, hi] = slice_bounds(len);
+            std::string out;
+            for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step)
+                out.push_back(s[static_cast<size_t>(i)]);
+            return Value::from_json(JsonValue(std::move(out)));
         }
         return Value::undef();
     }
@@ -1213,6 +1295,67 @@ private:
             }
             return Value::from_json(JsonValue(std::move(out)));
         }
+        if (name == "sort") {
+            JsonArray arr;
+            if (v.is_array()) {
+                arr = v.json.as_array();
+            } else if (v.is_object()) {
+                for (const auto& [k, _] : v.as_object()) arr.emplace_back(k);
+            } else {
+                return v;
+            }
+            bool reverse = !args.pos.empty() && args.pos[0].truthy();
+            bool case_sensitive = args.pos.size() >= 2 && args.pos[1].truthy();
+            std::string attr = args.pos.size() >= 3 && args.pos[2].defined && !args.pos[2].is_null()
+                ? args.pos[2].to_string() : std::string{};
+            if (auto it = args.kw.find("reverse"); it != args.kw.end()) reverse = it->second.truthy();
+            if (auto it = args.kw.find("case_sensitive"); it != args.kw.end()) case_sensitive = it->second.truthy();
+            if (auto it = args.kw.find("attribute"); it != args.kw.end() && it->second.defined && !it->second.is_null())
+                attr = it->second.to_string();
+            auto resolve_key = [&](const JsonValue& item) -> Value {
+                Value cur = Value::from_json(item);
+                if (attr.empty()) return cur;
+                size_t start = 0;
+                while (start <= attr.size()) {
+                    const size_t dot = attr.find('.', start);
+                    const std::string part = dot == std::string::npos ? attr.substr(start) : attr.substr(start, dot - start);
+                    cur = get_attr(cur, part);
+                    if (dot == std::string::npos) break;
+                    start = dot + 1;
+                }
+                return cur;
+            };
+            auto cmp_val = [&](const auto& self, const Value& a, const Value& b) -> int {
+                if (a.is_number() && b.is_number()) return compare_values(a, b);
+                if (a.is_string() && b.is_string()) {
+                    std::string sa = a.json.as_string(), sb = b.json.as_string();
+                    if (!case_sensitive) {
+                        for (char& c : sa) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        for (char& c : sb) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    const int c = sa.compare(sb);
+                    return c < 0 ? -1 : c > 0 ? 1 : 0;
+                }
+                if (a.is_array() && b.is_array()) {
+                    const auto& la = a.json.as_array();
+                    const auto& lb = b.json.as_array();
+                    const size_t n = std::min(la.size(), lb.size());
+                    for (size_t i = 0; i < n; ++i) {
+                        const int c = self(self, Value::from_json(la[i]), Value::from_json(lb[i]));
+                        if (c != 0) return c;
+                    }
+                    return la.size() < lb.size() ? -1 : la.size() > lb.size() ? 1 : 0;
+                }
+                const std::string sa = a.to_string(), sb = b.to_string();
+                const int c = sa.compare(sb);
+                return c < 0 ? -1 : c > 0 ? 1 : 0;
+            };
+            std::stable_sort(arr.begin(), arr.end(), [&](const JsonValue& lhs, const JsonValue& rhs) {
+                const int c = cmp_val(cmp_val, resolve_key(lhs), resolve_key(rhs));
+                return reverse ? (c > 0) : (c < 0);
+            });
+            return Value::from_json(JsonValue(std::move(arr)));
+        }
         if (name == "safe" || name == "escape") return v;
         throw JinjaError("Unsupported filter in Jinja template: |" + std::string(name));
     }
@@ -1282,6 +1425,7 @@ private:
     std::vector<Token> toks_;
     size_t pos_ = 0;
     Env& env_;
+    bool eval_ = true;
 };
 
 Value eval_expr(std::string_view expr_src, Env& env) {
@@ -1359,6 +1503,8 @@ void exec_nodes(const NodeList& nodes, Env& env, std::string& out) {
                         {"index0", i}, {"index", i + 1},
                         {"revindex", len - i}, {"revindex0", len - i - 1},
                         {"first", i == 0}, {"last", i + 1 == len}, {"length", len}};
+                    if (i > 0) loop_obj["previtem"] = items[static_cast<size_t>(i - 1)];
+                    if (i + 1 < len) loop_obj["nextitem"] = items[static_cast<size_t>(i + 1)];
                     env.set_local("loop", Value::from_json(JsonValue(std::move(loop_obj))));
                     if (node->vars.size() == 1) {
                         env.set_local(node->vars[0], Value::from_json(items[static_cast<size_t>(i)]));
