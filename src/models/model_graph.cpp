@@ -266,10 +266,10 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
 }  // namespace
 
 void CudaModelWeights::rebuild_ir() {
-    if (cfg_.qwen4exp.enabled()) {
+    if (cfg_.qwen4exp.enabled() || cfg_.deepseek_v4.enabled()) {
         MiniGraph stub;
         stub.hidden_size = cfg_.dense.hidden_size;
-        stub.input_value = stub.new_value(stub.hidden_size, "qwen4exp_in");
+        stub.input_value = stub.new_value(stub.hidden_size, cfg_.deepseek_v4.enabled() ? "deepseek_v4_in" : "qwen4exp_in");
         stub.output_value = stub.input_value;
         raw_ir_graph_ = stub;
         fused_ir_graph_ = stub;

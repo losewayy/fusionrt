@@ -2581,6 +2581,205 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.cfg.arch = saw_gdn ? "hybrid" : "moe";
         return true;
     }
+
+    if (norm_arch == "deepseek_v4") {
+        const std::string dbase = "model.";
+        int ctx_len = get_int("max_position_embeddings", 4096);
+        if (ctx_len <= 0) ctx_len = 4096;
+        if (max_seq_override > 0) ctx_len = max_seq_override;
+        else ctx_len = std::min(ctx_len, 4096);
+
+        out.cfg.model_architecture = "deepseek_v4";
+        out.cfg.vocab_size = vocab;
+        out.cfg.num_layers = num_layers;
+        out.cfg.dense.hidden_size = H;
+        out.cfg.dense.num_attention_heads = nq;
+        out.cfg.dense.num_key_value_heads = 1;
+        out.cfg.dense.head_dim = hd;
+        out.cfg.dense.intermediate_size = inter;
+        out.cfg.dense.max_seq_len = ctx_len;
+        out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
+        out.cfg.dense.rope_neox = false;
+
+        auto& v4 = out.cfg.deepseek_v4;
+        v4.hc_mult = get_int("hc_mult", 4);
+        v4.hc_sinkhorn_iters = get_int("hc_sinkhorn_iters", 20);
+        v4.hc_eps = get_flt("hc_eps", 1e-6f);
+        v4.q_lora_rank = get_int("q_lora_rank", 1024);
+        v4.o_groups = get_int("o_groups", 8);
+        v4.o_lora_rank = get_int("o_lora_rank", 1024);
+        v4.sliding_window = global_sliding_window > 0 ? global_sliding_window : get_int("sliding_window", 128);
+        v4.index_n_heads = get_int("index_n_heads", 64);
+        v4.index_head_dim = get_int("index_head_dim", 128);
+        v4.index_topk = get_int("index_topk", 512);
+        v4.csa_compress_rate = get_int("compress_rate_csa", 4);
+        v4.hca_compress_rate = get_int("compress_rate_hca", 128);
+        if (const auto* cr = lookup_value("compress_rates"); cr && cr->is_object()) {
+            const auto& cro = cr->as_object();
+            if (auto it = cro.find("compressed_sparse_attention"); it != cro.end() && it->second.is_int())
+                v4.csa_compress_rate = static_cast<int>(it->second.as_int());
+            if (auto it = cro.find("heavily_compressed_attention"); it != cro.end() && it->second.is_int())
+                v4.hca_compress_rate = static_cast<int>(it->second.as_int());
+        }
+        const float prf = get_flt("partial_rotary_factor", 64.0f / 512.0f);
+        v4.rope_dim = static_cast<int>(hd * prf) & ~1;
+        out.cfg.dense.partial_rotary_factor = static_cast<float>(v4.rope_dim) / static_cast<float>(hd);
+
+        const JsonObject* rp_main = nullptr;
+        const JsonObject* rp_comp = nullptr;
+        if (const auto* rp = lookup_value("rope_parameters"); rp && rp->is_object()) {
+            const auto& rpo = rp->as_object();
+            if (auto it = rpo.find("main"); it != rpo.end() && it->second.is_object()) rp_main = &it->second.as_object();
+            if (auto it = rpo.find("compress"); it != rpo.end() && it->second.is_object()) rp_comp = &it->second.as_object();
+        }
+        auto build_inv_freq = [&](const JsonObject* obj, double def_theta) {
+            const double theta = obj_number(obj, "rope_theta", static_cast<float>(def_theta));
+            const float local_prf = obj_number(obj, "partial_rotary_factor", prf);
+            const int rdim = static_cast<int>(hd * local_prf) & ~1;
+            const int pairs = std::max(1, rdim / 2);
+            const std::string rtype = obj_string(obj, "rope_type", obj_string(obj, "type", "default"));
+            auto inv = HostTensor::create({pairs}, DType::F32);
+            HostTensor factors;
+            if (rtype != "default" && rtype != "none") {
+                factors = compute_gqa_rope_factors(
+                    rtype, theta, rdim,
+                    obj_number(obj, "factor", 1.0f),
+                    obj_number(obj, "low_freq_factor", 1.0f),
+                    obj_number(obj, "high_freq_factor", 4.0f),
+                    obj_number(obj, "original_max_position_embeddings", static_cast<float>(ctx_len)),
+                    obj_number(obj, "beta_fast", 32.0f),
+                    obj_number(obj, "beta_slow", 1.0f),
+                    local_prf);
+            }
+            for (int p = 0; p < pairs; ++p) {
+                double f = std::pow(theta, -2.0 * p / rdim);
+                if (!factors.bytes().empty()) f /= static_cast<double>(factors.data<float>()[p]);
+                inv.data<float>()[p] = static_cast<float>(f);
+            }
+            return inv;
+        };
+        out.dsv4.inv_freq_main = build_inv_freq(rp_main, get_flt("rope_theta", 10000.0f));
+        out.dsv4.inv_freq_compress = build_inv_freq(rp_comp, get_flt("compress_rope_theta", 160000.0f));
+
+        if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
+            const auto& s = sf_val->as_string();
+            v4.scoring_mode = (s == "sigmoid") ? 1 : (s == "softmax" ? 2 : 0);
+        } else {
+            v4.scoring_mode = 0;  // sqrtsoftplus
+        }
+
+        out.tok_embeddings = req(dbase + "embed_tokens.weight", {vocab, H});
+        out.final_norm_w = to_f32_host(req(dbase + "norm.weight", {H}));
+        if (has_weight("lm_head.weight")) out.lm_head_w = req("lm_head.weight", {vocab, H});
+        else if (!get_bool("tie_word_embeddings", false))
+            throw std::runtime_error("DeepSeek-V4 Safetensors missing lm_head.weight");
+        out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
+
+        out.dsv4.hc_head_fn = req(dbase + "hc_head.hc_fn", {v4.hc_mult, v4.hc_mult * H});
+        out.dsv4.hc_head_base = to_f32_host(req(dbase + "hc_head.hc_base", {v4.hc_mult}));
+        out.dsv4.hc_head_scale = to_f32_host(req(dbase + "hc_head.hc_scale", {1}));
+
+        const int E = get_int("n_routed_experts", get_int("num_local_experts", 256));
+        const int K = get_int("num_experts_per_tok", 6);
+        const int moe_i = get_int("moe_intermediate_size", inter);
+        out.cfg.moe.hidden_size = H;
+        out.cfg.moe.intermediate_size = moe_i;
+        out.cfg.moe.num_experts = E;
+        out.cfg.moe.gpu_resident_experts = E;
+        out.cfg.moe.top_k = K;
+        out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", true);
+        out.cfg.moe.expert_weights_scale = get_flt("routed_scaling_factor", 1.5f);
+        out.cfg.moe.swiglu_limit = get_flt("swiglu_limit", 10.0f);
+        out.cfg.moe.rms_norm_eps = out.cfg.dense.rms_norm_eps;
+        out.cfg.moe.has_shared_expert = true;
+        out.cfg.moe.shared_intermediate_size = moe_i;
+
+        std::vector<std::string> mlp_types;
+        if (const auto* mt = lookup_value("mlp_layer_types"); mt && mt->is_array()) {
+            for (const auto& elem : mt->as_array())
+                if (elem.is_string()) mlp_types.push_back(elem.as_string());
+        }
+
+        const int hc_proj_rows = (2 + v4.hc_mult) * v4.hc_mult;
+        const int hc_in_cols = v4.hc_mult * H;
+        out.layers.resize(static_cast<size_t>(num_layers));
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string pfx = dbase + "layers." + std::to_string(i) + ".";
+            auto& L = out.layers[static_cast<size_t>(i)];
+            L.kind = 2;  // MoE layer; attention/KV owned by DeepSeek-V4 state
+            L.attn_norm = to_f32_host(req(pfx + "input_layernorm.weight", {H}));
+            L.mlp_norm = to_f32_host(req(pfx + "post_attention_layernorm.weight", {H}));
+
+            L.dsv4.attn_hc_fn = req(pfx + "attn_hc.fn", {hc_proj_rows, hc_in_cols});
+            L.dsv4.attn_hc_base = to_f32_host(req(pfx + "attn_hc.base", {hc_proj_rows}));
+            L.dsv4.attn_hc_scale = to_f32_host(req(pfx + "attn_hc.scale", {3}));
+            L.dsv4.ffn_hc_fn = req(pfx + "ffn_hc.fn", {hc_proj_rows, hc_in_cols});
+            L.dsv4.ffn_hc_base = to_f32_host(req(pfx + "ffn_hc.base", {hc_proj_rows}));
+            L.dsv4.ffn_hc_scale = to_f32_host(req(pfx + "ffn_hc.scale", {3}));
+
+            L.dsv4.q_a_proj = req(pfx + "self_attn.q_a_proj.weight", {v4.q_lora_rank, H});
+            L.dsv4.q_a_norm = to_f32_host(req(pfx + "self_attn.q_a_norm.weight", {v4.q_lora_rank}));
+            L.dsv4.q_b_proj = req(pfx + "self_attn.q_b_proj.weight", {nq * hd, v4.q_lora_rank});
+            L.dsv4.kv_proj = req(pfx + "self_attn.kv_proj.weight", {hd, H});
+            L.dsv4.kv_norm = to_f32_host(req(pfx + "self_attn.kv_norm.weight", {hd}));
+            L.dsv4.o_a_proj = req(pfx + "self_attn.o_a_proj.weight", {v4.o_groups * v4.o_lora_rank, (nq * hd) / v4.o_groups});
+            L.dsv4.o_b_proj = req(pfx + "self_attn.o_b_proj.weight", {H, v4.o_groups * v4.o_lora_rank});
+            L.dsv4.sinks = to_f32_host(req(pfx + "self_attn.sinks", {nq}));
+
+            const std::string lt = i < static_cast<int>(layer_types.size()) ? layer_types[static_cast<size_t>(i)] : "sliding_attention";
+            if (lt == "heavily_compressed_attention") {
+                L.dsv4.attn_kind = 1;
+                L.dsv4.compress_rate = v4.hca_compress_rate;
+                L.dsv4.comp_kv_proj = req(pfx + "self_attn.compressor.kv_proj.weight", {hd, H});
+                L.dsv4.comp_gate_proj = req(pfx + "self_attn.compressor.gate_proj.weight", {hd, H});
+                L.dsv4.comp_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.position_bias", {v4.hca_compress_rate, hd}));
+                L.dsv4.comp_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.kv_norm.weight", {hd}));
+            } else if (lt == "compressed_sparse_attention") {
+                L.dsv4.attn_kind = 2;
+                L.dsv4.compress_rate = v4.csa_compress_rate;
+                L.dsv4.comp_kv_proj = req(pfx + "self_attn.compressor.kv_proj.weight", {2 * hd, H});
+                L.dsv4.comp_gate_proj = req(pfx + "self_attn.compressor.gate_proj.weight", {2 * hd, H});
+                L.dsv4.comp_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.position_bias", {v4.csa_compress_rate, 2 * hd}));
+                L.dsv4.comp_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.kv_norm.weight", {hd}));
+                const int id = v4.index_head_dim;
+                L.dsv4.idx_kv_proj = req(pfx + "self_attn.compressor.indexer.kv_proj.weight", {2 * id, H});
+                L.dsv4.idx_gate_proj = req(pfx + "self_attn.compressor.indexer.gate_proj.weight", {2 * id, H});
+                L.dsv4.idx_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.indexer.position_bias", {v4.csa_compress_rate, 2 * id}));
+                L.dsv4.idx_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.indexer.kv_norm.weight", {id}));
+                L.dsv4.idx_q_b_proj = req(pfx + "self_attn.compressor.indexer.q_b_proj.weight", {v4.index_n_heads * id, v4.q_lora_rank});
+                L.dsv4.idx_weights_proj = req(pfx + "self_attn.compressor.indexer.scorer.weights_proj.weight", {v4.index_n_heads, H});
+            }
+
+            // MoE weights (Hash-MoE or TopK-MoE)
+            auto router_t = req(pfx + "mlp.gate.weight", {E, H});
+            L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
+            const bool is_hash = (i < static_cast<int>(mlp_types.size()) && mlp_types[static_cast<size_t>(i)] == "hash_moe");
+            L.dsv4.is_hash_moe = is_hash;
+            if (is_hash) {
+                const auto vals = sf.read_i64_array(pfx + "mlp.gate.tid2eid");
+                if (vals.size() != static_cast<size_t>(vocab) * static_cast<size_t>(K))
+                    throw std::runtime_error("Invalid DeepSeek-V4 tid2eid shape: " + pfx);
+                auto t32 = HostTensor::create({vocab, K}, DType::I32);
+                for (size_t j = 0; j < vals.size(); ++j) t32.data<int32_t>()[j] = static_cast<int32_t>(vals[j]);
+                L.dsv4.tid2eid = std::move(t32);
+            } else if (has_weight(pfx + "mlp.gate.e_score_correction_bias")) {
+                L.router_bias = to_f32_host(req(pfx + "mlp.gate.e_score_correction_bias", {E}));
+            }
+            L.experts_gate_up = req(pfx + "mlp.experts.gate_up_proj", {E, 2 * moe_i, H});
+            L.experts_down = req(pfx + "mlp.experts.down_proj", {E, H, moe_i});
+            if (has_weight(pfx + "mlp.shared_experts.gate_proj.weight")) {
+                const auto sh_w = sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight")->shape[0];
+                L.has_shared = true;
+                L.shared_gate_up = combine({
+                    req(pfx + "mlp.shared_experts.gate_proj.weight", {sh_w, H}),
+                    req(pfx + "mlp.shared_experts.up_proj.weight", {sh_w, H})});
+                L.shared_down = req(pfx + "mlp.shared_experts.down_proj.weight", {H, sh_w});
+                out.cfg.moe.shared_intermediate_size = static_cast<int>(sh_w);
+            }
+        }
+        out.cfg.arch = "moe";
+        return true;
+    }
     // Multimodal checkpoints may wrap the decoder as model.language_model.
     const std::string base = (sf.find_tensor("model.layers.0.input_layernorm.weight") ||
                               sf.find_tensor("model.layers.0.linear_attn.conv1d.weight") ||

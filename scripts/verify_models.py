@@ -1525,6 +1525,36 @@ def build_kimi_linear() -> dict[str, Any]:
     return {"model": model, "arch": "kimi_linear", "tokens": [1, 5, 13, 21, 29, 8, 16, 4]}
 
 
+def build_deepseek_v4() -> dict[str, Any]:
+    H, L, nq, hd, q_r, o_grp, o_r, moe_i, E, K, V = 64, 3, 4, 32, 32, 2, 16, 32, 4, 2, 64
+    cfg = tf.DeepseekV4Config(
+        vocab_size=V, hidden_size=H, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=1,
+        head_dim=hd, q_lora_rank=q_r, o_groups=o_grp, o_lora_rank=o_r,
+        partial_rotary_factor=0.5,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=1.5,
+        swiglu_limit=10.0, sliding_window=4,
+        hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6,
+        layer_types=["sliding_attention", "heavily_compressed_attention", "compressed_sparse_attention"],
+        compress_rates={"compressed_sparse_attention": 2, "heavily_compressed_attention": 2},
+        mlp_layer_types=["hash_moe", "moe", "moe"],
+        index_n_heads=4, index_head_dim=32, index_topk=2,
+        rope_theta=10000.0, compress_rope_theta=160000.0,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+    )
+    model = tf.DeepseekV4ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=216)
+    # Populate deterministic non-trivial Hash-MoE tid2eid lookup table on layer 0
+    with torch.no_grad():
+        tid2eid = torch.stack([
+            (torch.arange(V) * 3 + 1) % E,
+            (torch.arange(V) * 3 + 2) % E,
+        ], dim=-1).to(torch.long)
+        model.model.layers[0].mlp.gate.tid2eid.copy_(tid2eid)
+    return {"model": model, "arch": "deepseek_v4", "tokens": [1, 7, 14, 21, 28, 5, 19, 11]}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1583,6 +1613,8 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("glm_moe_dsa", "tiny", ["st"], "F32", build_glm_moe_dsa, cuda_backends),
         # --- 2026 Wave E architecture (KDA channel-gated linear attention + NoPE MLA + MoE) ---
         CaseSpec("kimi_linear", "tiny", ["st"], "F32", build_kimi_linear, cuda_backends),
+        # --- 2026 Wave D architecture (DeepSeek-V4: mHC + Sliding/HCA/CSA + Shared K=V MQA + Hash-MoE) ---
+        CaseSpec("deepseek_v4", "tiny", ["st"], "F32", build_deepseek_v4, [("cuda-eager", "cuda", ["--no-graph"])]),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",

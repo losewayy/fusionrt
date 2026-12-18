@@ -545,6 +545,7 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
     mtp_ = {};
     gemma_inputs_ = {};
     qwen4exp_ = {};
+    deepseek_v4_ = {};
     hooks.release_sessions();
     // Synthetic models have no planned window; detach any window left over from
     // a previous model on a shared context so its dangling layers can never be
@@ -690,6 +691,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      Tensor& tok_emb, Tensor& final_norm, Tensor& lm_head,
                                      GemmaLayerInputWeights<Tensor>& gemma_inputs,
                                      CudaQwen4ExpWeights& qwen4exp,
+                                     CudaDeepseekV4Weights& deepseek_v4,
                                      const CudaLoadHooks& hooks,
                                      std::vector<int>& layer_kinds, std::vector<size_t>& layer_indices,
                                      std::vector<CudaDenseGQALayer>& dense_layers,
@@ -709,6 +711,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      size_t vmm_elastic_kv_floor_bytes = 0) {
     cfg_out = raw.cfg;
     qwen4exp = {};
+    deepseek_v4 = {};
     if (cfg_out.qwen4exp.has_ple()) {
         qwen4exp.ple_upload = std::make_shared<PinnedPleHost>();
     }
@@ -759,6 +762,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         qwen4exp.output_hc_down = upload_hc_matrix(resident_arena, raw.qwen4.output.down);
         qwen4exp.output_hc_up = upload_hc_matrix(resident_arena, raw.qwen4.output.up);
         qwen4exp.layers.resize(raw.layers.size());
+    }
+    if (cfg_out.deepseek_v4.enabled()) {
+        deepseek_v4.hc_head_fn = upload_cuda_matrix(ctx, resident_arena, raw.dsv4.hc_head_fn, false, pack_native);
+        deepseek_v4.hc_head_base = upload_cuda_weight(ctx, resident_arena, raw.dsv4.hc_head_base);
+        deepseek_v4.hc_head_scale = upload_cuda_weight(ctx, resident_arena, raw.dsv4.hc_head_scale);
+        deepseek_v4.inv_freq_main = upload_cuda_weight(ctx, resident_arena, raw.dsv4.inv_freq_main);
+        deepseek_v4.inv_freq_compress = upload_cuda_weight(ctx, resident_arena, raw.dsv4.inv_freq_compress);
+        deepseek_v4.layers.resize(raw.layers.size());
     }
     if (!raw.gemma_inputs.token_embeddings.bytes().empty()) {
         gemma_inputs.token_embeddings = upload_cuda_weight(ctx, resident_arena, raw.gemma_inputs.token_embeddings);
@@ -1206,6 +1217,44 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 q4l.ple_norm_query = upload_cuda_weight(ctx, arena, lr.qwen4.ple.norm_query);
                 q4l.ple_norm_conv = upload_cuda_weight(ctx, arena, lr.qwen4.ple.norm_conv);
                 q4l.ple_conv1d = upload_cuda_weight(ctx, arena, lr.qwen4.ple.conv1d);
+            }
+        }
+        if (cfg_out.deepseek_v4.enabled()) {
+            auto& d4l = deepseek_v4.layers[i];
+            d4l.attn_kind = lr.dsv4.attn_kind;
+            d4l.compress_rate = lr.dsv4.compress_rate;
+            d4l.moe_index = static_cast<int>(layer_indices.back());
+            d4l.is_hash_moe = lr.dsv4.is_hash_moe;
+            if (!lr.dsv4.tid2eid.bytes().empty()) d4l.tid2eid = upload_cuda_weight(ctx, arena, lr.dsv4.tid2eid);
+            d4l.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
+            d4l.mlp_norm_w = moe_layers[static_cast<size_t>(d4l.moe_index)].norm_w;
+            d4l.attn_hc_fn = matrix(lr.dsv4.attn_hc_fn);
+            d4l.attn_hc_base = upload_cuda_weight(ctx, arena, lr.dsv4.attn_hc_base);
+            d4l.attn_hc_scale = upload_cuda_weight(ctx, arena, lr.dsv4.attn_hc_scale);
+            d4l.ffn_hc_fn = matrix(lr.dsv4.ffn_hc_fn);
+            d4l.ffn_hc_base = upload_cuda_weight(ctx, arena, lr.dsv4.ffn_hc_base);
+            d4l.ffn_hc_scale = upload_cuda_weight(ctx, arena, lr.dsv4.ffn_hc_scale);
+            d4l.q_a_proj = matrix(lr.dsv4.q_a_proj);
+            d4l.q_a_norm = upload_cuda_weight(ctx, arena, lr.dsv4.q_a_norm);
+            d4l.q_b_proj = matrix(lr.dsv4.q_b_proj);
+            d4l.kv_proj = matrix(lr.dsv4.kv_proj);
+            d4l.kv_norm = upload_cuda_weight(ctx, arena, lr.dsv4.kv_norm);
+            d4l.o_a_proj = upload_cuda_weight(ctx, arena, lr.dsv4.o_a_proj);
+            d4l.o_b_proj = matrix(lr.dsv4.o_b_proj);
+            d4l.sinks = upload_cuda_weight(ctx, arena, lr.dsv4.sinks);
+            if (!lr.dsv4.comp_kv_proj.bytes().empty()) {
+                d4l.comp_kv_proj = matrix(lr.dsv4.comp_kv_proj);
+                d4l.comp_gate_proj = matrix(lr.dsv4.comp_gate_proj);
+                d4l.comp_pos_bias = upload_cuda_weight(ctx, arena, lr.dsv4.comp_pos_bias);
+                d4l.comp_kv_norm = upload_cuda_weight(ctx, arena, lr.dsv4.comp_kv_norm);
+            }
+            if (!lr.dsv4.idx_kv_proj.bytes().empty()) {
+                d4l.idx_kv_proj = matrix(lr.dsv4.idx_kv_proj);
+                d4l.idx_gate_proj = matrix(lr.dsv4.idx_gate_proj);
+                d4l.idx_pos_bias = upload_cuda_weight(ctx, arena, lr.dsv4.idx_pos_bias);
+                d4l.idx_kv_norm = upload_cuda_weight(ctx, arena, lr.dsv4.idx_kv_norm);
+                d4l.idx_q_b_proj = matrix(lr.dsv4.idx_q_b_proj);
+                d4l.idx_weights_proj = matrix(lr.dsv4.idx_weights_proj);
             }
         }
         // Bind device addresses once and populate their identical host layout
@@ -1671,6 +1720,7 @@ void CudaModelWeights::release(CudaContext& ctx) {
     moe_pools_.clear();
     global_expert_arena_.reset();
     qwen4exp_ = {};
+    deepseek_v4_ = {};
     mtp_ = {};
     dense_layers_.clear();
     gdn_layers_.clear();
@@ -1794,7 +1844,7 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
 #endif
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
-                                    qwen4exp_, hooks,
+                                    qwen4exp_, deepseek_v4_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, moe_prefetch_, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),

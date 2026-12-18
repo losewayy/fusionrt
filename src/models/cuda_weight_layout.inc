@@ -97,7 +97,9 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
     }
     reserve(raw.gemma_inputs.token_embeddings.bytes().size());
     for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
-                          &raw.qwen4.output.norm}) weight(*t);
+                          &raw.qwen4.output.norm,
+                          &raw.dsv4.hc_head_fn, &raw.dsv4.hc_head_base, &raw.dsv4.hc_head_scale,
+                          &raw.dsv4.inv_freq_main, &raw.dsv4.inv_freq_compress}) weight(*t);
     for (const auto* t : {&raw.qwen4.output.down, &raw.qwen4.output.up}) weight(*t, false, true);
     weight(raw.lm_head_w, true);
     const auto& d = raw.cfg.dense;
@@ -137,7 +139,16 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                              &l.qwen4.attention.norm, &l.qwen4.feed_forward.norm,
                              &l.qwen4.indexer.q_proj, &l.qwen4.indexer.q_norm, &l.qwen4.indexer.k_proj, &l.qwen4.indexer.k_norm,
                              &l.qwen4.ple.key, &l.qwen4.ple.value, &l.qwen4.ple.norm_key, &l.qwen4.ple.norm_query,
-                             &l.qwen4.ple.norm_conv, &l.qwen4.ple.conv1d}) {
+                             &l.qwen4.ple.norm_conv, &l.qwen4.ple.conv1d,
+                             &l.dsv4.tid2eid,
+                             &l.dsv4.attn_hc_fn, &l.dsv4.attn_hc_base, &l.dsv4.attn_hc_scale,
+                             &l.dsv4.ffn_hc_fn, &l.dsv4.ffn_hc_base, &l.dsv4.ffn_hc_scale,
+                             &l.dsv4.q_a_proj, &l.dsv4.q_a_norm, &l.dsv4.q_b_proj,
+                             &l.dsv4.kv_proj, &l.dsv4.kv_norm,
+                             &l.dsv4.o_a_proj, &l.dsv4.o_b_proj, &l.dsv4.sinks,
+                             &l.dsv4.comp_kv_proj, &l.dsv4.comp_gate_proj, &l.dsv4.comp_pos_bias, &l.dsv4.comp_kv_norm,
+                             &l.dsv4.idx_kv_proj, &l.dsv4.idx_gate_proj, &l.dsv4.idx_pos_bias, &l.dsv4.idx_kv_norm,
+                             &l.dsv4.idx_q_b_proj, &l.dsv4.idx_weights_proj}) {
             weight(*t);
         }
         raw_weight(l.router_w);

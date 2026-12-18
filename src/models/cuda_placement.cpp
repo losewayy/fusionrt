@@ -106,6 +106,27 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                                  align(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float));
             }
         }
+        if (raw.cfg.deepseek_v4.enabled()) {
+            const auto& v4 = raw.cfg.deepseek_v4;
+            const int max_s = d.max_seq_len;
+            const int hd = d.head_dim;
+            session_bytes += align(static_cast<size_t>(max_s) * hd * sizeof(float));
+            if (layer.dsv4.attn_kind == 1 || layer.dsv4.attn_kind == 2) {
+                const int r = std::max(1, layer.dsv4.compress_rate);
+                const size_t max_w = static_cast<size_t>((max_s + r - 1) / r);
+                const bool is_csa = layer.dsv4.attn_kind == 2;
+                const int raw_d = is_csa ? 2 * hd : hd;
+                session_bytes += align(max_w * hd * sizeof(float)) +
+                                 2 * align(static_cast<size_t>(r) * raw_d * sizeof(float));
+                if (is_csa) {
+                    const int id = v4.index_head_dim;
+                    session_bytes += 2 * align(static_cast<size_t>(r) * hd * sizeof(float)) +
+                                     align(max_w * id * sizeof(float)) +
+                                     2 * align(static_cast<size_t>(r) * (2 * id) * sizeof(float)) +
+                                     2 * align(static_cast<size_t>(r) * id * sizeof(float));
+                }
+            }
+        }
         if (layer.router_w.bytes().empty()) continue;
         auto& c = costs[i];
         c.experts = static_cast<int>(layer.router_w.desc.shape[0]);

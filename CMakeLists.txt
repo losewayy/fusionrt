@@ -194,6 +194,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/dense_attention.cu
         src/cuda/sequence/attention_noncausal.cu
         src/cuda/sequence/mla.cu
+        src/cuda/sequence/deepseek_v4.cu
         src/cuda/sequence/linear_recurrence.cu
         src/cuda/sequence/block_diffusion.cu
         src/cuda/sequence/dynamic_grouped_conv.cu
@@ -335,6 +336,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_ir.cpp
         src/models/cuda_layer_prefill.cpp
         src/models/cuda_qwen4exp.cpp
+        src/models/cuda_deepseek_v4.cpp
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
         src/models/cuda_eval_ppl.cpp

@@ -1723,7 +1723,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_step_start, ctx.stream()));
         }
         int32_t host_tok = token ? *token : last_host_token_;
-        if (host_tok < 0 && (weights_.config().qwen4exp.has_ple() || !weights_.embeddings().data)) {
+        if (host_tok < 0 && (weights_.config().qwen4exp.has_ple() || weights_.config().deepseek_v4.enabled() || !weights_.embeddings().data)) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&host_tok, work_.token_ids.ptr(), sizeof(int32_t),
                                                 cudaMemcpyDeviceToHost, ctx.stream()));
             ctx.synchronize();

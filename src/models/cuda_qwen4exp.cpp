@@ -1,4 +1,5 @@
 #include "cuda_qwen4exp.h"
+#include "cuda_deepseek_v4.h"
 #include "../cuda/matmul/prompt_panels.h"
 #include <climits>
 #include "cuda_memory_budget.h"
@@ -2136,6 +2137,11 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
     const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group,
     CudaPromptSuffix* suffix, CudaPrefillProgress* progress) {
+    if (weights.config().deepseek_v4.enabled()) {
+        execute_deepseek_v4_trunk_cuda(ctx, weights, sessions.deepseek_v4_state(), embeddings, host_tokens,
+                                       logits, rows, start_pos, fused, compute_logits, all_logits);
+        return;
+    }
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,

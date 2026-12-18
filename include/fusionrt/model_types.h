@@ -173,6 +173,25 @@ struct Qwen4ExpConfig {
     }
 };
 
+struct DeepseekV4Config {
+    int hc_mult = 0;
+    int hc_sinkhorn_iters = 20;
+    float hc_eps = 1e-6f;
+    int q_lora_rank = 0;
+    int o_groups = 0;
+    int o_lora_rank = 0;
+    int sliding_window = 0;
+    int csa_compress_rate = 4;
+    int hca_compress_rate = 128;
+    int index_n_heads = 0;
+    int index_head_dim = 0;
+    int index_topk = 0;
+    int rope_dim = 0;
+    int scoring_mode = 0;  // 0=sqrtsoftplus, 1=sigmoid, 2=softmax
+
+    bool enabled() const { return hc_mult > 1 && o_groups > 0 && o_lora_rank > 0; }
+};
+
 struct HybridModelConfig {
     std::string arch = "dense";  // "dense", "hybrid", "moe"
     int vocab_size = 512;
@@ -181,6 +200,7 @@ struct HybridModelConfig {
     GatedDeltaNetConfig gdn;
     MoEConfig moe;
     Qwen4ExpConfig qwen4exp;
+    DeepseekV4Config deepseek_v4;
     std::vector<int> gpu_experts;  // Per transformer layer, zero where there are no routed experts.
     std::string model_architecture;
     int deepstack_layers = 0;

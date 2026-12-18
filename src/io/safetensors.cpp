@@ -341,7 +341,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
             ranges.push_back({key, e.begin, e.end});
             if (!info.exposed) {
-                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= (uint64_t{1} << 20)) {
+                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= (uint64_t{1} << 22)) {
                     std::vector<int64_t> vals(elements);
                     std::memcpy(vals.data(), loaded.mapping_.get() + loaded.data_offset_ + e.begin,
                                 static_cast<size_t>(elements * sizeof(int64_t)));
@@ -514,12 +514,16 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
         }
         // Quantized checkpoints keep sibling scale tensors in the shard but do not
         // always list them in weight_map; expose every tensor of the loaded shards.
-        for (size_t shard = 0; shard < checkpoint.shards_.size(); ++shard)
+        for (size_t shard = 0; shard < checkpoint.shards_.size(); ++shard) {
             for (const auto& tensor : checkpoint.shards_[shard].tensors())
                 checkpoint.locations_.emplace(tensor.name, shard);
+            for (const auto& [name, _] : checkpoint.shards_[shard].i64_tensors())
+                checkpoint.i64_locations_.emplace(name, shard);
+        }
     } else {
         load_shard(p);
         for (const auto& tensor : checkpoint.shards_.front().tensors()) checkpoint.locations_.emplace(tensor.name, 0);
+        for (const auto& [name, _] : checkpoint.shards_.front().i64_tensors()) checkpoint.i64_locations_.emplace(name, 0);
     }
     *this = std::move(checkpoint);
     return true;

@@ -92,11 +92,32 @@ struct LoadedMoeWeights {
     bool has_shared = false;
 };
 
+struct LoadedDeepseekV4Layer {
+    int attn_kind = 0;  // 0=sliding, 1=hca, 2=csa
+    int compress_rate = 0;
+    bool is_hash_moe = false;
+    HostTensor tid2eid;  // [vocab_size, top_k] I32
+    HostTensor attn_hc_fn, attn_hc_base, attn_hc_scale;
+    HostTensor ffn_hc_fn, ffn_hc_base, ffn_hc_scale;
+    HostTensor q_a_proj, q_a_norm, q_b_proj;
+    HostTensor kv_proj, kv_norm;
+    HostTensor o_a_proj, o_b_proj, sinks;
+    HostTensor comp_kv_proj, comp_gate_proj, comp_pos_bias, comp_kv_norm;
+    HostTensor idx_kv_proj, idx_gate_proj, idx_pos_bias, idx_kv_norm;
+    HostTensor idx_q_b_proj, idx_weights_proj;
+};
+
 struct LoadedLayerRaw : LoadedAttentionWeights, LoadedMlaWeights, LoadedFfnWeights, LoadedGdnWeights, LoadedMoeWeights {
     int kind = 0;  // 0=dense, 1=gdn, 2=moe
     float output_scale = 1.0f;
     HostTensor ple_gate, ple_projection, ple_post_norm;
     LoadedQwen4LayerWeights qwen4;
+    LoadedDeepseekV4Layer dsv4;
+};
+
+struct LoadedDeepseekV4ModelWeights {
+    HostTensor hc_head_fn, hc_head_base, hc_head_scale;
+    HostTensor inv_freq_main, inv_freq_compress;
 };
 
 struct LoadedQwen4ModelWeights {
@@ -123,6 +144,7 @@ struct LoadedModelRaw : LoadedVocabularyWeights, LoadedNextNWeights {
     HostTensor rope_factors;
     GemmaLayerInputWeights<HostTensor> gemma_inputs;
     LoadedQwen4ModelWeights qwen4;
+    LoadedDeepseekV4ModelWeights dsv4;
     bool hadamard_folded = false;
     std::vector<LoadedLayerRaw> layers;
 };

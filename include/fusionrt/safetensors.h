@@ -33,6 +33,7 @@ public:
     // bookkeeping sidecars), so an index weight_map entry for them still
     // validates against the shard.
     bool has_entry(const std::string& name) const;
+    const std::map<std::string, std::vector<int64_t>>& i64_tensors() const { return i64_tensors_; }
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
     // Raw payload for any exposed rank, borrowed until the mapping is replaced or destroyed.

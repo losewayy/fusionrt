@@ -27,7 +27,9 @@ struct CudaTrunkPolicy {
     }
 
     static CudaTrunkPolicy from(const HybridModelConfig& cfg) {
-        return {cfg.qwen4exp.enabled() ? cfg.qwen4exp.residual_streams : 0};
+        if (cfg.qwen4exp.enabled()) return {cfg.qwen4exp.residual_streams};
+        if (cfg.deepseek_v4.enabled()) return {cfg.deepseek_v4.hc_mult};
+        return {0};
     }
 };
 

@@ -48,6 +48,27 @@ struct CudaQwen4ExpState {
     std::shared_ptr<Qwen4ExpMtpGraphCache> mtp_graph_cache;
 };
 
+struct CudaDeepseekV4LayerState {
+    Tensor main_kv;             // [max_seq_len, head_dim] F32
+    Tensor comp_kv;             // [max_windows, head_dim] F32
+    Tensor comp_tail_kv;        // [compress_rate, comp_raw_dim] F32
+    Tensor comp_tail_gate;      // [compress_rate, comp_raw_dim] F32
+    Tensor comp_overlap_kv;     // [compress_rate, head_dim] F32
+    Tensor comp_overlap_gate;   // [compress_rate, head_dim] F32
+    Tensor idx_comp_kv;         // [max_windows, index_head_dim] F32
+    Tensor idx_tail_kv;         // [compress_rate, 2 * index_head_dim] F32
+    Tensor idx_tail_gate;       // [compress_rate, 2 * index_head_dim] F32
+    Tensor idx_overlap_kv;      // [compress_rate, index_head_dim] F32
+    Tensor idx_overlap_gate;    // [compress_rate, index_head_dim] F32
+    int entry_count = 0;
+    int tail_count = 0;
+    bool has_overlap = false;
+};
+
+struct CudaDeepseekV4State {
+    std::vector<CudaDeepseekV4LayerState> layers;
+};
+
 class CudaSessionManager {
 public:
     CudaSessionManager(CudaModelWeights& weights, std::function<void()> invalidate_graph)
@@ -92,6 +113,8 @@ public:
     const std::vector<CudaGdnState>& gdn() const { return active().gdn; }
     CudaQwen4ExpState& qwen4exp_state() { return active().qwen4exp; }
     const CudaQwen4ExpState& qwen4exp_state() const { return active().qwen4exp; }
+    CudaDeepseekV4State& deepseek_v4_state() { return active().deepseek_v4; }
+    const CudaDeepseekV4State& deepseek_v4_state() const { return active().deepseek_v4; }
     size_t recurrent_bytes() const { return active().ssm_bytes; }
     void save_recurrent(CudaContext&, void* dst) const;
     void restore_recurrent(CudaContext&, const void* src);
@@ -183,6 +206,7 @@ private:
         CudaKvPool::Table pages;
         std::vector<CudaGdnState> gdn;
         CudaQwen4ExpState qwen4exp;
+        CudaDeepseekV4State deepseek_v4;
         void* gdn_data = nullptr;
         size_t ssm_bytes = 0;
         std::vector<GdnCheckpoint> checkpoints;

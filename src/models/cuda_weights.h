@@ -74,6 +74,29 @@ struct CudaLoadHooks {
     std::function<void(CudaArena&, int)> allocate_mtp_seed;
 };
 
+struct CudaDeepseekV4LayerWeights {
+    int attn_kind = 0;  // 0=sliding, 1=hca, 2=csa
+    int compress_rate = 0;
+    int moe_index = -1;
+    bool is_hash_moe = false;
+    Tensor tid2eid;
+    Tensor attn_norm_w, mlp_norm_w;
+    Tensor attn_hc_fn, attn_hc_base, attn_hc_scale;
+    Tensor ffn_hc_fn, ffn_hc_base, ffn_hc_scale;
+    Tensor q_a_proj, q_a_norm, q_b_proj;
+    Tensor kv_proj, kv_norm;
+    Tensor o_a_proj, o_b_proj, sinks;
+    Tensor comp_kv_proj, comp_gate_proj, comp_pos_bias, comp_kv_norm;
+    Tensor idx_kv_proj, idx_gate_proj, idx_pos_bias, idx_kv_norm;
+    Tensor idx_q_b_proj, idx_weights_proj;
+};
+
+struct CudaDeepseekV4Weights {
+    Tensor hc_head_fn, hc_head_base, hc_head_scale;
+    Tensor inv_freq_main, inv_freq_compress;
+    std::vector<CudaDeepseekV4LayerWeights> layers;
+};
+
 class CudaModelWeights {
 public:
     explicit CudaModelWeights(HybridModelConfig& config) : cfg_(config) {}
@@ -115,6 +138,7 @@ public:
     const auto& moe_layers() const { return moe_layers_; }
     const std::shared_ptr<GlobalExpertArena>& global_expert_arena() const { return global_expert_arena_; }
     const CudaQwen4ExpWeights& qwen4exp() const { return qwen4exp_; }
+    const CudaDeepseekV4Weights& deepseek_v4() const { return deepseek_v4_; }
     // Device-planned zero-doorbell MoE state, mirrored from the global arena.
     cuda_ops::MoeDeviceDispatchState& moe_device_dispatch() { return moe_dispatch_; }
     const cuda_ops::MoeDeviceDispatchState& moe_device_dispatch() const { return moe_dispatch_; }
@@ -160,6 +184,7 @@ private:
     std::shared_ptr<CudaMoePrefetch> moe_prefetch_;
     cuda_ops::MoeDeviceDispatchState moe_dispatch_;
     CudaQwen4ExpWeights qwen4exp_;
+    CudaDeepseekV4Weights deepseek_v4_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);

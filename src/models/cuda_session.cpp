@@ -394,6 +394,29 @@ size_t CudaSessionManager::session_storage_bytes() const {
                 qsa_bytes += tail_bytes;
         }
     }
+    const auto& v4 = weights_.config().deepseek_v4;
+    if (v4.enabled()) {
+        const int max_s = weights_.config().dense.max_seq_len;
+        const int hd = weights_.config().dense.head_dim;
+        for (const auto& layer : weights_.deepseek_v4().layers) {
+            qsa_bytes += aligned(static_cast<size_t>(max_s) * hd * sizeof(float));
+            if (layer.attn_kind == 1 || layer.attn_kind == 2) {
+                const int r = std::max(1, layer.compress_rate);
+                const size_t max_w = std::max<size_t>(1, static_cast<size_t>((max_s + r - 1) / r));
+                const bool is_csa = layer.attn_kind == 2;
+                const int raw_d = is_csa ? 2 * hd : hd;
+                qsa_bytes += aligned(max_w * hd * sizeof(float)) +
+                             2 * aligned(static_cast<size_t>(r) * raw_d * sizeof(float));
+                if (is_csa) {
+                    const int id = v4.index_head_dim;
+                    qsa_bytes += 2 * aligned(static_cast<size_t>(r) * hd * sizeof(float)) +
+                                 aligned(max_w * id * sizeof(float)) +
+                                 2 * aligned(static_cast<size_t>(r) * (2 * id) * sizeof(float)) +
+                                 2 * aligned(static_cast<size_t>(r) * id * sizeof(float));
+                }
+            }
+        }
+    }
     return table_bytes + state_bytes + qsa_bytes;
 }
 
@@ -474,6 +497,29 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             }
         }
     }
+    const auto& v4 = weights_.config().deepseek_v4;
+    if (v4.enabled()) {
+        const int max_s = weights_.config().dense.max_seq_len;
+        const int hd = weights_.config().dense.head_dim;
+        for (const auto& layer : weights_.deepseek_v4().layers) {
+            qsa_bytes += aligned(static_cast<size_t>(max_s) * hd * sizeof(float));
+            if (layer.attn_kind == 1 || layer.attn_kind == 2) {
+                const int r = std::max(1, layer.compress_rate);
+                const size_t max_w = std::max<size_t>(1, static_cast<size_t>((max_s + r - 1) / r));
+                const bool is_csa = layer.attn_kind == 2;
+                const int raw_d = is_csa ? 2 * hd : hd;
+                qsa_bytes += aligned(max_w * hd * sizeof(float)) +
+                             2 * aligned(static_cast<size_t>(r) * raw_d * sizeof(float));
+                if (is_csa) {
+                    const int id = v4.index_head_dim;
+                    qsa_bytes += 2 * aligned(static_cast<size_t>(r) * hd * sizeof(float)) +
+                                 aligned(max_w * id * sizeof(float)) +
+                                 2 * aligned(static_cast<size_t>(r) * (2 * id) * sizeof(float)) +
+                                 2 * aligned(static_cast<size_t>(r) * id * sizeof(float));
+                }
+            }
+        }
+    }
     slot->storage.init(table_bytes + state_bytes + qsa_bytes);
     slot->dsa_keys.resize(weights_.dense_layers().size());
     for (size_t li = 0; li < weights_.dense_layers().size(); ++li) {
@@ -514,6 +560,35 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
     }
     auto& last_mrope = slot->qwen4exp.draft_last_mrope;
     if (last_mrope.ndim != 0) last_mrope.data = slot->storage.alloc(last_mrope.nbytes());
+    if (v4.enabled()) {
+        const int max_s = weights_.config().dense.max_seq_len;
+        const int hd = weights_.config().dense.head_dim;
+        slot->deepseek_v4.layers.resize(weights_.deepseek_v4().layers.size());
+        for (size_t i = 0; i < weights_.deepseek_v4().layers.size(); ++i) {
+            const auto& layer = weights_.deepseek_v4().layers[i];
+            auto& st = slot->deepseek_v4.layers[i];
+            st.main_kv = slot->storage.alloc_tensor({max_s, hd}, DType::F32);
+            if (layer.attn_kind == 1 || layer.attn_kind == 2) {
+                const int r = std::max(1, layer.compress_rate);
+                const int max_w = std::max(1, (max_s + r - 1) / r);
+                const bool is_csa = layer.attn_kind == 2;
+                const int raw_d = is_csa ? 2 * hd : hd;
+                st.comp_kv = slot->storage.alloc_tensor({max_w, hd}, DType::F32);
+                st.comp_tail_kv = slot->storage.alloc_tensor({r, raw_d}, DType::F32);
+                st.comp_tail_gate = slot->storage.alloc_tensor({r, raw_d}, DType::F32);
+                if (is_csa) {
+                    const int id = v4.index_head_dim;
+                    st.comp_overlap_kv = slot->storage.alloc_tensor({r, hd}, DType::F32);
+                    st.comp_overlap_gate = slot->storage.alloc_tensor({r, hd}, DType::F32);
+                    st.idx_comp_kv = slot->storage.alloc_tensor({max_w, id}, DType::F32);
+                    st.idx_tail_kv = slot->storage.alloc_tensor({r, 2 * id}, DType::F32);
+                    st.idx_tail_gate = slot->storage.alloc_tensor({r, 2 * id}, DType::F32);
+                    st.idx_overlap_kv = slot->storage.alloc_tensor({r, id}, DType::F32);
+                    st.idx_overlap_gate = slot->storage.alloc_tensor({r, id}, DType::F32);
+                }
+            }
+        }
+    }
     return slot;
 }
 
@@ -794,6 +869,11 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
         if (qs.raw_tail_k.data) {
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(qs.raw_tail_k.ptr(), 0, qs.raw_tail_k.nbytes(), ctx.stream()));
         }
+    }
+    for (auto& d4 : slot.deepseek_v4.layers) {
+        d4.entry_count = 0;
+        d4.tail_count = 0;
+        d4.has_overlap = false;
     }
 }
 
