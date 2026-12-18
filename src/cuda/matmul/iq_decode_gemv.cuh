@@ -30,33 +30,33 @@ __device__ __forceinline__ uint2 iq_s_pair(unsigned ids, unsigned high, unsigned
     }
 }
 
-template<DType Type>
-__device__ __forceinline__ int iq_decode_dot16(const uint8_t* b, int sub, int pair, unsigned aux, uint4 a) {
+template<DType Type, int Alignment = 2>
+__device__ __forceinline__ void iq_decode_16(const uint8_t* b, int sub, int pair, unsigned aux,
+                                             uint2& lo, uint2& hi) {
     using iq_basis::load_u16;
     if constexpr (Type == DType::IQ2_S || Type == DType::IQ3_S) {
         constexpr bool iq2 = Type == DType::IQ2_S;
         unsigned ids;
-        if constexpr (iq2) ids = load_u16<2>(b + 2 + 4 * sub + pair, true);
+        if constexpr (iq2) ids = load_u16<Alignment>(b + 2 + 4 * sub + pair, true);
         else {
             // Consecutive K256 blocks alternate between 0- and 2-mod-4 base
             // alignment. Two natural halfword loads cover the four indices.
             const auto* p = b + 2 + 8 * sub + 2 * pair;
-            ids = load_u16<2>(p, true) | (load_u16<2>(p + 2, true) << 16);
+            ids = load_u16<Alignment>(p, true) | (load_u16<Alignment>(p + 2, true) << 16);
         }
-        const unsigned signs = load_u16<2>(b + (iq2 ? 34 : 74) + 4 * sub + pair, true);
+        const unsigned signs = load_u16<Alignment>(b + (iq2 ? 34 : 74) + 4 * sub + pair, true);
         const unsigned high = b[66 + sub] >> (2 * pair);
-        const auto lo = iq_s_pair<Type>(ids, high, signs);
-        const auto hi = iq_s_pair<Type>(ids >> (iq2 ? 8 : 16), high >> 2, signs >> 8);
-        return iq_dot16(lo, hi, a);
+        lo = iq_s_pair<Type>(ids, high, signs);
+        hi = iq_s_pair<Type>(ids >> (iq2 ? 8 : 16), high >> 2, signs >> 8);
     } else {
-        return iq_dot16(iq_basis::decode_pair<Type, 2>(b, sub, pair, true, aux),
-                        iq_basis::decode_pair<Type, 2>(b, sub, pair + 1, true, aux), a);
+        lo = iq_basis::decode_pair<Type, Alignment>(b, sub, pair, true, aux);
+        hi = iq_basis::decode_pair<Type, Alignment>(b, sub, pair + 1, true, aux);
     }
 }
 
-template<DType Type>
+template<DType Type, int Batch = 1, int Alignment = 2>
 __global__ void k_iq_stream_gemv(const BlockQ8_1* __restrict__ x, const uint8_t* __restrict__ w,
-                                 float* __restrict__ y, int N, int blocks) {
+                                 float* __restrict__ y, int M, int N, int blocks) {
     using Codec = WeightCodec<Type>;
     constexpr int bytes = Codec::kBlockBytes;
     constexpr bool k32 = Type == DType::IQ3_S;
@@ -68,27 +68,43 @@ __global__ void k_iq_stream_gemv(const BlockQ8_1* __restrict__ x, const uint8_t*
     const int sub = (lane % lanes) / (lanes / 8);
     const int pair = k32 ? 0 : 2 * (lane % 2);
     const auto* weight = w + int64_t{row} * blocks * bytes;
-    float sum = 0.0f;
-    // Stream two or four K256 blocks per warp iteration, with one warp per
-    // output. Unlike the multi-token path, there is no runtime batch or
-    // group-to-block division in the inner loop.
+    const int64_t x_stride = int64_t{blocks} * 8;
+    float sum[Batch]{};
+    // Stream two or four K256 blocks per warp iteration, decoding weights once
+    // and keeping the unpacked codebook values live across all M tokens.
     #pragma unroll 1
     for (int k = lane / lanes; k < blocks; k += 32 / lanes) {
         const auto* b = weight + k * bytes;
-        const auto* a = x + 8 * k + sub;
-        const auto* q = reinterpret_cast<const uint4*>(a->qs);
-        const unsigned aux = iq_basis::load_aux<Type, 2>(b, sub, true);
-        int dot = iq_decode_dot16<Type>(b, sub, pair, aux, __ldg(q + pair / 2));
-        if constexpr (k32) dot += iq_decode_dot16<Type>(b, sub, 2, aux, __ldg(q + 1));
+        const unsigned aux = iq_basis::load_aux<Type, Alignment>(b, sub, true);
+        uint2 lo0, hi0, lo1{}, hi1{};
+        iq_decode_16<Type, Alignment>(b, sub, pair, aux, lo0, hi0);
+        if constexpr (k32) iq_decode_16<Type, Alignment>(b, sub, 2, aux, lo1, hi1);
         unsigned sc;
         if constexpr (iq_basis::has_aux<Type>) sc = aux >> 28;
         else sc = iq_basis::scale_bits<Type>(b, sub);
         if constexpr (Codec::kMmqScaleSize == 16) sc >>= 2 * pair;
-        const float base = codec_detail::half_bits(iq_basis::load_u16<2>(b, true));
-        sum += iq_basis::scale<Type>(base, sc) * (__ldg(&a->d) * dot);
+        const float base = codec_detail::half_bits(iq_basis::load_u16<Alignment>(b, true));
+        const float w_scale = iq_basis::scale<Type>(base, sc);
+        #pragma unroll
+        for (int m = 0; m < Batch; ++m) {
+            if constexpr (Batch > 1) {
+                if (m >= M) break;
+            }
+            const auto* a = x + int64_t{m} * x_stride + 8 * k + sub;
+            const auto* q = reinterpret_cast<const uint4*>(a->qs);
+            int dot = iq_dot16(lo0, hi0, __ldg(q + pair / 2));
+            if constexpr (k32) dot += iq_dot16(lo1, hi1, __ldg(q + 1));
+            sum[m] += w_scale * (__ldg(&a->d) * dot);
+        }
     }
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) y[row] = sum;
+    #pragma unroll
+    for (int m = 0; m < Batch; ++m) {
+        if constexpr (Batch > 1) {
+            if (m >= M) break;
+        }
+        const float total = warp_reduce_sum(sum[m]);
+        if (lane == 0) y[int64_t{m} * N + row] = total;
+    }
 }
 
 }  // namespace

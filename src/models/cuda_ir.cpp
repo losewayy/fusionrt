@@ -357,7 +357,7 @@ void execute_ir_graph_cuda(
                         }
                     }
                 }
-                if (node.share_quantized_activation && (rows == 1 || decode_math || rows >= ctx.mmq_crossover_m())) {
+                if (node.share_quantized_activation && (rows == 1 || decode_math || rows <= 8 || rows >= ctx.mmq_crossover_m())) {
                     bufs[node.out] = ctx.scratch_arena().alloc_tensor({rows, node.input_cols}, DType::Q8_1);
                     non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
                     const auto quantize = decode_math ? cuda_ops::quantize_decode_rows_q8_1 : cuda_ops::quantize_x_q8_1;
@@ -397,7 +397,7 @@ void execute_ir_graph_cuda(
                                 dispatch_linear(ctx, in_p, w, out, rows, cols, node.input_cols, use_fused, verify, linear,
                                                 decode_math, jit);
                             }
-                        } else if (rows == 1 || decode_math) {
+                        } else if (rows == 1 || decode_math || rows < ctx.mmq_crossover_m()) {
 #ifdef FUSIONRT_HAS_NVRTC
                             if (jit && jit->spec.op == cuda_jit::DecodeOp::gemv &&
                                 try_decode_jit(ctx, jit, {in_p, w.ptr(), out}, linear)) return;

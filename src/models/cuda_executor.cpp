@@ -1336,9 +1336,9 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         int rows;
         ~RestoreCrossover() { ctx.set_mmq_crossover_m(rows); }
     } crossover{ctx, ctx.mmq_crossover_m()};
-    // A tuned crossover below nine would otherwise send the same GDN
-    // projection through different arithmetic for decode and verification.
-    const bool short_verify = layered && rows >= 2 && rows <= 8;
+    // Keep M=2..8 speculative verification on batched DP4A GEMV across both
+    // layered MoE and dense IR models instead of padded 16-row MMQ tiles.
+    const bool short_verify = rows >= 2 && rows <= 8;
     ctx.set_mmq_crossover_m(short_verify ? 9 : std::min(ctx.mmq_crossover_m(), 9));
     const auto body_mark = arena.mark();
     const auto body = [&] {

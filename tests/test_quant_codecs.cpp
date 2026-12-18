@@ -884,12 +884,32 @@ static void test_iq_decode_dispatch(CudaContext& ctx) {
                 (mode == 2 && ctx.download(sum).storage != ctx.download(sum_ref).storage))
                 throw std::runtime_error(std::string(dtype_name(f.type)) + " single-token Q8_1 dispatch mismatch");
         }
-        CudaLinearObservation verify;
-        dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, true, &verify);
-        if (verify.execution != CudaLinearExecution::Fp32Simt)
-            throw std::runtime_error("IQ verification must retain FP32 activations");
+        // Speculative verification (verify=true) must retain the exact same
+        // Q8_1 DP4A path and bitwise parity as M=1 decode, for both M=1 and M>1.
+        CudaLinearObservation verify1;
+        dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, true, &verify1);
+        if (verify1.execution != CudaLinearExecution::Dp4a)
+            throw std::runtime_error("IQ verify M=1 must use DP4A path");
+        const int Mv = 4;
+        const auto a4 = ctx.upload(rand_f32({Mv, K}, rng), false);
+        const auto y4 = arena.alloc_tensor({Mv, N}, DType::F32);
+        const auto y1 = arena.alloc_tensor({1, N}, DType::F32);
+        CudaLinearObservation verify4;
+        dispatch_linear(ctx, a4.ptr<float>(), w, y4.ptr<float>(), Mv, N, K, true, true, &verify4);
+        if (verify4.execution != CudaLinearExecution::Dp4a || !verify4.batched)
+            throw std::runtime_error("IQ verify M=4 must use batched DP4A path");
+        const auto y4_host = ctx.download(y4);
+        for (int r = 0; r < Mv; ++r) {
+            dispatch_linear(ctx, a4.ptr<float>() + static_cast<size_t>(r) * K, w, y1.ptr<float>(),
+                            1, N, K, true, false, nullptr);
+            const auto y1_host = ctx.download(y1);
+            const auto* got = reinterpret_cast<const float*>(y4_host.storage.data()) + static_cast<size_t>(r) * N;
+            const auto* ref = reinterpret_cast<const float*>(y1_host.storage.data());
+            if (std::memcmp(got, ref, static_cast<size_t>(N) * sizeof(float)) != 0)
+                throw std::runtime_error(std::string(dtype_name(f.type)) + " verify M=4 != decode M=1 parity");
+        }
     }
-    std::cout << "  [PASS] IQ2_S/IQ3_S single-token Q8_1 dispatch (plain, normalized and residual)\n";
+    std::cout << "  [PASS] IQ2_S/IQ3_S Q8_1 decode & batched verify parity (plain, normalized and residual)\n";
 }
 
 void test_cuda_codec_int8(CudaContext& ctx) {

@@ -74,11 +74,25 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
             cudaStream_t stream, GemvGeometry geometry) {
     const int warps = geometry.warps == 8 ? 8 : 4;
     if constexpr (iq_basis::supported<Type>) {
-        // A single-token warp streams one weight row; output pairing is
-        // reserved for the generic path that shares weights across tokens.
-        if (M == 1 && reinterpret_cast<uintptr_t>(w) % 2 == 0) {
-            k_iq_stream_gemv<Type><<<1 + (N - 1) / warps, warps * 32, 0, stream>>>(
-                x, w, y, N, K / WeightCodec<Type>::kBlockSize);
+        // Stream K256 IQ weight blocks once per warp and reuse decoded values
+        // across M=1..8 tokens with identical reduction order for M=1 and M>1,
+        // and bitwise parity between 2-byte aligned and unaligned pointers.
+        if (M >= 1 && M <= 8) {
+            const int blocks = 1 + (N - 1) / warps;
+            const int kblocks = K / WeightCodec<Type>::kBlockSize;
+            const bool aligned2 = reinterpret_cast<uintptr_t>(w) % 2 == 0;
+            auto run_iq = [&]<int Batch>() {
+                if (aligned2)
+                    k_iq_stream_gemv<Type, Batch, 2><<<blocks, warps * 32, 0, stream>>>(
+                        x, w, y, M, N, kblocks);
+                else
+                    k_iq_stream_gemv<Type, Batch, 1><<<blocks, warps * 32, 0, stream>>>(
+                        x, w, y, M, N, kblocks);
+            };
+            if (M == 1) run_iq.template operator()<1>();
+            else if (M == 2) run_iq.template operator()<2>();
+            else if (M <= 4) run_iq.template operator()<4>();
+            else run_iq.template operator()<8>();
             return;
         }
     }

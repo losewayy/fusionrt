@@ -1506,7 +1506,9 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
                         quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(dst), cols);
                 }
             });
-            mtp.draft_head_q4 = upload_cuda_weight(ctx, weights, draft);
+            mtp.draft_head_q4 = draft_dtype == DType::Q4_0
+                ? upload_cuda_matrix(ctx, weights, draft, /*is_vocab_head=*/true, /*pack_native=*/false)
+                : upload_cuda_weight(ctx, weights, draft);
             std::clog << "MTP draft head " << dtype_name(draft_dtype) << " quantized ("
                       << rows << "x" << cols << ", " << bpw << " -> " << draft_bpw << " bpw)\n";
         }

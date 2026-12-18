@@ -533,7 +533,59 @@ __device__ __forceinline__ uint4 load_q6_slice(const uint8_t* p) {
 }
 
 // Four lanes consume a block. Each loads three 16-byte slices once and reuses
-// them across the four planes of its half block.
+// them across the four planes of its half block and all M tokens in the batch.
+template <int Rows, int WARPS>
+__global__ void k_gemv_stream_q6_k_batched(const BlockQ8_1* __restrict__ x,
+                                           const BlockQ6_K* __restrict__ w,
+                                           float* __restrict__ y, int M, int N, int K) {
+    const int row = blockIdx.x * WARPS + threadIdx.x / 32;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int half = (lane / 2) % 2;
+    const int slice = lane % 2;
+    const int blocks = K / 256;
+    const int64_t x_stride = K / 32;
+    const auto* wr = w + static_cast<int64_t>(row) * blocks;
+    float sum[Rows] = {};
+    #pragma unroll 2
+    for (int b = lane / 4; b < blocks; b += 8) {
+        const auto& weight = wr[b];
+        const int offset = 16 * slice;
+        const uint4 l0 = load_q6_slice(weight.ql + half * 64 + offset);
+        const uint4 l1 = load_q6_slice(weight.ql + half * 64 + offset + 32);
+        const uint4 h = load_q6_slice(weight.qh + half * 32 + offset);
+        const float wd = half_bits_to_f32(weight.d);
+        float partial[Rows] = {};
+        #pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const uint4 low = unpack_q4_words(part % 2 ? l1 : l0, part / 2 * 4);
+            const auto bits = [part](unsigned q) { return ((q >> (part * 2)) & 0x03030303u) << 4; };
+            const uint4 q = make_uint4(low.x | bits(h.x), low.y | bits(h.y), low.z | bits(h.z), low.w | bits(h.w));
+            const float scale = __ldg(&weight.scales[half * 8 + 2 * part + slice]);
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) {
+                if (m >= M) break;
+                const auto* act = x + static_cast<int64_t>(m) * x_stride + b * 8 + half * 4 + part;
+                const uint4 a = __ldg(reinterpret_cast<const uint4*>(act) + slice);
+                const float d = __ldg(&act->d);
+                const float correction = __ldg(slice ? &act->s_hi : &act->s_lo);
+                partial[m] += scale * (d * dot_q8_words(q, a) - 32.f * correction);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            if (m >= M) break;
+            sum[m] += wd * partial[m];
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (m >= M) break;
+        const float total = warp_reduce_sum(sum[m]);
+        if (lane == 0) y[static_cast<int64_t>(m) * N + row] = total;
+    }
+}
+
 __device__ __forceinline__ float stream_q6_k(const BlockQ8_1* x, const BlockQ6_K* w, int blocks, int lane) {
     const int half = lane / 2 % 2, slice = lane % 2;
     float sum = 0.f;
@@ -877,6 +929,19 @@ void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, i
     if (M == 1 && !cache) {
         launch_gemv_q8_1<W>(x, w, y, N, K, stream, geometry);
         return;
+    }
+    if constexpr (std::is_same_v<W, BlockQ6_K>) {
+        if (lm_head && K >= 4096 && !cache) {
+            auto run_q6 = [&]<int Rows>() {
+                constexpr int kWarps = 4;
+                k_gemv_stream_q6_k_batched<Rows, kWarps><<<(N + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    static_cast<const BlockQ8_1*>(x), static_cast<const BlockQ6_K*>(w), y, M, N, K);
+            };
+            if (M == 2) run_q6.template operator()<2>();
+            else if (M <= 4) run_q6.template operator()<4>();
+            else run_q6.template operator()<8>();
+            return;
+        }
     }
     const int warps = geometry.warps;
     const size_t bytes = static_cast<size_t>(M) * (K / 32) * sizeof(BlockQ8_1);

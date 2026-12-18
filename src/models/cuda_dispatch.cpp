@@ -290,8 +290,7 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
         if (w.dtype == DType::Q5_KA) {
             cuda_ops::gemv_batched_q5_ka_q8_1(q8, w.ptr(), y, M, N, K, ctx.stream(), geometry);
             batched = true;
-        } else if (!(w.dtype == DType::Q6_K && N >= 100000 && K >= 4096)) {
-            // Large Q6_K heads can use a different scalar streaming reduction.
+        } else {
             batched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
                                                   {geometry.warps, 1}, false, used_mma);
         }
@@ -519,7 +518,8 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
                                     float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
                                     CudaLinearObservation* observed, const float* residual = nullptr,
                                     float* residual_out = nullptr) {
-    if (!use_fused || verify || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major < 8)
+    (void)verify;
+    if (!use_fused || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major < 8)
         return false;
     bool nibble_grid = false;
     switch (w.dtype) {
