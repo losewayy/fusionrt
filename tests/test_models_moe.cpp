@@ -790,7 +790,12 @@ void test_safetensors_moe_attention() {
     }
 
     write_config("unknown_moe");
-    expect_reject("Unsupported Safetensors MoE model_type");
+    {
+        model_io::LoadedModelRaw generic_moe;
+        if (!model_io::parse_safetensors_model_raw(path, 32, generic_moe, &error) || generic_moe.layers.empty() ||
+            generic_moe.layers.front().router_w.bytes().empty())
+            throw std::runtime_error("Standard-layout Safetensors MoE should load generically: " + error);
+    }
     write_config("qwen3_moe", R"(,"sliding_window":16)");
     {
         model_io::LoadedModelRaw swa;

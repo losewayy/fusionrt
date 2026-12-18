@@ -193,7 +193,7 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
             set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
             mode_switched = true;
         }
-    } else if (arch == "qwen3" || arch == "qwen3moe" || prompt.reasoning_template == ReasoningTemplate::qwen3) {
+    } else if (arch == "qwen3" || arch == "qwen3moe" || arch == "qwen3_next" || prompt.reasoning_template == ReasoningTemplate::qwen3) {
         if (thinking) {
             set_preset(0.6f, 0.95f, 20, 0.0f, 0.0f, 1.0f);
         } else {
@@ -210,15 +210,25 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         }
     } else if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen2vl") {
         set_preset(0.7f, 0.8f, 20, 0.0f, 0.0f, 1.05f);
-    } else if (prompt.reasoning_template == ReasoningTemplate::gemma4 || arch == "gemma4" || arch == "gemma") {
+    } else if (prompt.reasoning_template == ReasoningTemplate::gemma4 ||
+               arch == "gemma4" || arch == "gemma3" || arch == "gemma2" || arch == "gemma") {
         set_preset(1.0f, 0.95f, 64, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "deepseek_v4" || arch == "deepseek_v32" || arch == "kimi_linear") {
+        set_preset(1.0f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "deepseek2") {
         set_preset(thinking ? 0.6f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
-    } else if (arch == "llama") {
+    } else if (arch == "gpt_oss" || prompt.reasoning_template == ReasoningTemplate::harmony) {
+        set_preset(1.0f, 1.0f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "minimax_m2") {
+        set_preset(1.0f, 0.95f, 40, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "mimo_v2_flash") {
+        set_preset(thinking ? 1.0f : 0.8f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "llama" || arch == "llama4") {
         set_preset(0.6f, 0.9f, 0, 0.0f, 0.0f, 1.0f);
-    } else if (arch == "mistral" || arch == "phi3") {
+    } else if (arch == "mistral" || arch == "phi3" || arch == "olmo2" || arch == "olmo3" ||
+               arch == "smollm3" || arch == "seed_oss" || arch == "ernie4_5_moe") {
         set_preset(0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
-    } else if (arch == "glm4") {
+    } else if (arch == "glm4" || arch == "glm4_moe" || arch == "glm4_moe_lite" || arch == "glm_moe_dsa") {
         set_preset(thinking ? 1.0f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     }
 

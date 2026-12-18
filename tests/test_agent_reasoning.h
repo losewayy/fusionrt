@@ -245,6 +245,15 @@ inline void test_native_reasoning() {
         check_family("qwen3moe", true, 0.6f, 0.95f, 20, "family_preset", "Qwen3-MoE thinking preset");
         check_family("qwen35moe", true, 1.0f, 0.95f, 20, "family_preset", "Qwen3.5-MoE thinking preset");
         check_family("deepseek2", true, 0.6f, 0.95f, 0, "family_preset", "DeepSeek2 thinking preset");
+        check_family("deepseek_v32", true, 1.0f, 0.95f, 0, "family_preset", "DeepSeek-V3.2 preset");
+        check_family("deepseek_v4", true, 1.0f, 0.95f, 0, "family_preset", "DeepSeek-V4 preset");
+        check_family("gpt_oss", false, 1.0f, 1.0f, 0, "family_preset", "GPT-OSS preset");
+        check_family("minimax_m2", true, 1.0f, 0.95f, 40, "family_preset", "MiniMax-M2 preset");
+        check_family("mimo_v2_flash", false, 0.8f, 0.95f, 0, "family_preset", "MiMo-V2-Flash non-thinking preset");
+        check_family("mimo_v2_flash", true, 1.0f, 0.95f, 0, "family_preset", "MiMo-V2-Flash thinking preset");
+        check_family("glm_moe_dsa", true, 1.0f, 0.95f, 0, "family_preset", "GLM-5 DSA thinking preset");
+        check_family("kimi_linear", false, 1.0f, 0.95f, 0, "family_preset", "Kimi-Linear preset");
+        check_family("llama4", false, 0.6f, 0.9f, 0, "family_preset", "Llama-4 preset");
         check_family("llama", false, 0.6f, 0.9f, 0, "family_preset", "Llama3 preset");
         check_family("mistral", false, 0.7f, 0.95f, 0, "family_preset", "Mistral preset");
         check_family("phi3", false, 0.7f, 0.95f, 0, "family_preset", "Phi3/4 preset");
