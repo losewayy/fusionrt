@@ -55,9 +55,21 @@ public:
         });
     }
 
+    // Completion-driven dynamic dispatch for callers that steal work from their
+    // own atomic cursors. Returns as soon as the caller and all workers that
+    // actually entered have finished, without waiting for OS-preempted workers
+    // that have not woken up yet.
+    template<class Job>
+    void run_dynamic(const Job& job) {
+        run_dynamic_impl(&job, [](const void* self, int64_t worker_id, int64_t total_workers) {
+            (*static_cast<const Job*>(self))(worker_id, total_workers);
+        });
+    }
+
 private:
     using Work = void (*)(const void*, int64_t, int64_t);
     void run_impl(int64_t rows, const void* job, Work work);
+    void run_dynamic_impl(const void* job, Work work);
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -71,8 +83,8 @@ struct CpuMoeWorkspace {
     };
     // Written through atomic_ref only while the worker job is published.
     struct alignas(64) DecodeJobState {
-        int pending, ready, down_cursor;
-        std::byte padding[64 - 3 * sizeof(int)]{};
+        int pending, ready, down_cursor, waiters;
+        std::byte padding[64 - 4 * sizeof(int)]{};
     };
     std::vector<Job> jobs;
     std::vector<DecodeJobState> decode_jobs;

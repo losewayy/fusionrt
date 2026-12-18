@@ -164,11 +164,13 @@ inline void cpu_pause() noexcept {
 #endif
 struct CpuWorkers::State {
 public:
-    // ~10 ms spin window on modern x86_64 (~65 cycles per PAUSE) bridges the
-    // GPU-resident layer prefix between tokens so the first cold MoE layer does
-    // not pay OS WaitOnAddress / CPU C-state wakeup latency, while still parking
-    // to 0% idle CPU within ~10 ms after generation finishes.
-    static constexpr int kWorkerSpinIters = 786432;
+    // Packed 64-bit completion gate:
+    //   bits [0..30]:  active_workers currently inside the published job
+    //   bit  31:       closed flag (no additional workers may enter this epoch)
+    //   bits [32..63]: 32-bit epoch matching generation_
+    static constexpr uint64_t kActiveMask = (uint64_t{1} << 31) - 1;
+    static constexpr uint64_t kClosedBit = uint64_t{1} << 31;
+    static constexpr int kSpinBatchIters = 4096;
     static constexpr int kMainSpinIters = 65536;
 
     State(int count, std::span<const PhysicalCore> cores) {
@@ -178,14 +180,28 @@ public:
                 workers_.emplace_back([this, i, count, pin = !cores.empty(),
                                        core = cores.empty() ? PhysicalCore{} : cores[i % cores.size()]] {
                     if (pin) pin_worker(core);
-                    unsigned seen = 0;
+                    uint32_t seen = 0;
                     for (;;) {
-                        unsigned cur = generation_.load(std::memory_order_acquire);
+                        uint32_t cur = generation_.load(std::memory_order_acquire);
                         if (cur == seen) {
-                            for (int spin = 0; spin < kWorkerSpinIters; ++spin) {
-                                cpu_pause();
-                                cur = generation_.load(std::memory_order_acquire);
+                            // Bridge short inter-layer gaps (~0.3-0.8 ms) without starving
+                            // sibling workers under OS oversubscription: check wall clock
+                            // every kSpinBatchIters pauses and park immediately if preempted.
+                            using Clock = std::chrono::steady_clock;
+                            const auto spin_start = Clock::now();
+                            auto batch_start = spin_start;
+                            constexpr auto kMaxIdleSpin = std::chrono::microseconds(1500);
+                            constexpr auto kPreemptSlice = std::chrono::microseconds(300);
+                            for (;;) {
+                                for (int s = 0; s < kSpinBatchIters; ++s) {
+                                    cpu_pause();
+                                    cur = generation_.load(std::memory_order_acquire);
+                                    if (cur != seen) break;
+                                }
                                 if (cur != seen) break;
+                                const auto now = Clock::now();
+                                if (now - batch_start > kPreemptSlice || now - spin_start >= kMaxIdleSpin) break;
+                                batch_start = now;
                             }
                         }
                         while (cur == seen) {
@@ -201,14 +217,40 @@ public:
                             cur = generation_.load(std::memory_order_acquire);
                         }
                         seen = cur;
-                        if (stopping_) return;
-                        const auto rows = rows_;
-                        const auto begin = i * rows / count, end = (i + 1) * rows / count;
-                        if (begin < end) work_(job_, begin, end);
-                        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        if (stopping_.load(std::memory_order_acquire)) return;
+
+                        // Enter only if this epoch is still open. Preempted workers that
+                        // wake up after active siblings finished all work skip cleanly
+                        // without touching job_ or delaying the caller.
+                        bool entered = false;
+                        uint64_t g = gate_.load(std::memory_order_acquire);
+                        for (;;) {
+                            if (static_cast<uint32_t>(g >> 32) != cur || (g & kClosedBit) != 0) break;
+                            if (gate_.compare_exchange_weak(g, g + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                entered = true;
+                                break;
+                            }
+                        }
+                        if (!entered) continue;
+
+                        if (dynamic_mode_) {
+                            work_(job_, i, count);
+                        } else {
+                            const int64_t total = rows_;
+                            const int64_t chunk = chunk_size_;
+                            for (;;) {
+                                const int64_t b = next_row_.fetch_add(chunk, std::memory_order_relaxed);
+                                if (b >= total) break;
+                                work_(job_, b, std::min(b + chunk, total));
+                            }
+                        }
+
+                        const uint64_t prev = gate_.fetch_sub(1, std::memory_order_acq_rel);
+                        if ((prev & kClosedBit) != 0 && (prev & kActiveMask) == 1) {
+                            active_done_.store(cur, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_seq_cst);
                             if (main_sleeping_.load(std::memory_order_acquire))
-                                remaining_.notify_one();
+                                active_done_.notify_one();
                         }
                     }
                 });
@@ -222,60 +264,98 @@ public:
     ~State() { stop(); }
 
     void run(int64_t rows, const void* job, Work work) {
-        if (workers_.empty()) { work(job, 0, rows); return; }
+        if (rows <= 0) return;
+        if (workers_.empty() || rows == 1) { work(job, 0, rows); return; }
         std::lock_guard dispatch(dispatch_);
         rows_ = rows;
         job_ = job;
         work_ = work;
-        remaining_.store(count() - 1, std::memory_order_relaxed);
-        publish();
-        const auto first_end = rows / count();
+        dynamic_mode_ = false;
+        const int64_t c = count();
+        // Keep ~4 dynamic chunks per worker so active threads seamlessly absorb
+        // work if any sibling is preempted, while preserving cache locality.
+        chunk_size_ = std::max<int64_t>(1, rows / (c * 4));
+        next_row_.store(0, std::memory_order_relaxed);
+        const uint32_t epoch = publish();
         try {
-            if (first_end > 0) work(job, 0, first_end);
+            for (;;) {
+                const int64_t b = next_row_.fetch_add(chunk_size_, std::memory_order_relaxed);
+                if (b >= rows) break;
+                work(job, b, std::min(b + chunk_size_, rows));
+            }
         } catch (...) {
-            wait();
+            close_and_wait(epoch);
             throw;
         }
-        wait();
+        close_and_wait(epoch);
+    }
+
+    void run_dynamic(const void* job, Work work) {
+        if (workers_.empty()) { work(job, 0, 1); return; }
+        std::lock_guard dispatch(dispatch_);
+        rows_ = count();
+        job_ = job;
+        work_ = work;
+        dynamic_mode_ = true;
+        const uint32_t epoch = publish();
+        try {
+            work(job, 0, count());
+        } catch (...) {
+            close_and_wait(epoch);
+            throw;
+        }
+        close_and_wait(epoch);
     }
 
     int count() const { return static_cast<int>(workers_.size()) + 1; }
 
 private:
-    // Publish one job to all workers without serializing their wakeup on a mutex,
-    // and skip kernel WakeByAddressAll when workers are hot-spinning between layers.
-    void publish() {
-        generation_.fetch_add(1, std::memory_order_acq_rel);
+    uint32_t publish() {
+        uint32_t next = generation_.load(std::memory_order_relaxed) + 1u;
+        if (next == 0) next = 1u;
+        gate_.store(static_cast<uint64_t>(next) << 32, std::memory_order_release);
+        generation_.store(next, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (sleeping_workers_.load(std::memory_order_acquire) > 0)
             generation_.notify_all();
+        return next;
     }
 
-    void wait() {
-        int remaining = remaining_.load(std::memory_order_acquire);
-        if (remaining == 0) return;
+    void close_and_wait(uint32_t epoch) {
+        const uint64_t prev = gate_.fetch_or(kClosedBit, std::memory_order_acq_rel);
+        if ((prev & kActiveMask) == 0) return;
         for (int spin = 0; spin < kMainSpinIters; ++spin) {
+            if ((gate_.load(std::memory_order_acquire) & kActiveMask) == 0) return;
             cpu_pause();
-            remaining = remaining_.load(std::memory_order_acquire);
-            if (remaining == 0) return;
         }
-        while (remaining != 0) {
+        while ((gate_.load(std::memory_order_acquire) & kActiveMask) != 0) {
             main_sleeping_.store(true, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            remaining = remaining_.load(std::memory_order_acquire);
-            if (remaining == 0) {
+            if ((gate_.load(std::memory_order_acquire) & kActiveMask) == 0) {
                 main_sleeping_.store(false, std::memory_order_relaxed);
                 return;
             }
-            remaining_.wait(remaining, std::memory_order_acquire);
+            const uint32_t seen_done = active_done_.load(std::memory_order_acquire);
+            if (seen_done == epoch) {
+                main_sleeping_.store(false, std::memory_order_relaxed);
+                return;
+            }
+            active_done_.wait(seen_done, std::memory_order_acquire);
             main_sleeping_.store(false, std::memory_order_relaxed);
-            remaining = remaining_.load(std::memory_order_acquire);
         }
     }
 
     void stop() {
-        stopping_ = true;
-        publish();
+        {
+            std::lock_guard dispatch(dispatch_);
+            stopping_.store(true, std::memory_order_release);
+            uint32_t next = generation_.load(std::memory_order_relaxed) + 1u;
+            if (next == 0) next = 1u;
+            gate_.store((static_cast<uint64_t>(next) << 32) | kClosedBit, std::memory_order_release);
+            generation_.store(next, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            generation_.notify_all();
+        }
         for (auto& worker : workers_) worker.join();
     }
 
@@ -283,10 +363,14 @@ private:
     const void* job_ = nullptr;
     Work work_ = nullptr;
     int64_t rows_ = 0;
-    bool stopping_ = false;
-    alignas(64) std::atomic<unsigned> generation_{0};
+    int64_t chunk_size_ = 1;
+    bool dynamic_mode_ = false;
+    std::atomic<bool> stopping_{false};
+    alignas(64) std::atomic<uint32_t> generation_{0};
+    alignas(64) std::atomic<uint64_t> gate_{kClosedBit};
+    alignas(64) std::atomic<int64_t> next_row_{0};
     alignas(64) std::atomic<int> sleeping_workers_{0};
-    alignas(64) std::atomic<int> remaining_{0};
+    alignas(64) std::atomic<uint32_t> active_done_{0};
     alignas(64) std::atomic<bool> main_sleeping_{false};
     std::vector<std::thread> workers_;
 };
@@ -305,6 +389,7 @@ CpuWorkers::CpuWorkers(int threads, bool spread_affinity) {
 CpuWorkers::~CpuWorkers() = default;
 int CpuWorkers::count() const { return state_->count(); }
 void CpuWorkers::run_impl(int64_t rows, const void* job, Work work) { state_->run(rows, job, work); }
+void CpuWorkers::run_dynamic_impl(const void* job, Work work) { state_->run_dynamic(job, work); }
 
 namespace {
 
@@ -1261,11 +1346,11 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         const auto tasks = static_cast<int64_t>(cold) * gate_tiles;
         auto& state = scratch.decode_jobs;
         state.resize(cold);
-        for (auto& job : state) job = {gate_tiles, 0, 0};
+        for (auto& job : state) job = {gate_tiles, 0, 0, 0};
         auto& dots = scratch.down_dots;
         dots.resize(static_cast<size_t>(cold) * hidden);
         std::atomic<int64_t> gate_cursor{0};
-        workers->run(workers->count(), [&](int64_t, int64_t) {
+        workers->run_dynamic([&](int64_t, int64_t) {
             for (auto task = gate_cursor.fetch_add(1, std::memory_order_relaxed); task < tasks;
                  task = gate_cursor.fetch_add(1, std::memory_order_relaxed)) {
                 const auto job = task / gate_tiles;
@@ -1273,57 +1358,79 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 gate_up(job * inter + first, job * inter + std::min<int64_t>(first + gate_grain, inter));
                 if (std::atomic_ref(state[job].pending).fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     quantize_down_rows(job, job + 1);
-                    std::atomic_ref(state[job].ready).store(1, std::memory_order_release);
+                    std::atomic_ref ready(state[job].ready);
+                    ready.store(1, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (std::atomic_ref(state[job].waiters).load(std::memory_order_acquire) > 0)
+                        ready.notify_all();
                 }
             }
-            for (int j = 0; j < cold; ++j) {
-                std::atomic_ref ready(state[j].ready);
-                for (int spin = 0; ready.load(std::memory_order_acquire) == 0; ++spin) {
-                    if (spin < 4096) cpu_pause();
-                    else std::this_thread::yield();
+            for (;;) {
+                bool did_work = false;
+                int unready = -1;
+                for (int j = 0; j < cold; ++j) {
+                    std::atomic_ref cursor(state[j].down_cursor);
+                    if (cursor.load(std::memory_order_relaxed) >= hidden) continue;
+                    if (std::atomic_ref(state[j].ready).load(std::memory_order_acquire) == 0) {
+                        if (unready < 0) unready = j;
+                        continue;
+                    }
+                    did_work = true;
+                    auto project_rows = [&](auto dot) {
+                        auto* dst = dots.data() + static_cast<size_t>(j) * hidden;
+                        while (cursor.load(std::memory_order_relaxed) < hidden) {
+                            const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                            const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                            if (begin >= end) break;
+                            for (auto row = begin; row < end; ++row) dst[row] = dot(row);
+                        }
+                    };
+                    auto project = [&](auto dot, const auto* x) {
+                        const auto* w = jobs[j].down;
+                        project_rows([&](auto row) { return dot(w + row * down_stride, x, inter); });
+                    };
+                    if (block_dn_chunk && jobs[j].down != nullptr) {
+                        const CpuQ8Small* x_ptr = scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks;
+                        float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
+                        while (cursor.load(std::memory_order_relaxed) < hidden) {
+                            const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                            const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                            if (begin >= end) break;
+                            float* dst_slice = dst_ptr + begin;
+                            block_dn_chunk(jobs[j].down, &x_ptr, inter, 1, static_cast<int>(begin), static_cast<int>(end), &dst_slice);
+                        }
+                    } else if (mapped && mapped.down_chunk && inter <= 16384) {
+                        const int expert = indices[jobs[j].row];
+                        const auto& dm = mapped.down[expert];
+                        const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
+                        const CpuQ8Small* x_ptr = scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks;
+                        float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
+                        while (cursor.load(std::memory_order_relaxed) < hidden) {
+                            const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                            const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                            if (begin >= end) break;
+                            float* dst_slice = dst_ptr + begin;
+                            mapped.down_chunk(dm.values.bytes().data(), dm.block_scales.bytes().data(), d_glob,
+                                              &x_ptr, inter, 1, static_cast<int>(begin), static_cast<int>(end), &dst_slice);
+                        }
+                    } else if (mapped) project_rows(mapped_down(j));
+                    else if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
+                    else if (down_small) project(down_small, scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks);
+                    else project(down_dot, act.data() + static_cast<size_t>(j) * inter);
                 }
-                std::atomic_ref cursor(state[j].down_cursor);
-                auto project_rows = [&](auto dot) {
-                    auto* dst = dots.data() + static_cast<size_t>(j) * hidden;
-                    while (cursor.load(std::memory_order_relaxed) < hidden) {
-                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
-                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
-                        if (begin >= end) break;
-                        for (auto row = begin; row < end; ++row) dst[row] = dot(row);
-                    }
-                };
-                auto project = [&](auto dot, const auto* x) {
-                    const auto* w = jobs[j].down;
-                    project_rows([&](auto row) { return dot(w + row * down_stride, x, inter); });
-                };
-                if (block_dn_chunk && jobs[j].down != nullptr) {
-                    const CpuQ8Small* x_ptr = scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks;
-                    float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
-                    while (cursor.load(std::memory_order_relaxed) < hidden) {
-                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
-                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
-                        if (begin >= end) break;
-                        float* dst_slice = dst_ptr + begin;
-                        block_dn_chunk(jobs[j].down, &x_ptr, inter, 1, static_cast<int>(begin), static_cast<int>(end), &dst_slice);
-                    }
-                } else if (mapped && mapped.down_chunk && inter <= 16384) {
-                    const int expert = indices[jobs[j].row];
-                    const auto& dm = mapped.down[expert];
-                    const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
-                    const CpuQ8Small* x_ptr = scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks;
-                    float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
-                    while (cursor.load(std::memory_order_relaxed) < hidden) {
-                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
-                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
-                        if (begin >= end) break;
-                        float* dst_slice = dst_ptr + begin;
-                        mapped.down_chunk(dm.values.bytes().data(), dm.block_scales.bytes().data(), d_glob,
-                                          &x_ptr, inter, 1, static_cast<int>(begin), static_cast<int>(end), &dst_slice);
-                    }
-                } else if (mapped) project_rows(mapped_down(j));
-                else if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
-                else if (down_small) project(down_small, scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks);
-                else project(down_dot, act.data() + static_cast<size_t>(j) * inter);
+                if (unready < 0) break;
+                if (did_work) continue;
+                std::atomic_ref ready(state[unready].ready);
+                for (int spin = 0; spin < 512 && ready.load(std::memory_order_acquire) == 0; ++spin)
+                    cpu_pause();
+                if (ready.load(std::memory_order_acquire) == 0) {
+                    std::atomic_ref waiters(state[unready].waiters);
+                    waiters.fetch_add(1, std::memory_order_acq_rel);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (ready.load(std::memory_order_acquire) == 0)
+                        ready.wait(0, std::memory_order_acquire);
+                    waiters.fetch_sub(1, std::memory_order_relaxed);
+                }
             }
         });
         std::fill_n(output, hidden, 0.f);
@@ -1368,7 +1475,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             // (gate_up -> quantize -> down) in L1/L2 cache with zero spin-waits
             // and zero cross-CCD atomic contention on down_cursor.
             std::atomic<int> tile_cursor{0};
-            workers->run(nw, [&](int64_t, int64_t) {
+            workers->run_dynamic([&](int64_t, int64_t) {
                 for (int ord = tile_cursor.fetch_add(1, std::memory_order_relaxed); ord < num_tiles;
                      ord = tile_cursor.fetch_add(1, std::memory_order_relaxed)) {
                     const int tile = tile_order[static_cast<size_t>(ord)];
@@ -1417,9 +1524,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         const auto tasks = static_cast<int64_t>(num_tiles) * gate_tiles;
         auto& state = scratch.decode_jobs;
         state.resize(static_cast<size_t>(num_tiles));
-        for (auto& s : state) s = {gate_tiles, 0, 0};
+        for (auto& s : state) s = {gate_tiles, 0, 0, 0};
         std::atomic<int64_t> gate_cursor{0};
-        workers->run(workers->count(), [&](int64_t, int64_t) {
+        workers->run_dynamic([&](int64_t, int64_t) {
             for (auto task = gate_cursor.fetch_add(1, std::memory_order_relaxed); task < tasks;
                  task = gate_cursor.fetch_add(1, std::memory_order_relaxed)) {
                 const auto tile = tile_order[static_cast<size_t>(task / gate_tiles)];
@@ -1430,94 +1537,116 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     const int start = scratch.tiles[tile], end_t = scratch.tiles[tile + 1];
                     for (int p = start; p < end_t; ++p)
                         quantize_down_rows(scratch.grouped[p], scratch.grouped[p] + 1);
-                    std::atomic_ref(state[tile].ready).store(1, std::memory_order_release);
+                    std::atomic_ref ready(state[tile].ready);
+                    ready.store(1, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (std::atomic_ref(state[tile].waiters).load(std::memory_order_acquire) > 0)
+                        ready.notify_all();
                 }
             }
-            for (int ord = 0; ord < num_tiles; ++ord) {
-                const int tile = tile_order[static_cast<size_t>(ord)];
-                std::atomic_ref ready(state[tile].ready);
-                for (int spin = 0; ready.load(std::memory_order_acquire) == 0; ++spin) {
-                    if (spin < 4096) cpu_pause();
-                    else std::this_thread::yield();
-                }
-                const int start = scratch.tiles[tile], count = scratch.tiles[tile + 1] - start;
-                const auto* ids = scratch.grouped.data() + start;
-                std::atomic_ref cursor(state[tile].down_cursor);
-                if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
-                    const CpuQ8Small* xs[kMaxMappedTile];
-                    float* out_ptrs[kMaxMappedTile];
-                    for (int m = 0; m < count; ++m) {
-                        xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
-                        out_ptrs[m] = projection(ids[m]);
+            for (;;) {
+                bool did_work = false;
+                int unready = -1;
+                for (int ord = 0; ord < num_tiles; ++ord) {
+                    const int tile = tile_order[static_cast<size_t>(ord)];
+                    std::atomic_ref cursor(state[tile].down_cursor);
+                    if (cursor.load(std::memory_order_relaxed) >= hidden) continue;
+                    if (std::atomic_ref(state[tile].ready).load(std::memory_order_acquire) == 0) {
+                        if (unready < 0) unready = tile;
+                        continue;
                     }
-                    const auto* d_blk = jobs[ids[0]].down;
-                    while (cursor.load(std::memory_order_relaxed) < hidden) {
-                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
-                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
-                        if (begin >= end) break;
-                        float* slice_ptrs[kMaxMappedTile];
-                        for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
-                        block_dn_chunk(d_blk, xs, inter, count,
-                                       static_cast<int>(begin), static_cast<int>(end), slice_ptrs);
-                    }
-                } else if (mapped_batched) {
-                    const int expert = indices[jobs[ids[0]].row];
-                    const auto& dm = mapped.down[expert];
-                    const auto* d_val = dm.values.bytes().data();
-                    const auto* d_scl = dm.block_scales.bytes().data();
-                    const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
-                    const size_t val_stride = static_cast<size_t>(inter / 2);
-                    const size_t scl_stride = static_cast<size_t>(inter / 16);
-                    const CpuQ8Small* xs[kMaxMappedTile];
-                    float* out_ptrs[kMaxMappedTile];
-                    for (int m = 0; m < count; ++m) {
-                        xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
-                        out_ptrs[m] = projection(ids[m]);
-                    }
-                    while (cursor.load(std::memory_order_relaxed) < hidden) {
-                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
-                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
-                        if (begin >= end) break;
-                        if (mapped.down_chunk && inter <= 16384) {
-                            float* slice_ptrs[kMaxMappedTile];
-                            for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
-                            mapped.down_chunk(d_val, d_scl, d_glob, xs, inter, count,
-                                              static_cast<int>(begin), static_cast<int>(end), slice_ptrs);
-                        } else {
-                            for (auto row = begin; row < end; ++row) {
-                                float dst[kMaxMappedTile];
-                                const size_t r = static_cast<size_t>(row);
-                                if (count == 1)
-                                    dst[0] = mapped.dot(d_val + r * val_stride, d_scl + r * scl_stride, d_glob, xs[0], inter);
-                                else
-                                    mapped.rows(d_val + r * val_stride, d_scl + r * scl_stride, d_glob, xs, inter, count, dst);
-                                for (int m = 0; m < count; ++m)
-                                    out_ptrs[m][r] = dst[m];
-                            }
+                    did_work = true;
+                    const int start = scratch.tiles[tile], count = scratch.tiles[tile + 1] - start;
+                    const auto* ids = scratch.grouped.data() + start;
+                    if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
+                        const CpuQ8Small* xs[kMaxMappedTile];
+                        float* out_ptrs[kMaxMappedTile];
+                        for (int m = 0; m < count; ++m) {
+                            xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
+                            out_ptrs[m] = projection(ids[m]);
                         }
-                    }
-                } else {
-                    const auto project = [&](const auto* data, int blocks, auto dot_fn, auto batch_fn) {
-                        decltype(data) xs[tile_rows];
-                        for (int m = 0; m < count; ++m) xs[m] = data + static_cast<size_t>(ids[m]) * blocks;
-                        const auto* base_w = jobs[ids[0]].down;
+                        const auto* d_blk = jobs[ids[0]].down;
                         while (cursor.load(std::memory_order_relaxed) < hidden) {
                             const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
                             const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
                             if (begin >= end) break;
-                            for (auto row = begin; row < end; ++row) {
-                                float dst[tile_rows];
-                                const auto* w = base_w + static_cast<size_t>(row) * down_stride;
-                                if (count == 1) dst[0] = dot_fn(w, xs[0], inter);
-                                else batch_fn(w, xs, inter, count, dst);
-                                for (int m = 0; m < count; ++m)
-                                    dots[static_cast<size_t>(ids[m]) * hidden + static_cast<size_t>(row)] = dst[m];
+                            float* slice_ptrs[kMaxMappedTile];
+                            for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
+                            block_dn_chunk(d_blk, xs, inter, count,
+                                           static_cast<int>(begin), static_cast<int>(end), slice_ptrs);
+                        }
+                    } else if (mapped_batched) {
+                        const int expert = indices[jobs[ids[0]].row];
+                        const auto& dm = mapped.down[expert];
+                        const auto* d_val = dm.values.bytes().data();
+                        const auto* d_scl = dm.block_scales.bytes().data();
+                        const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
+                        const size_t val_stride = static_cast<size_t>(inter / 2);
+                        const size_t scl_stride = static_cast<size_t>(inter / 16);
+                        const CpuQ8Small* xs[kMaxMappedTile];
+                        float* out_ptrs[kMaxMappedTile];
+                        for (int m = 0; m < count; ++m) {
+                            xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
+                            out_ptrs[m] = projection(ids[m]);
+                        }
+                        while (cursor.load(std::memory_order_relaxed) < hidden) {
+                            const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                            const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                            if (begin >= end) break;
+                            if (mapped.down_chunk && inter <= 16384) {
+                                float* slice_ptrs[kMaxMappedTile];
+                                for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
+                                mapped.down_chunk(d_val, d_scl, d_glob, xs, inter, count,
+                                                  static_cast<int>(begin), static_cast<int>(end), slice_ptrs);
+                            } else {
+                                for (auto row = begin; row < end; ++row) {
+                                    float dst[kMaxMappedTile];
+                                    const size_t r = static_cast<size_t>(row);
+                                    if (count == 1)
+                                        dst[0] = mapped.dot(d_val + r * val_stride, d_scl + r * scl_stride, d_glob, xs[0], inter);
+                                    else
+                                        mapped.rows(d_val + r * val_stride, d_scl + r * scl_stride, d_glob, xs, inter, count, dst);
+                                    for (int m = 0; m < count; ++m)
+                                        out_ptrs[m][r] = dst[m];
+                                }
                             }
                         }
-                    };
-                    if (down_codec) project(act.data(), inter, down_dot, down_codec);
-                    else if (down_rows_q8) project(scratch.activation_q8.data(), inter_blocks, down_q8, down_rows_q8);
-                    else project(scratch.activation_q8_small.data(), inter_small_blocks, down_small, down_rows_small);
+                    } else {
+                        const auto project = [&](const auto* data, int blocks, auto dot_fn, auto batch_fn) {
+                            decltype(data) xs[tile_rows];
+                            for (int m = 0; m < count; ++m) xs[m] = data + static_cast<size_t>(ids[m]) * blocks;
+                            const auto* base_w = jobs[ids[0]].down;
+                            while (cursor.load(std::memory_order_relaxed) < hidden) {
+                                const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                                const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                                if (begin >= end) break;
+                                for (auto row = begin; row < end; ++row) {
+                                    float dst[tile_rows];
+                                    const auto* w = base_w + static_cast<size_t>(row) * down_stride;
+                                    if (count == 1) dst[0] = dot_fn(w, xs[0], inter);
+                                    else batch_fn(w, xs, inter, count, dst);
+                                    for (int m = 0; m < count; ++m)
+                                        dots[static_cast<size_t>(ids[m]) * hidden + static_cast<size_t>(row)] = dst[m];
+                                }
+                            }
+                        };
+                        if (down_codec) project(act.data(), inter, down_dot, down_codec);
+                        else if (down_rows_q8) project(scratch.activation_q8.data(), inter_blocks, down_q8, down_rows_q8);
+                        else project(scratch.activation_q8_small.data(), inter_small_blocks, down_small, down_rows_small);
+                    }
+                }
+                if (unready < 0) break;
+                if (did_work) continue;
+                std::atomic_ref ready(state[unready].ready);
+                for (int spin = 0; spin < 512 && ready.load(std::memory_order_acquire) == 0; ++spin)
+                    cpu_pause();
+                if (ready.load(std::memory_order_acquire) == 0) {
+                    std::atomic_ref waiters(state[unready].waiters);
+                    waiters.fetch_add(1, std::memory_order_acq_rel);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (ready.load(std::memory_order_acquire) == 0)
+                        ready.wait(0, std::memory_order_acquire);
+                    waiters.fetch_sub(1, std::memory_order_relaxed);
                 }
             }
         });

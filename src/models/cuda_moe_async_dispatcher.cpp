@@ -9,6 +9,16 @@
 #include <chrono>
 #include <system_error>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(_M_X64)
@@ -136,6 +146,12 @@ size_t CudaMoeAsyncDispatcher::attached_pool_count() const {
 }
 
 void CudaMoeAsyncDispatcher::worker_loop() {
+#ifdef _WIN32
+    // Keep the single lightweight GPU-doorbell coordinator responsive under
+    // background CPU oversubscription so k_moe_async_wait_done never stalls
+    // for a full OS timeslice waiting to dispatch a layer's cold experts.
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
