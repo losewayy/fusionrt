@@ -49,6 +49,7 @@ int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int 
 struct CudaIRWorkspace {
     const MiniGraph* plan_graph;
     const CudaModelWeights* weights;
+    const std::vector<Tensor>* dsa_keys = nullptr;
     std::optional<CudaPrefillTail> prefill_tail;
     bool compact_prefill_last = false;
     bool prefill_rows_pruned = false;

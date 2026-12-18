@@ -63,6 +63,15 @@ struct LoadedAttentionWeights {
 
 struct LoadedMlaWeights {
     HostTensor mla_q_a, mla_q_a_norm, mla_kv_a, mla_kv_a_norm, mla_kv_b, mla_k_b, mla_v_b;
+    struct DsaIndexer {
+        int n_heads = 0;
+        int head_dim = 0;
+        int rope_dims = 0;
+        int topk = 0;
+        bool rope_neox = true;
+        bool shared = false;
+        HostTensor wq_b, wk, k_norm_w, k_norm_b, weights_proj;
+    } dsa;
 };
 
 struct LoadedFfnWeights {

@@ -2628,6 +2628,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
     out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
+                                norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" ||
                                 norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
                                 model_type == "llama_interleaved" || get_bool("rope_interleave", false));
     std::vector<int> no_rope_layers;
@@ -2744,12 +2745,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                                     norm_arch == "qwen3_next" || norm_arch == "glm4_moe" ||
                                     norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
                                     norm_arch == "ernie4_5_moe" || norm_arch == "gpt_oss" ||
-                                    norm_arch == "mimo_v2_flash");
+                                    norm_arch == "mimo_v2_flash" || norm_arch == "deepseek_v32" ||
+                                    norm_arch == "glm_moe_dsa");
     out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", default_norm_topk);
     if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
         out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
     } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
-               norm_arch == "mimo_v2_flash" || norm_arch == "llama4") {
+               norm_arch == "mimo_v2_flash" || norm_arch == "llama4" ||
+               norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa") {
         out.cfg.moe.sigmoid_router = true;
     }
     if (norm_arch == "llama4") {
@@ -2771,6 +2774,15 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
     out.cfg.moe.gpu_resident_experts = out.cfg.moe.num_experts;
     out.cfg.moe.rms_norm_eps = out.cfg.dense.rms_norm_eps;
+
+    const int dsa_n_heads = get_int("index_n_heads", 0);
+    const int dsa_head_dim = get_int("index_head_dim", 0);
+    const int dsa_topk = get_int("index_topk", 0);
+    std::vector<std::string> indexer_types;
+    if (const auto* it_val = lookup_value("indexer_types"); it_val && it_val->is_array()) {
+        for (const auto& elem : it_val->as_array())
+            if (elem.is_string()) indexer_types.push_back(elem.as_string());
+    }
 
     bool saw_gdn = false, saw_moe = false;
     out.cfg.moe.has_shared_expert = false;
@@ -2905,6 +2917,26 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.mla_kv_a_norm = to_f32_host(req(pfx + "self_attn.kv_a_layernorm.weight", {mla.latent_rank}));
             L.mla_kv_b = req(pfx + "self_attn.kv_b_proj.weight", {nq * (nope + mla.value_dim), mla.latent_rank});
             L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, nq * mla.value_dim});
+            const bool shared_dsa = i < static_cast<int>(indexer_types.size()) &&
+                                    indexer_types[static_cast<size_t>(i)] == "shared";
+            if (shared_dsa && dsa_topk > 0) {
+                L.dsa.shared = true;
+                L.dsa.topk = dsa_topk;
+            } else if (dsa_n_heads > 0 && dsa_head_dim > 0 && dsa_topk > 0 &&
+                       has_weight(pfx + "self_attn.indexer.wq_b.weight")) {
+                L.dsa.n_heads = dsa_n_heads;
+                L.dsa.head_dim = dsa_head_dim;
+                L.dsa.rope_dims = mla.rope_dims;
+                L.dsa.topk = dsa_topk;
+                L.dsa.rope_neox = (norm_arch == "deepseek_v32");
+                const int q_in = mla.query_rank > 0 ? mla.query_rank : H;
+                L.dsa.wq_b = req(pfx + "self_attn.indexer.wq_b.weight", {dsa_n_heads * dsa_head_dim, q_in});
+                L.dsa.wk = req(pfx + "self_attn.indexer.wk.weight", {dsa_head_dim, H});
+                L.dsa.k_norm_w = to_f32_host(req(pfx + "self_attn.indexer.k_norm.weight", {dsa_head_dim}));
+                if (has_weight(pfx + "self_attn.indexer.k_norm.bias"))
+                    L.dsa.k_norm_b = to_f32_host(req(pfx + "self_attn.indexer.k_norm.bias", {dsa_head_dim}));
+                L.dsa.weights_proj = req(pfx + "self_attn.indexer.weights_proj.weight", {dsa_n_heads, H});
+            }
         } else {
             L.kind = 0;
             const int q_dim = layer_nq * layer_hd;

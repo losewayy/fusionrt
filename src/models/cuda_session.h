@@ -88,6 +88,7 @@ public:
     }
     bool initialized() const { return cuda_slots_[0] != nullptr; }
     const std::vector<CudaKvView>& kv() const { return active().kv; }
+    const std::vector<Tensor>& dsa_keys() const { return active().dsa_keys; }
     const std::vector<CudaGdnState>& gdn() const { return active().gdn; }
     CudaQwen4ExpState& qwen4exp_state() { return active().qwen4exp; }
     const CudaQwen4ExpState& qwen4exp_state() const { return active().qwen4exp; }
@@ -178,6 +179,7 @@ private:
     struct CudaSession {
         CudaArena storage;
         std::vector<CudaKvView> kv;
+        std::vector<Tensor> dsa_keys;
         CudaKvPool::Table pages;
         std::vector<CudaGdnState> gdn;
         CudaQwen4ExpState qwen4exp;

@@ -368,6 +368,20 @@ struct CudaDenseGQALayer {
     Tensor v_proj;          // [kv_dim, hidden]
     std::array<Tensor, 3> projection_packs;
     Tensor q_bias, k_bias, v_bias, o_bias, attn_sinks;
+    struct DsaIndexer {
+        int n_heads = 0;
+        int head_dim = 0;
+        int rope_dims = 0;
+        int topk = 0;
+        bool rope_neox = true;
+        bool shared = false;
+        Tensor wq_b;
+        Tensor wk;
+        Tensor k_norm_w;
+        Tensor k_norm_b;
+        Tensor weights_proj;
+        bool active() const { return head_dim > 0 && topk > 0 && !shared && wq_b.data != nullptr; }
+    } dsa;
     Tensor mla_q_a, mla_q_a_norm, mla_kv_a, mla_kv_a_norm, mla_k_b, mla_v_b;
     Tensor q_norm_w;        // [head_dim] (optional)
     Tensor k_norm_w;        // [head_dim] (optional)

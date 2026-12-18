@@ -1071,6 +1071,20 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 L.mla_kv_a = matrix(lr.mla_kv_a);
                 L.mla_kv_a_norm = upload_cuda_weight(ctx, arena, lr.mla_kv_a_norm);
                 upload_mla_weights(ctx, arena, lr, L);
+                L.dsa.n_heads = lr.dsa.n_heads;
+                L.dsa.head_dim = lr.dsa.head_dim;
+                L.dsa.rope_dims = lr.dsa.rope_dims;
+                L.dsa.topk = lr.dsa.topk;
+                L.dsa.rope_neox = lr.dsa.rope_neox;
+                L.dsa.shared = lr.dsa.shared;
+                if (!lr.dsa.wq_b.bytes().empty()) {
+                    L.dsa.wq_b = matrix(lr.dsa.wq_b);
+                    L.dsa.wk = matrix(lr.dsa.wk);
+                    L.dsa.k_norm_w = upload_cuda_weight(ctx, arena, lr.dsa.k_norm_w);
+                    if (!lr.dsa.k_norm_b.bytes().empty())
+                        L.dsa.k_norm_b = upload_cuda_weight(ctx, arena, lr.dsa.k_norm_b);
+                    L.dsa.weights_proj = matrix(lr.dsa.weights_proj);
+                }
             } else if (L.kv_source_layer >= 0) {
                 L.q_proj = matrix(lr.q_proj);
             } else if (lr.v_proj.bytes().empty()) {

@@ -1469,6 +1469,43 @@ def build_llama4() -> dict[str, Any]:
     return {"model": model, "arch": "llama4", "tokens": [3, 9, 16, 22, 5, 12, 29, 7]}
 
 
+def build_deepseek_v32() -> dict[str, Any]:
+    H, L, nq, q_r, kv_r, nope, rdim, dv, inter, moe_i, E, K, V = 64, 2, 4, 32, 24, 16, 16, 16, 128, 32, 4, 2, 64
+    cfg = tf.DeepseekV32Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        q_lora_rank=q_r, kv_lora_rank=kv_r, qk_nope_head_dim=nope, qk_rope_head_dim=rdim, v_head_dim=dv,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, norm_topk_prob=True, routed_scaling_factor=2.5,
+        first_k_dense_replace=1, mlp_layer_types=["dense", "sparse"],
+        index_n_heads=4, index_head_dim=32, index_topk=3,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.DeepseekV32ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=213)
+    return {"model": model, "arch": "deepseek_v32", "tokens": [1, 7, 14, 23, 30, 5, 19, 11]}
+
+
+def build_glm_moe_dsa() -> dict[str, Any]:
+    H, L, nq, q_r, kv_r, nope, rdim, dv, inter, moe_i, E, K, V = 64, 2, 4, 32, 24, 16, 16, 16, 128, 32, 4, 2, 64
+    cfg = tf.GlmMoeDsaConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        q_lora_rank=q_r, kv_lora_rank=kv_r, qk_nope_head_dim=nope, qk_rope_head_dim=rdim, v_head_dim=dv,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, norm_topk_prob=True, routed_scaling_factor=2.5,
+        first_k_dense_replace=1, mlp_layer_types=["dense", "sparse"],
+        index_n_heads=4, index_head_dim=32, index_topk=3,
+        indexer_types=["full", "shared"],
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.GlmMoeDsaForCausalLM(cfg)
+    init_deterministic_weights(model, seed=214)
+    return {"model": model, "arch": "glm_moe_dsa", "tokens": [2, 8, 15, 24, 31, 6, 20, 12]}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1522,6 +1559,9 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("gpt_oss", "tiny", ["st"], "F32", build_gpt_oss, cuda_backends),
         CaseSpec("mimo_v2_flash", "tiny", ["st"], "F32", build_mimo_v2_flash, cuda_backends),
         CaseSpec("llama4", "tiny", ["st"], "F32", build_llama4, cuda_backends),
+        # --- 2026 Wave C architectures (DSA Lightning Indexer + MLA) ---
+        CaseSpec("deepseek_v32", "tiny", ["st"], "F32", build_deepseek_v32, cuda_backends),
+        CaseSpec("glm_moe_dsa", "tiny", ["st"], "F32", build_glm_moe_dsa, cuda_backends),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",

@@ -177,7 +177,7 @@ void MiniGraph::validate() const {
                     (!a.rotary_factors || norm_weight(a.rotary_factors, a.rotary_dims / 2)));
             const int64_t q = int64_t{a.query_heads} * a.head_dim;
             const int64_t kv = int64_t{a.kv_heads} * a.head_dim;
-            if (mla) require(arity == 2 && width(0, q) && a.latent_width > 0 && width(1, a.latent_width));
+            if (mla) require((arity == 2 || arity == 5) && width(0, q) && a.latent_width > 0 && width(1, a.latent_width));
             else require(arity <= 3 && q == node.output_cols && fits(0, a.gated ? 2 * q : q) &&
                          (arity < 2 || fits(1, kv)) && (arity < 3 || fits(2, kv)));
             break;

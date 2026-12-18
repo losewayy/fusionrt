@@ -136,6 +136,11 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
         }
         node.inputs = {linear(graph, query_input, layer.q_proj, prefix + "q"),
                        linear(graph, normalized, layer.mla_kv_a, prefix + "kv_a")};
+        if (layer.dsa.active()) {
+            node.inputs.push_back(linear(graph, query_input, layer.dsa.wq_b, prefix + "dsa_q"));
+            node.inputs.push_back(linear(graph, normalized, layer.dsa.wk, prefix + "dsa_k"));
+            node.inputs.push_back(linear(graph, normalized, layer.dsa.weights_proj, prefix + "dsa_w"));
+        }
     } else if (layer.kv_source_layer >= 0) {
         node.inputs = {linear(graph, normalized, layer.q_proj, prefix + "q")};
     } else if (!layer.v_proj.data) {

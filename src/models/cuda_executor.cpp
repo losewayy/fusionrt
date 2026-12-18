@@ -135,6 +135,7 @@ static bool run_forward_token_step_cuda(
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,
     OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr, int rope_offset = 0, int kv_end = 0) {
     const CudaIRVision vision{nullptr, rope_offset, {}, 0};
+    ws.dsa_keys = &sessions.dsa_keys();
     int H = static_cast<int>(hidden_buf.shape[0]);
 
     auto run_body = [&](bool graph_mode) {
@@ -496,6 +497,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const int nextn_cols = trunk.draft_seed_columns(H);
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
+    ws.dsa_keys = &sessions_.dsa_keys();
     if (!layered && allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
         const auto prune = prefill_row_prune(ctx, weights_, ir, capture_mtp_hidden_);
         ws.prefill_tail = prune.tail;
@@ -1026,6 +1028,7 @@ bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
     const auto& ir = weights_.preview_ir(fused);
     const auto& moe = weights_.moe_layers();
     CudaIRWorkspace ws(ir, &weights_);
+    ws.dsa_keys = &sessions_.dsa_keys();
     const auto run = [&](const CudaIRSegment* segment, bool compute_logits) {
         if (!segment || segment->first == 0)
             embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, width, cfg.embed_scale);
@@ -1359,6 +1362,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                                         cudaMemcpyHostToDevice, ctx.stream()));
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
+    ws.dsa_keys = &sessions_.dsa_keys();
     // Keep the target's Q8 activation path for short verification batches while
     // letting M=2..8 stay on gemv_batched_q8_1 instead of heavy 16-row MMQ tiles.
     struct RestoreCrossover {

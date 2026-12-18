@@ -1,4 +1,5 @@
 #include "cuda_ir.h"
+#include "fusionrt/cuda_ext_kernels.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../cuda/sequence/flash_attention.h"
@@ -163,6 +164,14 @@ void execute_ir_graph_cuda(
 
     std::optional<CudaTraceObserver> observer;
     if constexpr (Observe) observer.emplace(ctx, g, timer, op_trace);
+    int max_shared_dsa_topk = 0;
+    for (const auto& dl : dense_layers) {
+        if (dl.dsa.shared && dl.dsa.topk > max_shared_dsa_topk) max_shared_dsa_topk = dl.dsa.topk;
+    }
+    Tensor dsa_shared_topk;
+    if (max_shared_dsa_topk > 0) {
+        dsa_shared_topk = cuda_scratch(ctx, {M, max_shared_dsa_topk}, DType::I32);
+    }
     Tensor ple;
     if (const auto* embedding = g.gemma_inputs.token_embeddings) {
         const int width = static_cast<int>(g.gemma_inputs.norm->shape[0]);
@@ -520,6 +529,49 @@ void execute_ir_graph_cuda(
                 const auto mark = scratch.mark();
                 auto query = cuda_scratch(ctx, {rows, heads, mla.latent_width()});
                 auto latent = cuda_scratch(ctx, {rows, heads, mla.latent_rank});
+                if (layer.dsa.active() || layer.dsa.shared) {
+                    const int topk = layer.dsa.topk;
+                    int32_t* topk_ptr = nullptr;
+                    if (layer.dsa.active()) {
+                        if (node.inputs.size() < 5 || !ws.dsa_keys || index >= ws.dsa_keys->size() ||
+                            !(*ws.dsa_keys)[index].data)
+                            throw std::invalid_argument("Invalid CUDA DSA indexer inputs or key cache");
+                        const int score_stride = pos_dev ? d.max_seq_len : (start_pos + rows);
+                        auto q_rot = cuda_scratch(ctx, {rows, layer.dsa.n_heads, layer.dsa.head_dim});
+                        auto score_buf = cuda_scratch(ctx, {rows, score_stride});
+                        Tensor local_topk;
+                        if (dsa_shared_topk.data && topk <= max_shared_dsa_topk) {
+                            topk_ptr = dsa_shared_topk.ptr<int32_t>();
+                        } else {
+                            local_topk = cuda_scratch(ctx, {rows, topk}, DType::I32);
+                            topk_ptr = local_topk.ptr<int32_t>();
+                        }
+                        cuda_ops::dsa_indexer_topk_f32(
+                            bufs[node.inputs[2]].ptr<float>(), bufs[node.inputs[3]].ptr<float>(),
+                            layer.dsa.k_norm_w.ptr<float>(),
+                            layer.dsa.k_norm_b.data ? layer.dsa.k_norm_b.ptr<float>() : nullptr,
+                            bufs[node.inputs[4]].ptr<float>(), layer.rope_factors.ptr<float>(),
+                            q_rot.ptr<float>(), (*ws.dsa_keys)[index].ptr<float>(),
+                            score_buf.ptr<float>(), topk_ptr,
+                            rows, layer.dsa.n_heads, layer.dsa.head_dim, layer.dsa.rope_dims, topk,
+                            score_stride, start_pos, pos_dev, 1e-6f, mla.rope_amplitude,
+                            layer.dsa.rope_neox, ctx.stream());
+                    } else {
+                        if (!dsa_shared_topk.data)
+                            throw std::invalid_argument("Shared DSA layer missing prior indexer top-k indices");
+                        topk_ptr = dsa_shared_topk.ptr<int32_t>();
+                    }
+                    cuda_ops::mla_attention_dsa_f32(
+                        bufs[node.inputs[0]].ptr<float>(), bufs[node.inputs[1]].ptr<float>(),
+                        layer.mla_kv_a_norm.ptr<float>(), layer.mla_k_b, layer.mla_v_b, layer.rope_factors.ptr<float>(),
+                        topk_ptr, topk,
+                        query.ptr<float>(), latent.ptr<float>(), output.template ptr<float>(), kv_states[node.layer_index],
+                        rows, heads, d.head_dim, start_pos, pos_dev, d.rms_norm_eps, mla.attention_scale,
+                        mla.rope_amplitude, ctx.stream());
+                    scratch.reset(mark);
+                    if (observed) observed->mla_splits = 1;
+                    break;
+                }
                 int splits = use_fused ? mla_attention_splits(ctx.cost_hardware(), d, rows, start_pos + rows) : 1;
                 const size_t available = scratch.capacity() - scratch.used();
                 const size_t padding = (256 - scratch.used() % 256) % 256;

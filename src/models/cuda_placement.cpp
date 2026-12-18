@@ -77,6 +77,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             kv_layer_geom.emplace_back(heads, dim);
             kv_page_bytes += fit_offload::kv_page_bytes(dtype, kKvPageTokens, heads, dim, mla);
             session_bytes += align(max_pages * sizeof(uint8_t*));
+            if (layer.dsa.head_dim > 0 && !layer.dsa.shared && !layer.dsa.wq_b.bytes().empty()) {
+                session_bytes += align(static_cast<size_t>(d.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+            }
         } else if (layer.kind == 1) {
             const auto& g = raw.cfg.gdn;
             const auto bytes = align(layer.conv_w.desc.shape[0] * 3 * sizeof(float)) +

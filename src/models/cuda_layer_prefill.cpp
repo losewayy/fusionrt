@@ -83,6 +83,7 @@ void execute_cuda_layer_prefill(CudaContext& ctx, CudaIRWorkspace& workspace, co
                                 bool compute_logits, const std::atomic_bool* cancel, CudaPrefillProgress* progress) {
     const auto& graph = *workspace.plan_graph;
     const auto& weights = *workspace.weights;
+    workspace.dsa_keys = &sessions.dsa_keys();
     int layers = 0;
     for (auto segment : segments) {
         CudaMoePrefillTile tile;

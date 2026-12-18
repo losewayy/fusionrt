@@ -108,7 +108,7 @@ struct IRNode {
     int layer_index = -1;
     AttentionParams attention{};
     RecurrentParams recurrent{};
-    std::array<int, 4> input_offsets{};
+    std::array<int, 6> input_offsets{};
 
     const Tensor* packed_weight = nullptr;
     const Tensor* secondary_weight = nullptr;

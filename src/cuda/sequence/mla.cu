@@ -1,4 +1,5 @@
 #include "attention_common.cuh"
+#include "fusionrt/cuda_ext_kernels.h"
 
 #include <algorithm>
 
@@ -352,6 +353,290 @@ void mla_attention_f32(const float* q, const float* kv, const float* kv_norm,
                        float eps, float scale, float rotary_amplitude, cudaStream_t stream) {
     mla_attention_splitk_f32(q, kv, kv_norm, k_b, v_b, frequencies, q_absorbed, latent_out, out,
         cache, rows, heads, head_dim, start_pos, pos_dev, eps, scale, rotary_amplitude, 1, nullptr, stream);
+}
+
+namespace {
+
+__device__ __forceinline__ void apply_dsa_rope_vec(const float* src, float* dst, int head_dim, int rope_dims,
+                                                   int pos, const float* frequencies, float amplitude, bool rope_neox) {
+    const int half = rope_dims / 2;
+    for (int pair = threadIdx.x; pair < half; pair += blockDim.x) {
+        float s, c;
+        sincosf(pos * frequencies[pair], &s, &c);
+        if (rope_neox) {
+            const float x0 = src[pair];
+            const float x1 = src[pair + half];
+            dst[pair] = (x0 * c - x1 * s) * amplitude;
+            dst[pair + half] = (x0 * s + x1 * c) * amplitude;
+        } else {
+            const int i = 2 * pair;
+            const float x0 = src[i];
+            const float x1 = src[i + 1];
+            dst[i] = (x0 * c - x1 * s) * amplitude;
+            dst[i + 1] = (x0 * s + x1 * c) * amplitude;
+        }
+    }
+    for (int i = rope_dims + threadIdx.x; i < head_dim; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void k_dsa_prep_k(const float* k_raw, const float* k_norm_w, const float* k_norm_b,
+                             const float* frequencies, float* k_cache,
+                             int head_dim, int rope_dims, int start_pos, const int* pos_dev,
+                             float eps, float amplitude, bool rope_neox) {
+    const int row = blockIdx.x;
+    const int pos = (pos_dev ? *pos_dev : start_pos) + row;
+    const float* src = k_raw + static_cast<size_t>(row) * head_dim;
+    extern __shared__ float smem[];
+    __shared__ float red[32];
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float v = src[i];
+        smem[i] = v;
+        sum += v;
+    }
+    const float mean = block_reduce_sum(sum, red) / static_cast<float>(head_dim);
+    __syncthreads();
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float d = smem[i] - mean;
+        var += d * d;
+    }
+    const float inv_std = rsqrtf(block_reduce_sum(var, red) / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float w = k_norm_w ? k_norm_w[i] : 1.0f;
+        const float b = k_norm_b ? k_norm_b[i] : 0.0f;
+        smem[i] = (smem[i] - mean) * inv_std * w + b;
+    }
+    __syncthreads();
+    float* dst = k_cache + static_cast<size_t>(pos) * head_dim;
+    if (frequencies && rope_dims > 0) {
+        apply_dsa_rope_vec(smem, dst, head_dim, rope_dims, pos, frequencies, amplitude, rope_neox);
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = smem[i];
+    }
+}
+
+__global__ void k_dsa_prep_q(const float* q_idx, const float* frequencies, float* q_rot_out,
+                             int n_heads, int head_dim, int rope_dims, int start_pos, const int* pos_dev,
+                             float amplitude, bool rope_neox) {
+    const int row = blockIdx.x / n_heads;
+    const int pos = (pos_dev ? *pos_dev : start_pos) + row;
+    const float* src = q_idx + static_cast<size_t>(blockIdx.x) * head_dim;
+    float* dst = q_rot_out + static_cast<size_t>(blockIdx.x) * head_dim;
+    if (frequencies && rope_dims > 0) {
+        apply_dsa_rope_vec(src, dst, head_dim, rope_dims, pos, frequencies, amplitude, rope_neox);
+    } else {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+__global__ void k_dsa_score(const float* q_rot, const float* k_cache, const float* weights, float* scores,
+                            int n_heads, int head_dim, int topk, int score_stride,
+                            int start_pos, const int* pos_dev) {
+    const int row = blockIdx.y;
+    const int pos = (pos_dev ? *pos_dev : start_pos) + row;
+    const int kv_len = pos + 1;
+    if (kv_len <= topk) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (t >= score_stride) return;
+    if (t >= kv_len) {
+        if (lane == 0) scores[static_cast<size_t>(row) * score_stride + t] = -INFINITY;
+        return;
+    }
+    const float* kt = k_cache + static_cast<size_t>(t) * head_dim;
+    const float* qr = q_rot + static_cast<size_t>(row) * n_heads * head_dim;
+    const float* wr = weights + static_cast<size_t>(row) * n_heads;
+    const float q_scale = rsqrtf(static_cast<float>(head_dim));
+    const float w_scale = rsqrtf(static_cast<float>(n_heads));
+    float total = 0.0f;
+    for (int h = 0; h < n_heads; ++h) {
+        const float* qh = qr + static_cast<size_t>(h) * head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) dot = fmaf(qh[d], kt[d], dot);
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            const float s = fmaxf(0.0f, dot * q_scale);
+            total = fmaf(wr[h] * w_scale, s, total);
+        }
+    }
+    if (lane == 0) scores[static_cast<size_t>(row) * score_stride + t] = total;
+}
+
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+__global__ void k_dsa_select_topk(const float* scores, int32_t* topk_out,
+                                  int topk, int score_stride, int start_pos, const int* pos_dev) {
+    const int row = blockIdx.x;
+    const int pos = (pos_dev ? *pos_dev : start_pos) + row;
+    const int kv_len = pos + 1;
+    int32_t* out = topk_out + static_cast<size_t>(row) * topk;
+    if (kv_len <= topk) {
+        for (int i = threadIdx.x; i < topk; i += blockDim.x) out[i] = i < kv_len ? i : -1;
+        return;
+    }
+    const float* sc = scores + static_cast<size_t>(row) * score_stride;
+    __shared__ uint32_t warp_sums[8];
+    __shared__ uint32_t s_total;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
+    uint32_t lo = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t mid = lo | (1u << bit);
+        uint32_t c = 0u;
+        for (int t = threadIdx.x; t < kv_len; t += blockDim.x) {
+            if (float_to_ordered_u32(sc[t]) >= mid) ++c;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) c += __shfl_down_sync(0xffffffffu, c, off);
+        if (lane == 0) warp_sums[warp] = c;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t v = lane < n_warps ? warp_sums[lane] : 0u;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) s_total = v;
+        }
+        __syncthreads();
+        if (s_total >= static_cast<uint32_t>(topk)) lo = mid;
+    }
+    __shared__ int s_out_idx;
+    if (threadIdx.x == 0) s_out_idx = 0;
+    __syncthreads();
+    for (int t = threadIdx.x; t < kv_len; t += blockDim.x) {
+        if (float_to_ordered_u32(sc[t]) > lo) {
+            const int p = atomicAdd(&s_out_idx, 1);
+            if (p < topk) out[p] = t;
+        }
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < kv_len; t += blockDim.x) {
+        if (float_to_ordered_u32(sc[t]) == lo) {
+            const int p = atomicAdd(&s_out_idx, 1);
+            if (p < topk) out[p] = t;
+        }
+    }
+}
+
+template <typename Cache>
+__global__ void k_mla_causal_sparse(const float* queries, float* out, CudaKvView cache,
+                                    const int32_t* topk_indices, int topk,
+                                    int heads, int rank, int width, int start, const int* pos_dev, float scale) {
+    const int row = blockIdx.x / heads;
+    const int kv_len = (pos_dev ? *pos_dev : start) + row + 1;
+    const float* src = queries + static_cast<size_t>(blockIdx.x) * width;
+    extern __shared__ float scratch[];
+    float* q = scratch;
+    float* acc = q + width;
+    __shared__ float reduction[32];
+    for (int i = threadIdx.x; i < width; i += blockDim.x) q[i] = src[i];
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) acc[i] = 0.0f;
+    __syncthreads();
+    const bool use_sparse = topk_indices && kv_len > topk;
+    const int count = use_sparse ? topk : kv_len;
+    const int32_t* row_idx = use_sparse ? (topk_indices + static_cast<size_t>(row) * topk) : nullptr;
+    float max_score = -INFINITY, mass = 0.0f;
+    for (int idx = 0; idx < count; ++idx) {
+        const int token = use_sparse ? row_idx[idx] : idx;
+        if (token < 0 || token >= kv_len) continue;
+        const auto* kv = kv_row<false>(static_cast<Cache*>(nullptr), cache, token, 0, 1, width);
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < width; i += blockDim.x)
+            dot = fmaf(q[i], kv_value<false>(kv, cache, token, 0, width, i), dot);
+        const float score = block_reduce_sum(dot, reduction) * scale;
+        if (score == -INFINITY) {
+            __syncthreads();
+            continue;
+        }
+        const float peak = fmaxf(max_score, score);
+        const float keep = expf(max_score - peak), add = expf(score - peak);
+        for (int i = threadIdx.x; i < rank; i += blockDim.x)
+            acc[i] = fmaf(add, kv_value<false>(kv, cache, token, 0, width, i), keep * acc[i]);
+        mass = keep * mass + add;
+        max_score = peak;
+        __syncthreads();
+    }
+    float* dst = out + static_cast<size_t>(blockIdx.x) * rank;
+    const float inv = mass > 0.0f ? 1.0f / mass : 0.0f;
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) dst[i] = acc[i] * inv;
+}
+
+}  // namespace
+
+void dsa_indexer_topk_f32(const float* q_idx, const float* k_raw,
+                          const float* k_norm_w, const float* k_norm_b,
+                          const float* weights, const float* frequencies,
+                          float* q_rot_out, float* k_cache, float* score_scratch, int32_t* topk_out,
+                          int rows, int n_heads, int head_dim, int rope_dims, int topk,
+                          int score_stride, int start_pos, const int* pos_dev,
+                          float eps, float rotary_amplitude, bool rope_neox, cudaStream_t stream) {
+    constexpr int threads = 128;
+    k_dsa_prep_k<<<rows, threads, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
+        k_raw, k_norm_w, k_norm_b, frequencies, k_cache,
+        head_dim, rope_dims, start_pos, pos_dev, eps, rotary_amplitude, rope_neox);
+    k_dsa_prep_q<<<rows * n_heads, threads, 0, stream>>>(
+        q_idx, frequencies, q_rot_out, n_heads, head_dim, rope_dims,
+        start_pos, pos_dev, rotary_amplitude, rope_neox);
+    const int warps_per_block = 4;
+    const dim3 score_grid((score_stride + warps_per_block - 1) / warps_per_block, rows);
+    k_dsa_score<<<score_grid, warps_per_block * 32, 0, stream>>>(
+        q_rot_out, k_cache, weights, score_scratch,
+        n_heads, head_dim, topk, score_stride, start_pos, pos_dev);
+    k_dsa_select_topk<<<rows, 256, 0, stream>>>(
+        score_scratch, topk_out, topk, score_stride, start_pos, pos_dev);
+}
+
+void mla_attention_dsa_f32(const float* q, const float* kv, const float* kv_norm,
+                           const Tensor& k_b, const Tensor& v_b, const float* frequencies,
+                           const int32_t* topk_indices, int topk,
+                           float* q_absorbed, float* latent_out, float* out, CudaKvView cache,
+                           int rows, int heads, int head_dim, int start_pos, const int* pos_dev,
+                           float eps, float scale, float rotary_amplitude, cudaStream_t stream) {
+    const int rank = static_cast<int>(k_b.shape[1]), nope = static_cast<int>(k_b.shape[2]);
+    const int rope = head_dim - nope, width = rank + rope, value_dim = static_cast<int>(v_b.shape[1]);
+    constexpr int threads = 128;
+    const int blocks = rows * heads;
+    const auto dispatch_cache = [&]<typename Fun>(Fun&& fn) {
+        switch (cache.dtype) {
+            case DType::F32: fn.template operator()<float>(); break;
+            case DType::F16: fn.template operator()<half>(); break;
+            case DType::Q8_0: fn.template operator()<int8_t>(); break;
+            default: throw std::invalid_argument("MLA latent KV supports F32, F16 and Q8_0");
+        }
+    };
+    if (cache.dtype == DType::Q8_0 && width % 32 != 0)
+        throw std::invalid_argument("Q8_0 MLA requires a latent width divisible by 32");
+    dispatch_cache([&]<typename Cache>() {
+        const size_t bytes = std::is_same_v<Cache, int8_t> ? width * sizeof(float) : 0;
+        k_mla_append<Cache><<<rows, threads, bytes, stream>>>(kv, kv_norm, frequencies, cache, rank, rope,
+                                                           start_pos, pos_dev, eps, rotary_amplitude);
+    });
+    if (k_b.dtype == DType::F32) {
+        k_mla_project<float, true><<<blocks, threads, 0, stream>>>(q, k_b.ptr<float>(), q_absorbed, frequencies,
+            heads, nope, rank, rope, start_pos, pos_dev, rotary_amplitude);
+    } else {
+        k_mla_project<half, true><<<blocks, threads, 0, stream>>>(q, k_b.ptr<half>(), q_absorbed, frequencies,
+            heads, nope, rank, rope, start_pos, pos_dev, rotary_amplitude);
+    }
+    dispatch_cache([&]<typename Cache>() {
+        k_mla_causal_sparse<Cache><<<blocks, threads, (width + rank) * sizeof(float), stream>>>(
+            q_absorbed, latent_out, cache, topk_indices, topk, heads, rank, width, start_pos, pos_dev, scale);
+    });
+    if (v_b.dtype == DType::F32) {
+        k_mla_project<float, false><<<blocks, threads, 0, stream>>>(latent_out, v_b.ptr<float>(), out,
+            nullptr, heads, rank, value_dim, 0, 0, nullptr, 1.0f);
+    } else {
+        k_mla_project<half, false><<<blocks, threads, 0, stream>>>(latent_out, v_b.ptr<half>(), out,
+            nullptr, heads, rank, value_dim, 0, 0, nullptr, 1.0f);
+    }
 }
 
 }  // namespace fusionrt::cuda_ops

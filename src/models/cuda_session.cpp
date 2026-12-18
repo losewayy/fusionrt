@@ -359,6 +359,9 @@ size_t CudaSessionManager::session_storage_bytes() const {
     for (const auto& layer : weights_.dense_layers()) {
         if (layer.kv_source_layer >= 0) continue;
         table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
+        if (layer.dsa.active()) {
+            table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+        }
     }
     size_t state_bytes = 0;
     for (const auto& layer : weights_.gdn_layers()) {
@@ -401,6 +404,9 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
     for (const auto& layer : weights_.dense_layers()) {
         if (layer.kv_source_layer >= 0) continue;
         table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
+        if (layer.dsa.active()) {
+            table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+        }
     }
     size_t state_bytes = 0;
     for (const auto& layer : weights_.gdn_layers()) {
@@ -469,12 +475,17 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
         }
     }
     slot->storage.init(table_bytes + state_bytes + qsa_bytes);
-    for (const auto& layer : weights_.dense_layers()) {
+    slot->dsa_keys.resize(weights_.dense_layers().size());
+    for (size_t li = 0; li < weights_.dense_layers().size(); ++li) {
+        const auto& layer = weights_.dense_layers()[li];
         const auto& d = layer.cfg;
         const bool mla = d.mla.latent_rank > 0;
         slot->kv.push_back(layer.kv_source_layer >= 0 ? CudaKvView{} :
             make_cuda_kv_view(slot->storage, cuda_kv_dtype_, d.max_seq_len, d.num_key_value_heads,
                               mla ? d.mla.latent_width() : d.head_dim, mla));
+        if (layer.dsa.active()) {
+            slot->dsa_keys[li] = slot->storage.alloc_tensor({d.max_seq_len, layer.dsa.head_dim}, DType::F32);
+        }
     }
     if (state_bytes != 0) {
         slot->gdn_data = slot->storage.alloc(state_bytes);
