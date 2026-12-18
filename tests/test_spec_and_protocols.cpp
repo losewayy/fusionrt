@@ -369,6 +369,78 @@ void test_device_profile_and_cost_model() {
         check(matched.scale() == 1.0f, "Matched draft/target distributions must stay at neutral scale 1.0");
     }
 
+    // Verify non-monotonic hardware optimum discovery (e.g., M=5 256-bit load faster than M=4 cliff).
+    {
+        MtpDepthController nonmono;
+        nonmono.begin_request(true);
+        nonmono.observe_draft(1.1);
+        nonmono.observe_verify(1, 20.0);
+        nonmono.observe_verify(2, 20.5);
+        nonmono.observe_verify(3, 25.5);
+        nonmono.observe_verify(4, 32.0); // M=4 cliff
+        for (int i = 0; i < 8; ++i) {
+            nonmono.observe_acceptance(1, 0.72);
+            nonmono.observe_acceptance(2, 0.72);
+            nonmono.observe_acceptance(3, 0.72);
+        }
+        const int picked = nonmono.choose_depth(7);
+        check(picked >= 4, "Controller must probe beyond a narrower M=4 latency cliff using lower-envelope floor");
+        // Now measure M=5 at 24.5 ms (faster than M=4!) and M=6..8 expensive.
+        nonmono.observe_verify(5, 24.5);
+        nonmono.observe_verify(5, 24.5);
+        nonmono.observe_verify(6, 39.0);
+        nonmono.observe_verify(7, 43.0);
+        nonmono.observe_verify(8, 46.0);
+        check(nonmono.best_depth(7) == 4, "Controller must lock onto M=5 (depth 4) non-monotonic optimum");
+    }
+
+    // Verify hierarchical depth-2 shrinkage: a single miss at depth 2 must not poison depth 2..4.
+    {
+        MtpDepthController shrink;
+        shrink.begin_request(true);
+        shrink.observe_draft(1.1);
+        shrink.observe_verify(1, 20.0);
+        shrink.observe_verify(2, 20.4);
+        shrink.observe_verify(3, 25.0);
+        shrink.observe_verify(4, 29.0);
+        shrink.observe_verify(5, 24.5);
+        for (int i = 0; i < 20; ++i) shrink.observe_acceptance(1, 0.70);
+        shrink.observe_acceptance(2, 0.0); // single unlucky miss at depth 2
+        check(shrink.best_depth(4) == 4, "Single miss at depth 2 must shrink toward depth-1 rate instead of collapsing to M=2");
+    }
+
+    // Verify thermal/clock drift rescaling preserves relative verify rankings across requests.
+    {
+        MtpDepthController drift;
+        drift.begin_request(true);
+        drift.observe_draft(1.0);
+        drift.observe_verify(1, 20.0);
+        drift.observe_verify(2, 21.0); drift.observe_verify(2, 21.0);
+        drift.observe_verify(5, 24.0); drift.observe_verify(5, 24.0);
+        // Simulate 20% GPU clock drop while running at M=2 (21 -> 25.2 ms).
+        for (int i = 0; i < 12; ++i) drift.observe_verify(2, 25.2);
+        for (int i = 0; i < 10; ++i) drift.observe_acceptance(1, 0.70);
+        check(drift.best_depth(4) == 4, "Thermal drift rescaling must preserve M=5 optimum over M=2");
+    }
+
+    // Verify cold Task-0 M=5 measurement (42 ms) is recovered on Task-1 refresh probe + graph warmup.
+    {
+        MtpDepthController cold_rec;
+        cold_rec.begin_request(true);
+        cold_rec.observe_draft(1.1);
+        cold_rec.observe_verify(1, 25.0);
+        cold_rec.observe_verify(2, 26.0); cold_rec.observe_verify(2, 26.0);
+        cold_rec.observe_verify(5, 42.0); cold_rec.observe_verify(5, 42.0); // cold 1500MHz
+        // New hot request: M=2 drops to 21ms; periodic refresh probes M=5 -> capture discarded -> retry_probe(4)
+        cold_rec.begin_request(true);
+        cold_rec.observe_verify(2, 21.0); cold_rec.observe_verify(2, 21.0);
+        cold_rec.retry_probe(4); // simulates graph capture at M=5 discarded by verify_graph_warm
+        check(cold_rec.choose_depth(7) == 4, "Warmup retry must immediately replay M=5");
+        cold_rec.observe_verify(5, 24.5); // warm replay at 2200MHz must fast-drop 42ms -> 24.5ms
+        for (int i = 0; i < 10; ++i) cold_rec.observe_acceptance(1, 0.70);
+        check(cold_rec.best_depth(7) == 4, "Recovered warm M=5 (24.5ms) must beat M=2 (21ms)");
+    }
+
 }
 
 void test_agent_protocols() {

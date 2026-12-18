@@ -225,6 +225,17 @@ public:
             cost = {ms, true};
             replayed_[width - 1] = true;
         } else if (!replayed_[width - 1] || previous_width_ == width) {
+            // Track laptop GPU clock / thermal drift proportionally across all
+            // cached widths so relative verify ratios stay valid across requests.
+            if (replayed_[width - 1] && previous_width_ == width && cost.measured && cost.mean > 0) {
+                const double ratio = std::clamp(ms / cost.mean, 0.80, 1.25);
+                if (std::abs(ratio - 1.0) > 0.03) {
+                    const double scale = std::lerp(1.0, ratio, 0.12);
+                    for (int j = 0; j <= max_depth; ++j) {
+                        if (j != width - 1 && verify_[j].measured) verify_[j].mean *= scale;
+                    }
+                }
+            }
             cost.add(ms, true);
         }
         previous_width_ = width;
@@ -249,15 +260,26 @@ private:
         int best = 0;
         double best_rate = 0;
         double survival = 1;
-        double conditional = 0;
+        double conditional = 0.5;
         double accepted = 0;
         double expected_rewind = 0;
-        double target_ms = 0;
+        double min_target_ms = std::numeric_limits<double>::infinity();
         for (int k = 0; k <= cap; ++k) {
             if (k > 0) {
                 const auto& p = acceptance_[k - 1];
-                if (p.measured) conditional = p.mean;
-                else if (explore && !verify_[k].measured) conditional = std::min(p.mean, conditional);
+                // Hierarchical Empirical-Bayes shrinkage: depth 1 uses cold prior 0.5
+                // (weight 1.0); deeper positions shrink sparse observations toward the
+                // shallower conditional rate (weight 1.5) so a single unlucky miss at
+                // depth 2 cannot poison depths 2..7.
+                const double prior = k == 1 ? 0.5 : std::min(conditional, 0.90);
+                const double w_prior = k == 1 ? 1.0 : 3.0;
+                if (p.measured) {
+                    conditional = (w_prior * prior + p.samples * p.mean) / (w_prior + p.samples);
+                } else if (explore && !verify_[k].measured) {
+                    conditional = std::min(prior, 0.5 * (prior + 0.5));
+                } else {
+                    conditional = prior;
+                }
                 const double next_survival = survival * conditional;
                 const auto& rewind = rewind_[k];
                 expected_rewind += (survival - next_survival) * (rewind.measured ? rewind.mean : typical_rewind_.mean);
@@ -265,11 +287,21 @@ private:
                 accepted += survival;
             }
             if (k && !draft_.measured) break;
-            // A shared weight read can cover several proposals. Predict the
-            // best untried width at flat verification cost, charging every
-            // draft step and discounting the yield by prefix survival.
-            if (verify_[k].measured) target_ms = verify_[k].mean;
-            else if (!explore || attempted_[k] || target_ms <= 0) continue;
+            // A shared weight read can cover several proposals, and hardware
+            // alignment/vectorization (e.g. 256-bit sector loads at M>=5 or
+            // Tensor Core MMA thresholds) can make wider widths faster than
+            // narrower cliffs. Price untried widths optimistically at the
+            // lowest measured verify latency floor while charging full draft
+            // and rewind cost so non-monotonic optima are discovered in 1 probe.
+            double target_ms = 0;
+            if (verify_[k].measured) {
+                target_ms = verify_[k].mean;
+                min_target_ms = std::min(min_target_ms, target_ms);
+            } else if (explore && !attempted_[k] && std::isfinite(min_target_ms) && min_target_ms > 0) {
+                target_ms = min_target_ms;
+            } else {
+                continue;
+            }
             const double draft_ms = k > 0 ? k * draft_.mean + catchup_rows * catchup_.mean +
                 (k > 1 ? draft_state_.mean : 0.0) : 0.0;
             const double ms = draft_ms + target_ms + expected_rewind;
@@ -288,12 +320,24 @@ public:
     // new prompt; use the measured shallower conditional rate until checked.
     void begin_request(bool predict_widths = false) {
         predict_widths_ = predict_widths;
-        if (!predict_widths_) replayed_.fill(false);
         acceptance_ = {};
         previous_width_ = 0;
         incumbent_ = -1;
         pending_ = -1;
+        pending_force_ = false;
         attempted_.fill(false);
+    }
+
+    bool is_probing(int depth) const { return depth >= 0 && pending_ == depth; }
+
+    // If a probe only captured a CUDA graph (discarded by warmup), keep it armed
+    // and record previous_width_ so the immediate warm replay updates verify_[depth].
+    void retry_probe(int depth) {
+        if (depth >= 0 && depth <= max_depth) {
+            pending_ = depth;
+            pending_force_ = true;
+            previous_width_ = depth + 1;
+        }
     }
 
     int choose_depth(int cap, int catchup_rows = 0) {
@@ -303,11 +347,14 @@ public:
         // A first call may capture a graph. Retry once, but never spin on
         // unreachable widths when the draft confidence cutoff fires.
         const int retry = pending_;
+        const bool force_retry = pending_force_;
         pending_ = -1;
-        if (retry >= 0 && retry <= cap && !verify_[retry].measured) return retry;
-        auto probe = [&](int k) {
+        pending_force_ = false;
+        if (retry >= 0 && retry <= cap && (force_retry || !verify_[retry].measured)) return retry;
+        auto probe = [&](int k, bool force_confirm = false) {
             attempted_[k] = true;
             pending_ = k;
+            pending_force_ = force_confirm;
             return k;
         };
         if (!verify_[0].measured && !attempted_[0]) return probe(0);
@@ -342,7 +389,7 @@ public:
                 const int k = (next_probe_ + offset) % (cap + 1);
                 if (k == best || (attempted_[k] && !verify_[k].measured)) continue;
                 next_probe_ = (k + 1) % (cap + 1);
-                return probe(k);
+                return probe(k, /*force_confirm=*/true);
             }
         }
         return best;
@@ -368,15 +415,18 @@ private:
     struct ConditionalRate {
         double mean = 0.5;
         bool measured = false;
-        double samples = 1;
+        double samples = 0;
         double observations = 0;
         void observe(double value) {
             if (!(value >= 0 && value <= 1)) return;
-            if (!measured && value > 0 && value < 1) samples = 0;
+            // Continuous Rao-Blackwellized probabilities carry much lower variance
+            // than binary accept/reject coin flips; give them slightly faster weight.
+            const double w = (value > 0.0 && value < 1.0) ? 1.5 : 1.0;
+            observations += w;
+            const double next_samples = std::min(samples + w, 1.0 + std::sqrt(1.0 + observations));
+            mean = measured ? (mean + (w / next_samples) * (value - mean)) : value;
+            samples = next_samples;
             measured = true;
-            // Discount old evidence as the content changes during a long answer.
-            samples = std::min(samples + 1, 1.0 + std::sqrt(1.0 + observations++));
-            mean += (value - mean) / samples;
         }
     };
     std::array<ConditionalRate, max_depth> acceptance_{};
@@ -393,6 +443,7 @@ private:
     int previous_width_ = 0;
     std::array<bool, max_depth + 1> replayed_{};
     int pending_ = -1;
+    bool pending_force_ = false;
     std::array<bool, max_depth + 1> attempted_{};
     uint64_t refresh_at_ = max_depth + 1;
     int refresh_interval_ = max_depth + 1;

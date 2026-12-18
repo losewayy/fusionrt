@@ -277,7 +277,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
             cli::SpeculativeArgs::validate(has_target);
             return;
         }
-        if (!mtp) throw std::invalid_argument("--draft-tokens auto (or 0) requires --spec-mtp");
+        if (!mtp && draft_path.empty())
+            throw std::invalid_argument("--draft-tokens auto (or 0) requires --spec-mtp or --draft-model");
         auto fixed_depth = static_cast<const cli::SpeculativeArgs&>(*this);
         fixed_depth.draft_tokens = 1;
         fixed_depth.validate(has_target);

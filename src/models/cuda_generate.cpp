@@ -124,12 +124,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const bool feature_draft = !options.dflash2_checkpoint.empty();
     if (feature_draft && (keep_state || !cfg_.qwen4exp.enabled()))
         throw std::invalid_argument("DFlash 2 needs a fresh prompt on a target that exports draft features");
-    const bool auto_mtp_depth = native_mtp && (options.auto_draft_tokens || options.draft_tokens == 0);
+    const bool auto_mtp_depth = (native_mtp || draft != nullptr) && (options.auto_draft_tokens || options.draft_tokens == 0);
     if (native_mtp && (!std::isfinite(options.spec_p_min) || options.spec_p_min < 0.f || options.spec_p_min > 1.f))
         throw std::invalid_argument("MTP draft probability cutoff must be in [0, 1]");
     const int modes = (options.spec_ngram > 0) + (draft != nullptr) + native_mtp + feature_draft;
-    if (options.spec_ngram < 0 || options.draft_tokens < 0 || (options.draft_tokens == 0 && !native_mtp) || modes > 1) {
-        throw std::invalid_argument("Choose one speculative decoding mode. A zero draft limit selects native MTP auto depth");
+    if (options.spec_ngram < 0 || options.draft_tokens < 0 || (options.draft_tokens == 0 && !native_mtp && !draft) || modes > 1) {
+        throw std::invalid_argument("Choose one speculative decoding mode. A zero draft limit selects adaptive draft depth");
     }
     if (draft && (draft == this || !draft->sessions_->initialized() || draft->cfg_.vocab_size != cfg_.vocab_size || keep_state)) {
         throw std::invalid_argument("Draft generation needs a separate CUDA model with matching vocabulary and a fresh prompt");
@@ -493,7 +493,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));
         const bool time_verify = profile_verify || auto_mtp_depth;
         auto& depth_controller = executor_->mtp_costs(greedy, use_graph);
-        if (auto_mtp_depth) depth_controller.begin_request(greedy);
+        if (auto_mtp_depth) depth_controller.begin_request(true);
+        double block_rescue_bias = 0.0;
+        bool block_rescue_init = false;
         bool draft_graph_warm = false;
         std::array<bool, 9> verify_graph_warm{};
         std::array<int, 9> verify_calls{};
@@ -546,7 +548,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
-        AdaptiveDraft window(options.adaptive_draft.value_or(stochastic && partial_offload) && use_graph &&
+        AdaptiveDraft window(options.adaptive_draft.value_or(partial_offload) && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
@@ -602,6 +604,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 }
             }
             if (draft_sessions && !draft_cutoff && limit > 0) {
+                const auto draft_start = auto_mtp_depth ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{};
                 while (draft_pos < start && !cancelled()) draft_step(&tokens[draft_pos], false);
                 if (cancelled()) break;
                 draft_sessions->save_recurrent(ctx, draft_snapshot);
@@ -652,6 +656,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         input.push_back(proposal);
                     }
                 }
+                if (auto_mtp_depth && limit > 0) {
+                    const double step_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - draft_start).count() / static_cast<double>(limit);
+                    if (!draft_graph || draft_graph_warm) depth_controller.observe_draft(step_ms);
+                    else draft_graph_warm = true;
+                }
             } else if (native_mtp && (limit > 0 || (hybrid_sam && std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft}) >= 4 && speculative_verifications > 0))) {
                 if (hybrid_sam) proposal_start = std::chrono::steady_clock::now();
                 const int sam_max = std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft});
@@ -677,9 +687,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     if (use_device_chain) {
                         const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
                                                                  std::chrono::steady_clock::time_point{};
+                        const float eff_p_min = (auto_mtp_depth && depth_controller.is_probing(limit))
+                            ? 0.0f : options.spec_p_min;
                         auto chain = executor_->mtp_draft_chain(
                             ctx, *mtp, *verify, start, input.back(), limit, use_fused, mtp_stochastic,
-                            options.spec_p_min, options.sampling, draft_rng, tokens, presence_mask.device_ptr(),
+                            eff_p_min, options.sampling, draft_rng, tokens, presence_mask.device_ptr(),
                             cur_draft_temp_scale);
                         mtp_stats.mtp_draft_graph_steps += chain.graph_steps;
                         if (chain.steps_executed > 0) {
@@ -935,6 +947,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         depth_controller.observe_verify(proposed + 1, ms);
                     } else {
                         verify_graph_warm[proposed + 1] = true;
+                        depth_controller.retry_probe(proposed);
                     }
                 }
                 if (profile_verify) {
@@ -972,8 +985,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 const auto bv = verify_block_sample(
                     target_dists, draft_probs,
                     std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
-                // Update counterfactual draft temperature adapter on verified positions (1-round lag -> unbiased).
+                // Update counterfactual draft temperature adapter and compute Rao-Blackwellized
+                // control-variate acceptance rates on verified positions (1-round lag -> unbiased).
                 const int verified_positions = std::min(proposed, bv.accepted + 1);
+                std::array<double, MtpDepthController::max_depth> realized_ov{};
                 for (int i = 0; i < verified_positions; ++i) {
                     std::span<const float> dscores;
                     std::span<const int32_t> dids;
@@ -985,8 +1000,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                             dids = std::span<const int32_t>(draft_topk_ids).subspan(off, static_cast<size_t>(draft_topk_k));
                         }
                     }
-                    draft_temp.observe(target_dists[static_cast<size_t>(i)], draft_probs[static_cast<size_t>(i)],
-                                       options.sampling, dscores, dids);
+                    const double ov = draft_temp.observe(target_dists[static_cast<size_t>(i)],
+                                                         draft_probs[static_cast<size_t>(i)],
+                                                         options.sampling, dscores, dids);
+                    if (i < MtpDepthController::max_depth) realized_ov[static_cast<size_t>(i)] = ov;
+                    const double bin = i < bv.accepted ? 1.0 : 0.0;
+                    const double diff = bin - ov;
+                    block_rescue_bias = block_rescue_init ? std::lerp(block_rescue_bias, diff, 0.08) : diff;
+                    block_rescue_init = true;
                 }
                 for (int i = 0; i < bv.accepted; ++i) {
                     if (cancelled()) break;
@@ -997,7 +1018,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     if (native_mtp) {
                         ++mtp_stats.mtp_checked_by_depth[i];
                         ++mtp_stats.mtp_accepted_by_depth[i];
-                        if (auto_mtp_depth) depth_controller.observe_acceptance(i + 1, true);
+                    }
+                    if (auto_mtp_depth && i < MtpDepthController::max_depth) {
+                        const double cv = std::clamp(realized_ov[static_cast<size_t>(i)] + block_rescue_bias, 0.0, 1.0);
+                        depth_controller.observe_acceptance(i + 1, cv);
                     }
                     running = emit(tok);
                     if (!running) break;
@@ -1005,9 +1029,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (running && !cancelled()) {
                     if (bv.accepted < proposed) {
                         ++checked_count;
-                        if (native_mtp) {
-                            ++mtp_stats.mtp_checked_by_depth[bv.accepted];
-                            if (auto_mtp_depth) depth_controller.observe_acceptance(bv.accepted + 1, false);
+                        if (native_mtp) ++mtp_stats.mtp_checked_by_depth[bv.accepted];
+                        if (auto_mtp_depth && bv.accepted < MtpDepthController::max_depth) {
+                            const double cv = std::clamp(
+                                realized_ov[static_cast<size_t>(bv.accepted)] + block_rescue_bias, 0.0, 1.0);
+                            depth_controller.observe_acceptance(bv.accepted + 1, cv);
                         }
                     }
                     next_tok = bv.next_token;
@@ -1090,10 +1116,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 spec_accepted += accepted;
                 accepted_count += accepted;
                 checked_count += !bonus;
-                if (native_mtp && !round_used_hybrid_sam && !bonus) {
-                    ++mtp_stats.mtp_checked_by_depth[i];
-                    mtp_stats.mtp_accepted_by_depth[i] += accepted;
-                    if (auto_mtp_depth) depth_controller.observe_acceptance(i + 1, accepted);
+                if (!round_used_hybrid_sam && !bonus) {
+                    if (native_mtp) {
+                        ++mtp_stats.mtp_checked_by_depth[i];
+                        mtp_stats.mtp_accepted_by_depth[i] += accepted;
+                    }
+                    if (auto_mtp_depth && i < MtpDepthController::max_depth)
+                        depth_controller.observe_acceptance(i + 1, accepted ? 1.0 : 0.0);
                 }
                 running = emit(next_tok);
                 if (!accepted || !running) break;
