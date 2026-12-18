@@ -663,7 +663,8 @@ template <bool FromPairs, bool HasPenalty>
 __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __restrict__ in_i,
                            int n, int k, float* __restrict__ out_v, int32_t* __restrict__ out_i,
                            const uint8_t* __restrict__ presence_mask, float presence_penalty,
-                           const int32_t* __restrict__ extra_seen_ids) {
+                           const int32_t* __restrict__ extra_seen_ids, int extra_seen_override = -1,
+                           bool shared_row_map = false) {
     __shared__ float sv[512];
     __shared__ int32_t si[512];
     __shared__ int warp_cnt[8];
@@ -676,7 +677,8 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int row = blockIdx.y;
-    const int extra_count = (HasPenalty && extra_seen_ids && row > 0) ? (row < 8 ? row : 8) : 0;
+    const int raw_extra = extra_seen_override >= 0 ? extra_seen_override : row;
+    const int extra_count = (HasPenalty && extra_seen_ids && raw_extra > 0) ? (raw_extra < 8 ? raw_extra : 8) : 0;
 
     sv[tid] = -INFINITY;
     si[tid] = -1;
@@ -689,7 +691,7 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
     __syncthreads();
 
     const float* row_v = in_v + static_cast<int64_t>(row) * n;
-    const int32_t* row_i = FromPairs ? (in_i + static_cast<int64_t>(row) * n) : nullptr;
+    const int32_t* row_i = FromPairs ? (shared_row_map ? in_i : (in_i + static_cast<int64_t>(row) * n)) : nullptr;
     const int step = gridDim.x * 256;
     const int base_start = blockIdx.x * 256;
     for (int base = base_start; base < n; base += step) {
@@ -765,34 +767,43 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
 void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, int32_t* out_indices,
                     cudaStream_t stream, void* scratch,
                     const uint8_t* presence_mask, float presence_penalty,
-                    const int32_t* extra_seen_ids) {
+                    const int32_t* extra_seen_ids, int extra_seen_count,
+                    const int32_t* row_map) {
     if (rows <= 0 || n <= 0 || k <= 0 || k > kTopKMax) {
         throw std::invalid_argument("Invalid topk_batch_f32 dimensions");
     }
-    const bool has_penalty = presence_penalty != 0.0f && (presence_mask != nullptr || (rows > 1 && extra_seen_ids != nullptr));
+    const bool has_extra = extra_seen_ids != nullptr && (extra_seen_count > 0 || (extra_seen_count < 0 && rows > 1));
+    const bool has_penalty = presence_penalty != 0.0f && (presence_mask != nullptr || has_extra);
+    auto launch_stage1 = [&](const dim3& g, float* dst_v, int32_t* dst_i) {
+        if (row_map) {
+            if (has_penalty)
+                k_topk_f32<true, true><<<g, 256, 0, stream>>>(
+                    x, row_map, n, k, dst_v, dst_i, presence_mask, presence_penalty,
+                    extra_seen_ids, extra_seen_count, true);
+            else
+                k_topk_f32<true, false><<<g, 256, 0, stream>>>(
+                    x, row_map, n, k, dst_v, dst_i, nullptr, 0.0f, nullptr, -1, true);
+        } else {
+            if (has_penalty)
+                k_topk_f32<false, true><<<g, 256, 0, stream>>>(
+                    x, nullptr, n, k, dst_v, dst_i, presence_mask, presence_penalty,
+                    extra_seen_ids, extra_seen_count, false);
+            else
+                k_topk_f32<false, false><<<g, 256, 0, stream>>>(
+                    x, nullptr, n, k, dst_v, dst_i, nullptr, 0.0f, nullptr, -1, false);
+        }
+    };
     if (scratch && n > 4096) {
         auto* part_v = static_cast<float*>(scratch);
         auto* part_i = reinterpret_cast<int32_t*>(part_v + static_cast<size_t>(rows) * kTopKParts * k);
         const dim3 g1(static_cast<unsigned>(kTopKParts), static_cast<unsigned>(rows));
         const dim3 g2(1u, static_cast<unsigned>(rows));
-        if (has_penalty) {
-            k_topk_f32<false, true><<<g1, 256, 0, stream>>>(
-                x, nullptr, n, k, part_v, part_i, presence_mask, presence_penalty, extra_seen_ids);
-        } else {
-            k_topk_f32<false, false><<<g1, 256, 0, stream>>>(
-                x, nullptr, n, k, part_v, part_i, nullptr, 0.0f, nullptr);
-        }
+        launch_stage1(g1, part_v, part_i);
         k_topk_f32<true, false><<<g2, 256, 0, stream>>>(
             part_v, part_i, kTopKParts * k, k, out_values, out_indices, nullptr, 0.0f, nullptr);
     } else {
         const dim3 g(1u, static_cast<unsigned>(rows));
-        if (has_penalty) {
-            k_topk_f32<false, true><<<g, 256, 0, stream>>>(
-                x, nullptr, n, k, out_values, out_indices, presence_mask, presence_penalty, extra_seen_ids);
-        } else {
-            k_topk_f32<false, false><<<g, 256, 0, stream>>>(
-                x, nullptr, n, k, out_values, out_indices, nullptr, 0.0f, nullptr);
-        }
+        launch_stage1(g, out_values, out_indices);
     }
 }
 

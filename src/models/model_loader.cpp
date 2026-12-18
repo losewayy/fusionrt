@@ -1600,6 +1600,170 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     return false;
 }
 
+bool attach_gguf_mtp_sidecar(const std::string& path, LoadedModelRaw& out, std::string* err) try {
+    auto gf_ptr = std::make_shared<GgufFile>();
+    auto& gf = *gf_ptr;
+    if (!gf.load(path, err, false)) return false;
+
+    const std::string arch = gf.get_string("general.architecture", "");
+    const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp";
+    if (!qwen_nextn) {
+        if (err) *err = "Unsupported MTP sidecar GGUF architecture: " + arch;
+        return false;
+    }
+    const std::string prefix = arch + ".";
+    auto get_arch_int = [&](const std::string& key, int64_t def) -> int64_t {
+        return gf.get_int(prefix + key, def);
+    };
+    const int64_t mtp_layers = get_arch_int("nextn_predict_layers", 0);
+    const int64_t total_blocks = get_arch_int("block_count", 0);
+    if (mtp_layers != 1 || total_blocks < 1) {
+        if (err) *err = "MTP sidecar GGUF must define nextn_predict_layers=1 and block_count>=1";
+        return false;
+    }
+    const int blk_idx = static_cast<int>(total_blocks - 1);
+    const int H = out.cfg.dense.hidden_size;
+    const int nq = out.cfg.dense.num_attention_heads;
+    const int nkv = out.cfg.dense.num_key_value_heads;
+    const int hd = out.cfg.dense.head_dim;
+    if (get_arch_int("embedding_length", H) != H ||
+        get_arch_int("attention.head_count", nq) != nq ||
+        get_arch_int("attention.head_count_kv", nkv) != nkv) {
+        if (err) *err = "MTP sidecar dimensions do not match target model";
+        return false;
+    }
+    const int sidecar_hd = static_cast<int>(get_arch_int("attention.key_length", hd));
+    if (sidecar_hd != hd) {
+        if (err) *err = "MTP sidecar head_dim does not match target model";
+        return false;
+    }
+
+    auto req = [&](const std::string& name) -> HostTensor {
+        auto t = gf.view_tensor(name);
+        if (t.bytes().empty()) throw std::runtime_error("Missing MTP sidecar tensor: " + name);
+        return t;
+    };
+    auto matrix = [](const HostTensor& t, int64_t rows, int64_t cols) {
+        return t.desc.ndim == 2 && t.desc.shape[0] == rows && t.desc.shape[1] == cols;
+    };
+    const std::string p = "blk." + std::to_string(blk_idx) + ".";
+    const std::string nextn = p + "nextn.";
+
+    LoadedLayerRaw L;
+    L.kind = 0;
+    L.kv_source_layer = -1;
+    L.attn_norm = to_f32_host(req(p + "attn_norm.weight"));
+    if (L.attn_norm.desc.ndim != 1 || L.attn_norm.desc.shape[0] != H)
+        throw std::runtime_error("Invalid MTP sidecar attn_norm shape");
+    const int q_dim = nq * hd;
+    const int kv_dim = nkv * hd;
+    L.q_proj = req(p + "attn_q.weight");
+    L.k_proj = req(p + "attn_k.weight");
+    L.v_proj = req(p + "attn_v.weight");
+    L.gated_q_attn = L.q_proj.desc.shape[0] == static_cast<int64_t>(2 * q_dim);
+    if (!matrix(L.q_proj, L.gated_q_attn ? 2 * q_dim : q_dim, H) ||
+        !matrix(L.k_proj, kv_dim, H) || !matrix(L.v_proj, kv_dim, H))
+        throw std::runtime_error("Invalid MTP sidecar QKV shapes");
+    if (gf.find_tensor(p + "attn_q_norm.weight")) {
+        L.q_norm = to_f32_host(req(p + "attn_q_norm.weight"));
+        L.k_norm = to_f32_host(req(p + "attn_k_norm.weight"));
+        if (L.q_norm.desc.ndim != 1 || L.q_norm.desc.shape[0] != hd ||
+            L.k_norm.desc.ndim != 1 || L.k_norm.desc.shape[0] != hd)
+            throw std::runtime_error("Invalid MTP sidecar Q/K norm shapes");
+    }
+    L.o_proj = req(p + "attn_output.weight");
+    if (!matrix(L.o_proj, H, q_dim))
+        throw std::runtime_error("Invalid MTP sidecar attn_output shape");
+    L.mlp_norm = to_f32_host(gf.find_tensor(p + "post_attention_norm.weight")
+        ? req(p + "post_attention_norm.weight") : req(p + "ffn_norm.weight"));
+    if (L.mlp_norm.desc.ndim != 1 || L.mlp_norm.desc.shape[0] != H)
+        throw std::runtime_error("Invalid MTP sidecar FFN norm shape");
+    if (gf.find_tensor(p + "ffn_gate_up.weight")) {
+        L.gate_up = req(p + "ffn_gate_up.weight");
+    } else {
+        auto gate = req(p + "ffn_gate.weight");
+        auto up = req(p + "ffn_up.weight");
+        if (gate.desc.dtype == up.desc.dtype && same_weight_basis(gate, up)) {
+            L.gate_up = concat_rows_same_dtype({gate, up});
+        } else {
+            L.gate = std::move(gate);
+            L.up = std::move(up);
+        }
+    }
+    L.down = req(p + "ffn_down.weight");
+    const int64_t inter = L.down.desc.shape[1];
+    const bool valid_ffn = L.gate_up.bytes().empty()
+        ? (matrix(L.gate, inter, H) && matrix(L.up, inter, H))
+        : matrix(L.gate_up, 2 * inter, H);
+    if (!valid_ffn || !matrix(L.down, H, inter))
+        throw std::runtime_error("Invalid MTP sidecar FFN shapes");
+
+    out.mtp_projection = req(nextn + "eh_proj.weight");
+    if (!matrix(out.mtp_projection, H, 2LL * H))
+        throw std::runtime_error("Invalid MTP sidecar eh_proj shape");
+    out.mtp_enorm = to_f32_host(req(nextn + "enorm.weight"));
+    out.mtp_hnorm = to_f32_host(req(nextn + "hnorm.weight"));
+    out.mtp_head_norm = gf.find_tensor(nextn + "shared_head_norm.weight")
+        ? to_f32_host(req(nextn + "shared_head_norm.weight"))
+        : (gf.find_tensor("output_norm.weight") ? to_f32_host(req("output_norm.weight")) : HostTensor{});
+    if (out.mtp_enorm.desc.ndim != 1 || out.mtp_enorm.desc.shape[0] != H ||
+        out.mtp_hnorm.desc.ndim != 1 || out.mtp_hnorm.desc.shape[0] != H ||
+        (!out.mtp_head_norm.bytes().empty() && (out.mtp_head_norm.desc.ndim != 1 || out.mtp_head_norm.desc.shape[0] != H)))
+        throw std::runtime_error("Invalid MTP sidecar NextN norm shapes");
+    // Reuse the target model's token embeddings instead of loading a duplicate table.
+    out.mtp_embedding = {};
+    out.mtp_projection_scale = 1.f;
+    out.mtp_head_scale = 1.f;
+    out.mtp_d2t.clear();
+
+    const HostTensor head_t = gf.find_tensor(nextn + "shared_head_head.weight")
+        ? req(nextn + "shared_head_head.weight")
+        : (gf.find_tensor("output.weight") ? req("output.weight") : HostTensor{});
+    if (!head_t.bytes().empty()) {
+        if (head_t.desc.ndim != 2 || head_t.desc.shape[1] != H)
+            throw std::runtime_error("Invalid MTP sidecar output head shape");
+        out.mtp_head = head_t;
+    } else {
+        out.mtp_head = {};
+    }
+
+    if (gf.find_tensor("d2t")) {
+        auto d2t_t = req("d2t");
+        if (d2t_t.desc.ndim != 1 || d2t_t.desc.dtype != DType::I32)
+            throw std::runtime_error("MTP sidecar d2t must be a 1D I32 tensor");
+        const int64_t dv = d2t_t.desc.shape[0];
+        if (!out.mtp_head.bytes().empty() && out.mtp_head.desc.shape[0] != dv)
+            throw std::runtime_error("MTP sidecar d2t length does not match output head rows");
+        const auto* raw_d2t = reinterpret_cast<const int32_t*>(d2t_t.bytes().data());
+        bool is_delta = false;
+        for (int64_t i = 0; i < dv; ++i) {
+            if (raw_d2t[i] < 0) { is_delta = true; break; }
+        }
+        out.mtp_d2t.resize(static_cast<size_t>(dv));
+        for (int64_t i = 0; i < dv; ++i) {
+            const int64_t mapped = is_delta ? (i + static_cast<int64_t>(raw_d2t[i])) : static_cast<int64_t>(raw_d2t[i]);
+            if (mapped < 0 || mapped >= out.cfg.vocab_size)
+                throw std::runtime_error("MTP sidecar d2t entry out of target vocab range");
+            out.mtp_d2t[static_cast<size_t>(i)] = static_cast<int32_t>(mapped);
+        }
+    } else if (!out.mtp_head.bytes().empty() && out.mtp_head.desc.shape[0] != out.cfg.vocab_size) {
+        throw std::runtime_error("MTP sidecar reduced-vocab head requires a d2t mapping tensor");
+    }
+
+    if (out.layers.size() > static_cast<size_t>(out.cfg.num_layers))
+        out.layers.resize(static_cast<size_t>(out.cfg.num_layers));
+    out.layers.push_back(std::move(L));
+    out.mtp_sidecar_owner = std::move(gf_ptr);
+    std::fprintf(stderr, "MTP sidecar attached: %s (blk.%d, head=%lld, %s)\n",
+                 path.c_str(), blk_idx,
+                 static_cast<long long>(out.mtp_head.bytes().empty() ? out.cfg.vocab_size : out.mtp_head.desc.shape[0]),
+                 out.mtp_d2t.empty() ? "full-vocab" : "d2t-remapped");
+    return true;
+} catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+}
+
 bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out,
                                 std::string* err, bool map_experts, CpuWorkers* workers) try {
     SafetensorsCheckpoint sf;

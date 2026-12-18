@@ -112,6 +112,7 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                                    &raw.mtp_head_norm, &raw.qwen4.draft_output.norm}) weight(*tensor);
         for (const auto* tensor : {&raw.qwen4.draft_output.down, &raw.qwen4.draft_output.up}) weight(*tensor, false, true);
         weight(raw.mtp_head, true);
+        if (!raw.mtp_d2t.empty()) reserve(raw.mtp_d2t.size() * sizeof(int32_t));
         const size_t seed_cols = raw.cfg.qwen4exp.enabled()
             ? static_cast<size_t>(raw.cfg.qwen4exp.residual_streams) * d.hidden_size
             : static_cast<size_t>(d.hidden_size);

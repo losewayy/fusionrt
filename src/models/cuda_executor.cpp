@@ -28,6 +28,8 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
@@ -2055,12 +2057,14 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
 }
 
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
-    bool use_draft_hidden, bool use_fused, Verify& verify) {
+    bool use_draft_hidden, bool use_fused, Verify& verify, bool skip_argmax) {
     const auto device = ctx.activate();
     const auto trunk = CudaTrunkPolicy::from(weights_.config());
     const bool layered = trunk.is_layered();
     const int H = weights_.config().dense.hidden_size;
     const int seed_cols = trunk.draft_seed_columns(H);
+    const auto& mtp = weights_.mtp();
+    const int dvocab = mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size;
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
@@ -2070,34 +2074,38 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, static_cast<size_t>(seed_cols) * sizeof(float),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
     auto ids = draft.args.slice_dim0(0, 1);
+    Tensor draft_logits = dvocab == weights_.config().vocab_size ? work_.logits : work_.logits.slice_dim0(0, dvocab);
     auto body = [&] {
         if (layered) {
             execute_layered_draft(ctx, weights_, sessions_,
-                ids, draft.seed.ptr<float>(), draft.hidden.ptr<float>(), work_.logits,
+                ids, draft.seed.ptr<float>(), draft.hidden.ptr<float>(), draft_logits,
                 position, token, use_draft_hidden, use_fused, verify.draft_graph_enabled);
         } else {
             auto projected = cuda_scratch(ctx, {1, H});
             const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
             project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused, vision);
-            execute_ir_graph_cuda(weights_.mtp().graph, draft.ws, ctx, projected, ids, work_.logits,
+            execute_ir_graph_cuda(mtp.graph, draft.ws, ctx, projected, ids, draft_logits,
                 1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
                 sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
                 nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
         }
-        if (weights_.mtp().head_scale != 1.f)
-            cuda_ops::scale_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, weights_.mtp().head_scale, ctx.stream());
-        decode_argmax(ctx, work_.logits, ids, weights_.config().vocab_size);
-        if (draft.probability.data)
-            cuda_ops::argmax_probability_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, dev,
-                draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
+        if (mtp.head_scale != 1.f)
+            cuda_ops::scale_f32(draft_logits.ptr<float>(), dvocab, mtp.head_scale, ctx.stream());
+        if (!skip_argmax) {
+            decode_argmax(ctx, draft_logits, ids, dvocab);
+            if (draft.probability.data)
+                cuda_ops::argmax_probability_f32(draft_logits.ptr<float>(), dvocab, dev,
+                    draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
+        }
     };
     bool captured = false;
     if (layered) {
         body();
         captured = verify.draft_graph_enabled && layered_draft_graph_ready(sessions_);
     } else {
-        const auto bucket = static_cast<uint64_t>(
-            decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
+        const auto bucket = (static_cast<uint64_t>(
+            decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused)) << 1) |
+            (skip_argmax ? 1ull : 0ull);
         captured = verify.draft_graph_enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
             sessions_.expert_residency_generation(), true, body,
             [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph, position, verify.kv_end); },
@@ -2121,24 +2129,42 @@ std::pair<int32_t, float> CudaExecutor::read_mtp(CudaContext& ctx, const MtpDraf
                                            cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
     if (proposal < 0) throw std::runtime_error("MTP draft found no selectable logits");
+    const auto& d2t = weights_.mtp().d2t_host;
+    if (!d2t.empty()) {
+        if (static_cast<size_t>(proposal) >= d2t.size())
+            throw std::runtime_error("MTP draft index out of d2t range");
+        proposal = d2t[static_cast<size_t>(proposal)];
+    }
     return {proposal, confidence};
 }
 
 CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, const SamplingParams& params,
                                                           std::mt19937_64& rng,
                                                           const std::vector<int32_t>& recent_tokens,
-                                                          const uint8_t* presence_mask) {
-    const int vocab = weights_.config().vocab_size;
+                                                          const uint8_t* presence_mask,
+                                                          std::span<const int32_t> extra_seen) {
+    const auto& mtp = weights_.mtp();
+    const int dvocab = mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size;
+    const bool has_d2t = !mtp.d2t_host.empty();
     Sampler::Distribution q;
     if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && params.repeat_penalty == 1.0f) {
-        const int k = std::min(vocab, params.top_k);
+        const int k = std::min(dvocab, params.top_k);
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
         auto* out_vals = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
         auto* out_ids = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
-        void* scratch = vocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
-        cuda_ops::topk_batch_f32(work_.logits.ptr<float>(), 1, vocab, k, out_vals, out_ids,
-                                 ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr);
+        int32_t* dev_extra = nullptr;
+        const int n_extra = static_cast<int>(std::min(extra_seen.size(), size_t{8}));
+        if (n_extra > 0 && params.presence_penalty != 0.0f) {
+            dev_extra = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(n_extra) * sizeof(int32_t)));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_extra, extra_seen.data(),
+                                                static_cast<size_t>(n_extra) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+        }
+        void* scratch = dvocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+        cuda_ops::topk_batch_f32(work_.logits.ptr<float>(), 1, dvocab, k, out_vals, out_ids,
+                                 ctx.stream(), scratch, presence_mask, params.presence_penalty,
+                                 dev_extra, n_extra, has_d2t ? mtp.d2t.ptr<int32_t>() : nullptr);
         std::array<float, cuda_ops::kTopKMax> scores{};
         std::array<int32_t, cuda_ops::kTopKMax> ids{};
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_vals, static_cast<size_t>(k) * sizeof(float),
@@ -2148,8 +2174,57 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
         ctx.synchronize();
         q = Sampler::distribution_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)}, params);
     } else {
-        auto host = ctx.download(work_.logits);
-        q = Sampler::distribution(host.data<float>(), vocab, recent_tokens, params);
+        Tensor slice = dvocab == weights_.config().vocab_size ? work_.logits : work_.logits.slice_dim0(0, dvocab);
+        auto host = ctx.download(slice);
+        if (!has_d2t) {
+            std::vector<int32_t> merged;
+            const auto* hist = &recent_tokens;
+            if (!extra_seen.empty()) {
+                merged = recent_tokens;
+                merged.insert(merged.end(), extra_seen.begin(), extra_seen.end());
+                hist = &merged;
+            }
+            q = Sampler::distribution(host.data<float>(), dvocab, *hist, params);
+        } else {
+            // Map draft logits to target IDs via d2t on host for full-vocab fallback.
+            std::vector<float> scores(host.data<float>(), host.data<float>() + dvocab);
+            if (params.repeat_penalty != 1.0f || params.presence_penalty != 0.0f) {
+                std::unordered_map<int32_t, int> id_to_draft;
+                id_to_draft.reserve(static_cast<size_t>(dvocab));
+                for (int i = 0; i < dvocab; ++i) id_to_draft[mtp.d2t_host[static_cast<size_t>(i)]] = i;
+                auto apply_seen = [&](std::span<const int32_t> seq, bool repeat_win) {
+                    for (int32_t t : seq) {
+                        auto it = id_to_draft.find(t);
+                        if (it == id_to_draft.end()) continue;
+                        float& s = scores[static_cast<size_t>(it->second)];
+                        if (repeat_win && params.repeat_penalty != 1.0f)
+                            s = s > 0.f ? s / params.repeat_penalty : s * params.repeat_penalty;
+                        else if (!repeat_win && params.presence_penalty != 0.0f)
+                            s -= params.presence_penalty;
+                    }
+                };
+                if (params.presence_penalty != 0.0f) {
+                    std::unordered_set<int32_t> uniq(recent_tokens.begin(), recent_tokens.end());
+                    uniq.insert(extra_seen.begin(), extra_seen.end());
+                    std::vector<int32_t> uv(uniq.begin(), uniq.end());
+                    apply_seen(uv, false);
+                }
+                if (params.repeat_penalty != 1.0f) {
+                    const size_t n_rec = recent_tokens.size();
+                    const size_t win = static_cast<size_t>(std::max(0, params.repeat_last_n));
+                    const size_t start = n_rec > win ? n_rec - win : 0;
+                    std::unordered_set<int32_t> uniq(recent_tokens.begin() + start, recent_tokens.end());
+                    uniq.insert(extra_seen.begin(), extra_seen.end());
+                    std::vector<int32_t> uv(uniq.begin(), uniq.end());
+                    apply_seen(uv, true);
+                }
+            }
+            SamplingParams no_pen = params;
+            no_pen.repeat_penalty = 1.0f;
+            no_pen.presence_penalty = 0.0f;
+            q = Sampler::distribution(scores.data(), dvocab, {}, no_pen);
+            for (auto& [prob, id] : q) id = mtp.d2t_host[static_cast<size_t>(id)];
+        }
     }
     const float confidence = q.empty() ? 0.0f : static_cast<float>(q.front().first);
     const int32_t proposal = Sampler::draw(q, rng);

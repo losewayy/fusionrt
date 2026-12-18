@@ -97,6 +97,7 @@ public:
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_commitment_tokens(int tokens);
     void enable_native_mtp(bool enabled);
+    void set_mtp_sidecar(std::string path);
     void set_mtp_draft_head(int mode);
     bool has_native_mtp() const;
     void validate_cuda_kv_capacity(int tokens) const;

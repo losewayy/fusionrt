@@ -249,10 +249,15 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const size_t pinned_headroom = pin_usage.limit_bytes - std::min(pin_usage.limit_bytes, pin_usage.reserved_bytes);
     const size_t cache_pins = settings.mapped_expert_source ?
         CudaExpertCache::slot_count * CudaExpertCache::slot_bytes : 0;
-    const bool can_offload_tok_emb = owns_arena && !raw.lm_head_w.bytes().empty() &&
+    const bool dense_tight_tok_emb = owns_arena && expert_layers == 0 &&
+        !raw.lm_head_w.bytes().empty() && !raw.tok_embeddings.hadamard_signs &&
+        !raw.tok_embeddings.desc.hadamard_block && tok_emb_bytes >= (size_t{64} << 20) &&
+        cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false, nullptr, {}, false) +
+            (size_t{768} << 20) > available;
+    const bool can_offload_tok_emb = dense_tight_tok_emb || (owns_arena && !raw.lm_head_w.bytes().empty() &&
         !raw.tok_embeddings.hadamard_signs && !raw.tok_embeddings.desc.hadamard_block &&
         expert_layers > 0 && all_expert_bytes > available / 2 &&
-        tok_emb_bytes >= (size_t{64} << 20);
+        tok_emb_bytes >= (size_t{64} << 20));
     // The PLE executor already receives the host token IDs on all its trunk
     // and draft entry points. Reuse its staging slot instead of pinning a table.
     const bool gather_tok_emb = can_offload_tok_emb && raw.cfg.qwen4exp.has_ple() &&
@@ -262,7 +267,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap) >=
             fit_offload::add(tok_emb_bytes, size_t{4} << 30));
     if (offload_tok_emb)
-        std::clog << "MoE tok_embeddings " << (gather_tok_emb ? "mmap row upload" : "mapped-host offload")
+        std::clog << (expert_layers > 0 ? "MoE" : "Dense") << " tok_embeddings "
+                  << (gather_tok_emb ? "mmap row upload" : "mapped-host offload")
                   << " bytes=" << tok_emb_bytes << '\n';
     const auto arena_remaining = owns_arena ? std::numeric_limits<size_t>::max() :
         ctx.weight_arena().capacity() - ctx.weight_arena().used();

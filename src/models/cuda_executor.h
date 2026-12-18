@@ -126,7 +126,8 @@ public:
     void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
                          bool pending_kv_written, bool fused);
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
-    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&);
+    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&,
+                  bool skip_argmax = false);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
     struct MtpSample {
         int32_t token = -1;
@@ -135,7 +136,8 @@ public:
     };
     MtpSample read_mtp_stochastic(CudaContext&, const SamplingParams&, std::mt19937_64&,
                                   const std::vector<int32_t>& recent_tokens,
-                                  const uint8_t* presence_mask = nullptr);
+                                  const uint8_t* presence_mask = nullptr,
+                                  std::span<const int32_t> extra_seen = {});
 
     Request<Bench> begin_bench(CudaContext&, int pp);
     int32_t* bench_args(Bench&);

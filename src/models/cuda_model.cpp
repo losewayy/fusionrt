@@ -327,6 +327,10 @@ void FusionModel::enable_native_mtp(bool enabled) {
     const std::lock_guard lock(cuda_mutex_);
     weights_->enable_native_mtp(enabled);
 }
+void FusionModel::set_mtp_sidecar(std::string path) {
+    const std::lock_guard lock(cuda_mutex_);
+    weights_->set_mtp_sidecar(std::move(path));
+}
 void FusionModel::set_mtp_draft_head(int mode) {
     const std::lock_guard lock(cuda_mutex_);
     weights_->set_mtp_draft_head(mode);

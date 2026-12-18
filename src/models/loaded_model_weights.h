@@ -96,6 +96,8 @@ struct LoadedVocabularyWeights {
 
 struct LoadedNextNWeights {
     HostTensor mtp_projection, mtp_embedding, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head;
+    std::vector<int32_t> mtp_d2t;
+    std::shared_ptr<void> mtp_sidecar_owner;
     float mtp_projection_scale = 1.f, mtp_head_scale = 1.f;
 };
 

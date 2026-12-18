@@ -617,7 +617,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 for (int i = 0; i < limit && !cancelled(); ++i) {
                     const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
                                                              std::chrono::steady_clock::time_point{};
-                    const bool draft_used_graph = executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify);
+                    const bool mtp_stochastic = !greedy && stochastic && !json;
+                    const bool draft_used_graph = executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify, mtp_stochastic);
                     if (draft_used_graph) ++mtp_stats.mtp_draft_graph_steps;
                     if (i == 0) {
                         // The pending token was seeded with the verified trunk row.
@@ -630,9 +631,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     int32_t proposal = -1;
                     float confidence = 1.0f;
                     Sampler::Distribution mtp_q;
-                    if (!greedy && stochastic && !json) {
+                    if (mtp_stochastic) {
+                        const std::span<const int32_t> intra_round(input.data() + 1, static_cast<size_t>(i));
                         auto sample = executor_->read_mtp_stochastic(ctx, options.sampling, draft_rng, tokens,
-                                                                     presence_mask.device_ptr());
+                                                                     presence_mask.device_ptr(), intra_round);
                         proposal = sample.token;
                         confidence = sample.confidence;
                         mtp_q = std::move(sample.distribution);

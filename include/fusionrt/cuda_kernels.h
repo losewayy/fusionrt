@@ -175,7 +175,8 @@ void topk_f32(const float* x, int n, int k, float* out_values, int32_t* out_indi
 void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, int32_t* out_indices,
                     cudaStream_t stream, void* scratch = nullptr,
                     const uint8_t* presence_mask = nullptr, float presence_penalty = 0.0f,
-                    const int32_t* extra_seen_ids = nullptr);
+                    const int32_t* extra_seen_ids = nullptr, int extra_seen_count = -1,
+                    const int32_t* row_map = nullptr);
 
 // GPU embedding lookup supporting F32, F16, BF16, Q8_0, Q4_0 tables -> F32 [M, hidden]
 void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int rows, int cols,

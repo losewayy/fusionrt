@@ -73,7 +73,7 @@ void print_usage(std::string_view command = {}) {
                            "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
-    const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
+    const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --mtp-model GGUF | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
@@ -1116,6 +1116,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
+    if (!speculative.mtp_model.empty()) model.set_mtp_sidecar(speculative.mtp_model);
     model.set_mtp_draft_head(speculative.mtp_draft_head);
     configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
     const size_t dflash2_bytes = cmd == "serve" ? dflash2_attachment_bytes(speculative.dflash2_checkpoint) : 0;
@@ -1555,6 +1556,7 @@ int cmd_bench_real(int argc, char** argv) {
     FusionModel model(placement.configure());
     placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
+    if (!speculative.mtp_model.empty()) model.set_mtp_sidecar(speculative.mtp_model);
     model.set_mtp_draft_head(speculative.mtp_draft_head);
     if (ubatch_explicit) ctx.set_prefill_batch(ubatch);
     BpeTokenizer tokenizer;
@@ -1731,6 +1733,7 @@ int cmd_eval_ppl(int argc, char** argv) {
     FusionModel model(placement.configure());
     placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
+    if (!speculative.mtp_model.empty()) model.set_mtp_sidecar(speculative.mtp_model);
     model.set_mtp_draft_head(speculative.mtp_draft_head);
     BpeTokenizer tokenizer;
     load_tokenizer(tokenizer, path);
@@ -1921,6 +1924,7 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
+            if (!speculative.mtp_model.empty()) model.set_mtp_sidecar(speculative.mtp_model);
             model.set_mtp_draft_head(speculative.mtp_draft_head);
             configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
             draft = load_draft_model(ctx, tok, speculative, max_seq);

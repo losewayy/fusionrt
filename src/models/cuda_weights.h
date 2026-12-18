@@ -97,6 +97,10 @@ public:
     int layered_ple_width() const;
     const auto& placement() const { return placement_; }
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
+    void set_mtp_sidecar(std::string path) {
+        mtp_sidecar_path_ = std::move(path);
+        if (!mtp_sidecar_path_.empty()) load_mtp_ = true;
+    }
     void set_mtp_draft_head(int mode) { mtp_draft_head_mode_ = mode; }
     bool has_native_mtp() const { return mtp_.projection.data != nullptr; }
     bool recommended_cuda_graph() const;
@@ -130,6 +134,9 @@ public:
     struct NativeMtp {
         Tensor projection, embedding, enorm, hnorm, head_norm, head;
         Tensor draft_head_q4;
+        Tensor d2t;
+        std::vector<int32_t> d2t_host;
+        int draft_vocab = 0;
         float projection_scale = 1.f, head_scale = 1.f;
         MiniGraph graph;
     };
@@ -160,6 +167,7 @@ private:
     std::optional<CudaPlacementReport> placement_;
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
+    std::string mtp_sidecar_path_;
     bool auto_fit_ = false;
     int mtp_draft_head_mode_ = 0;  // 0=native, 1=auto, 2=q4
     bool recommend_cuda_graph_ = false;

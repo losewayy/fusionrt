@@ -63,6 +63,7 @@ HostTensor concat_rows_same_dtype(const std::vector<HostTensor>& parts);
 HostTensor stack_expert_matrices(std::vector<HostTensor> mats, int64_t rows, int64_t cols);
 HostTensor to_f32_host(const HostTensor&);
 bool parse_gguf_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
+bool attach_gguf_mtp_sidecar(const std::string& path, LoadedModelRaw& out, std::string* err);
 bool parse_safetensors_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err,
                                 bool map_experts = false, CpuWorkers* workers = nullptr);
 bool inspect_model_config(const std::string& path, int max_seq_override, HybridModelConfig& out, std::string* err = nullptr);

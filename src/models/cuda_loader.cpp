@@ -1456,6 +1456,14 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
     mtp.head = raw.mtp_head.bytes().empty() ? lm_head_w : upload_cuda_matrix(ctx, weights, raw.mtp_head, true);
     mtp.head_norm = raw.mtp_head_norm.bytes().empty() ?
         final_norm_w : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
+    mtp.d2t = {};
+    mtp.d2t_host = raw.mtp_d2t;
+    mtp.draft_vocab = !raw.mtp_d2t.empty() ? static_cast<int>(raw.mtp_d2t.size()) : 0;
+    if (!raw.mtp_d2t.empty()) {
+        HostTensor d2t_ht = HostTensor::create({static_cast<int64_t>(raw.mtp_d2t.size())}, DType::I32);
+        std::memcpy(d2t_ht.storage.data(), raw.mtp_d2t.data(), raw.mtp_d2t.size() * sizeof(int32_t));
+        mtp.d2t = upload_cuda_weight(ctx, weights, d2t_ht);
+    }
     if (cfg.qwen4exp.enabled()) {
         qwen4exp.mtp_hc_head_norm = upload_cuda_weight(ctx, weights, raw.qwen4.draft_output.norm);
         qwen4exp.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.qwen4.draft_output.down, false, pack_native, /*keep_q8=*/true);
@@ -1464,7 +1472,7 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
     hooks.allocate_mtp_seed(weights, cfg.qwen4exp.enabled()
         ? cfg.qwen4exp.residual_streams * cfg.dense.hidden_size
         : cfg.dense.hidden_size);
-    if (mtp_draft_head_mode > 0) {
+    if (mtp_draft_head_mode > 0 && !(mtp.draft_vocab > 0 && mtp.draft_vocab < cfg.vocab_size)) {
         const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
                                !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
         const auto head_dtype = head_raw.desc.dtype;
@@ -1657,6 +1665,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     LoadedModelRaw raw;
     raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
+    if (!mtp_sidecar_path_.empty() && !attach_gguf_mtp_sidecar(mtp_sidecar_path_, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Qwen GGUF with an integrated NextN block";
         return false;
@@ -1780,6 +1789,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     io_detail::MappedReads reads;
 #endif
     if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true, &ctx.cpu_workers())) return false;
+    if (!mtp_sidecar_path_.empty() && !attach_gguf_mtp_sidecar(mtp_sidecar_path_, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";
         return false;
