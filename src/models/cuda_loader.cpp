@@ -1031,20 +1031,19 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             CudaDenseGQALayer L;
             L.cfg = cfg_out.dense;
             L.cfg.gated_q_attn = lr.gated_q_attn;
-            const bool gemma4 = cfg_out.model_architecture == "gemma4";
             L.kv_source_layer = lr.kv_source_layer;
             L.sliding_window = lr.sliding_window;
             L.output_scale = lr.output_scale;
-            L.geglu = L.v_norm = gemma4;
-            if (gemma4) {
-                L.attention_scale = 1.0f;
-                L.cfg.num_attention_heads = lr.query_heads;
-                L.cfg.num_key_value_heads = lr.kv_heads;
-                L.cfg.head_dim = lr.head_dim;
-                L.cfg.rope_theta = lr.rope_theta;
-                L.cfg.partial_rotary_factor = static_cast<float>(lr.rotary_dims) / lr.head_dim;
+            L.geglu = lr.geglu;
+            L.v_norm = lr.v_norm;
+            L.attention_scale = lr.attention_scale;
+            if (lr.query_heads > 0) L.cfg.num_attention_heads = lr.query_heads;
+            if (lr.kv_heads > 0) L.cfg.num_key_value_heads = lr.kv_heads;
+            if (lr.head_dim > 0) L.cfg.head_dim = lr.head_dim;
+            if (lr.rope_theta > 0.0f) L.cfg.rope_theta = lr.rope_theta;
+            if (lr.rotary_dims > 0) L.cfg.partial_rotary_factor = static_cast<float>(lr.rotary_dims) / L.cfg.head_dim;
+            if (!lr.down.bytes().empty() && lr.down.desc.ndim == 2)
                 L.cfg.intermediate_size = static_cast<int>(lr.down.desc.shape[1]);
-            }
             if (L.sliding_window == 0) L.rope_factors = rope_factors;
             if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
             if (!lr.attn_post_norm.bytes().empty()) L.attn_post_norm_w = upload_cuda_weight(ctx, arena, lr.attn_post_norm);
@@ -1499,7 +1498,10 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
             (static_cast<size_t>(cols) / static_cast<size_t>(draft_block)) * dtype_type_size(draft_dtype);
         const size_t aligned_used = detail::checked_align_up(weights.used(), size_t{256});
         const double min_bpw = cfg.moe.mtp_draft_q2 ? draft_bpw + 0.25 : 4.5;
-        const bool eligible = cols > 0 && cols % draft_block == 0 && bpw > min_bpw &&
+        const bool supported_head_dtype = head_dtype == DType::F32 || head_dtype == DType::F16 ||
+            head_dtype == DType::BF16 || head_dtype == DType::Q8_0 || head_dtype == DType::Q6_K ||
+            head_dtype == DType::Q5_K || head_dtype == DType::Q4_K;
+        const bool eligible = supported_head_dtype && cols > 0 && cols % draft_block == 0 && bpw > min_bpw &&
             (mtp_draft_head_mode == 2 || !streams_weights) &&
             aligned_used <= weights.capacity() && draft_bytes <= weights.capacity() - aligned_used;
         if (eligible) {

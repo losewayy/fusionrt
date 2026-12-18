@@ -161,7 +161,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     if (layer.moe_index >= 0 && !layer.dense_post_norm_w.data) return append_moe(graph, next, layer.moe_index, prefix);
     int ffn;
     if (layer.dense_post_norm_w.data) {
-        const int shared = append_ffn(graph, next, layer, prefix, &layer.dense_post_norm_w, true, 1.f, false);
+        const int shared = append_ffn(graph, next, layer, prefix, &layer.dense_post_norm_w, layer.geglu, 1.f, false);
         const int routed = append_moe(graph, next, layer.moe_index, prefix);
         const int routed_norm = norm(graph, routed, layer.routed_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                                      prefix + "routed_norm", prefix + "routed_norm");

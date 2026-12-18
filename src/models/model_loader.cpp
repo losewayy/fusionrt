@@ -759,8 +759,10 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         return false;
     }
     out.cfg.num_layers = num_layers - static_cast<int>(mtp_layers);
-    if (gemma4) {
+    if (arch == "gemma" || gemma4) {
         out.cfg.embed_scale = std::sqrt(static_cast<float>(H));
+    }
+    if (gemma4) {
         out.cfg.final_logit_softcapping = static_cast<float>(get_arch_float("final_logit_softcapping", 0.0));
     }
     out.cfg.dense.hidden_size = H;
@@ -1080,7 +1082,12 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 L.query_heads = layer_nq;
                 L.kv_heads = layer_nkv;
                 L.head_dim = layer_hd;
+                L.geglu = true;
+                L.v_norm = true;
+                L.attention_scale = 1.0f;
                 if (i == 0) out.cfg.dense.num_key_value_heads = layer_nkv;
+            } else if (arch == "gemma") {
+                L.geglu = true;
             }
 
             if (qwen4exp) {
@@ -1246,13 +1253,16 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 }
                 if (I <= 0 || E > std::numeric_limits<int>::max() / std::max<int64_t>(2LL * I, H))
                     throw std::runtime_error("GGUF expert data exceeds supported indexing: " + p);
+                if (gf.find_tensor(p + "ffn_gate_up_exps.scale"))
+                    L.expert_gate_scale = L.expert_up_scale = f32_vector("ffn_gate_up_exps.scale", E);
                 if (gf.find_tensor(p + "ffn_gate_exps.scale"))
                     L.expert_gate_scale = f32_vector("ffn_gate_exps.scale", E);
                 if (gf.find_tensor(p + "ffn_up_exps.scale"))
                     L.expert_up_scale = f32_vector("ffn_up_exps.scale", E);
                 if (gf.find_tensor(p + "ffn_down_exps.scale"))
                     L.expert_down_scale = f32_vector("ffn_down_exps.scale", E);
-                if (L.experts_up.bytes().empty()) L.expert_gate_scale = L.expert_up_scale;
+                if (L.experts_up.bytes().empty() && L.expert_gate_scale.bytes().empty())
+                    L.expert_gate_scale = L.expert_up_scale;
                 for (const auto* weight : {&L.experts_gate_up, &L.experts_up, &L.experts_down}) {
                     if (weight->desc.dtype == DType::I32) {
                         throw std::runtime_error("Unsupported GGUF expert weight dtype: " + p);
@@ -1271,7 +1281,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                         !matrix(gate, width, H) || !matrix(up, width, H) || !matrix(L.shared_down, H, width)) {
                         throw std::runtime_error("Invalid MoE shared expert shapes: " + p);
                     }
-                    if ((deepseek2 || gated_shared_moe) && gate.desc.dtype != up.desc.dtype) {
+                    if (gate.desc.dtype != up.desc.dtype) {
                         gate = quantize_host_matrix(to_f32_host(gate), DType::F16);
                         up = quantize_host_matrix(to_f32_host(up), DType::F16);
                     }
@@ -2698,11 +2708,11 @@ bool inspect_model_config(const std::string& path, int max_seq_override, HybridM
         out.model_architecture = arch;
         out.num_layers = static_cast<int>(raw_layers - mtp_layers);
         out.vocab_size = vocab;
-        out.arch = experts > 0 ? "moe" : has_ssm ? "hybrid" : "dense";
+        out.arch = has_ssm ? "hybrid" : experts > 0 ? "moe" : "dense";
         out.dense.max_seq_len = ctx_len;
         out.dense.hidden_size = static_cast<int>(gf.get_int(prefix + "embedding_length", out.dense.hidden_size));
         out.moe.num_experts = experts;
-        if (const int64_t b = gf.get_int(prefix + "diffusion.block_size", 0); b > 0)
+        if (const int64_t b = gf.get_int(prefix + "block_size", gf.get_int(prefix + "diffusion.block_size", 0)); b > 0)
             out.block_diffusion.block_size = static_cast<int>(b);
         return true;
     }
@@ -2725,7 +2735,7 @@ bool inspect_model_config(const std::string& path, int max_seq_override, HybridM
     out.num_layers = hf.num_hidden_layers;
     out.vocab_size = hf.vocab_size;
     const bool has_gdn = std::find(hf.layer_types.begin(), hf.layer_types.end(), "linear_attention") != hf.layer_types.end();
-    out.arch = hf.num_experts > 0 ? "moe" : has_gdn ? "hybrid" : "dense";
+    out.arch = has_gdn ? "hybrid" : hf.num_experts > 0 ? "moe" : "dense";
     out.dense.max_seq_len = ctx_len;
     out.dense.hidden_size = hf.hidden_size;
     out.moe.num_experts = hf.num_experts;

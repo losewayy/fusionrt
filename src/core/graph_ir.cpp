@@ -201,10 +201,6 @@ void MiniGraph::validate() const {
             require(arity == 1 && node.layer_index >= 0 && node.input_cols == ple_width &&
                     width(0, ple_width) && (int64_t{node.layer_index} + 1) * ple_width <= ple_cols);
             break;
-        case OpKind::GEMMA_PLE_GATE:
-            require(arity == 1 && node.layer_index >= 0 && node.output_cols == ple_width &&
-                    width(0, ple_width) && (int64_t{node.layer_index} + 1) * ple_width <= ple_cols);
-            break;
         default:
             require(false);
         }
@@ -340,7 +336,8 @@ void optimize_graph(MiniGraph& g) {
     }
 
     for (auto& norm : g.nodes) {
-        if (!norm.alive || norm.op != OpKind::RMSNORM || norm.out == g.nextn_hidden) continue;
+        if (!norm.alive || norm.op != OpKind::RMSNORM || norm.out == g.nextn_hidden ||
+            norm.out == g.output_value || norm.input_cols <= 0 || norm.input_cols % 256 != 0) continue;
         int consumers = 0;
         bool supported = true;
         for (const auto& node : g.nodes) {

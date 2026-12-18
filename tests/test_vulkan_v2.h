@@ -325,6 +325,9 @@ void test_vk_v2_gemma(VkContext& vk) {
         l.rope_theta = i == 1 ? 1e6f : 1e4f;
         l.sliding_window = i == 1 ? 0 : 2;
         l.kv_source_layer = i == 2 ? 0 : -1;
+        l.geglu = true;
+        l.v_norm = true;
+        l.attention_scale = 1.0f;
         l.output_scale = 0.8f + i * 0.1f;
         l.q_proj = rand({d, H});
         l.q_norm = model_io::make_ones_f32({d});

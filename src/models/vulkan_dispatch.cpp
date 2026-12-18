@@ -370,9 +370,9 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
     const int kv_type = static_cast<int>(kv.dtype);
     const bool replay_step = batch.decode_args.vk_buffer != 0;
     const int position = replay_step ? -1 : pos;
-    if (layer.gemma4 || layer.rope_factors.vk_buffer) {
+    if (layer.v_norm || layer.rope_factors.vk_buffer) {
         const vk_ops::PushGemma push{4, rows, 0, nq, append_heads, hd, rot_dim, position, kv_type,
-            flags | (layer.rope_factors.vk_buffer ? 4 : 0) | (layer.gemma4 ? 16 : 0),
+            flags | (layer.rope_factors.vk_buffer ? 4 : 0) | (layer.v_norm ? 16 : 0),
             cfg.rope_theta, cfg.rms_norm_eps};
         append_kv(batch, "epilogue/gemma4_ops.spv", "epilogue/gemma4_ops_paged.spv", nq + append_heads,
                {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, layer.rope_factors,
@@ -384,7 +384,7 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                vk_ops::PushRopeKvBatch{rows, nq, nkv, hd, rot_dim, position, kv_type, flags, cfg.rope_theta, cfg.rms_norm_eps}, rows);
     }
     if (cache_only) return;
-    const float scale = layer.gemma4 ? 1.0f : 1.0f / std::sqrt(static_cast<float>(hd));
+    const float scale = layer.attention_scale > 0.0f ? layer.attention_scale : 1.0f / std::sqrt(static_cast<float>(hd));
     const int window = layer.sliding_window;
     if (rows == 1 || verify) {
         const bool fp8 = kv.dtype == DType::F8_E4M3;

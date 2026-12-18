@@ -256,7 +256,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     spec_stats.speculative_active = speculative;
     options.sampling.validate();
     const auto* json = options.json_constraint;
-    const bool greedy = !stochastic && !json && options.sampling.presence_penalty == 0.f;
+    const bool greedy = options.sampling.greedy() && !json;
     const bool greedy_mtp = native_mtp && greedy && options.spec_p_min <= 0.f;
     if (json && json->vocab_size() != static_cast<size_t>(cfg.vocab_size))
         throw std::invalid_argument("JSON grammar vocabulary does not match Vulkan model");
@@ -328,7 +328,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     };
     const auto choose = [&](std::span<float> row, const Sampler::Distribution* q, int32_t proposal) {
         if (json && !in_thought) json->mask(row, grammar, remaining());
-        if (!stochastic && options.sampling.presence_penalty == 0.f) return Sampler::argmax(row.data(), cfg.vocab_size);
+        if (options.sampling.greedy()) return Sampler::argmax(row.data(), cfg.vocab_size);
         if (!q) return Sampler::sample(row.data(), cfg.vocab_size, tokens, options.sampling, rng);
         const auto p = Sampler::distribution(row.data(), cfg.vocab_size, tokens, options.sampling);
         return verify_sample(p, *q, proposal, rng);
@@ -533,6 +533,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 if (native_mtp) {
                     ++spec_stats.mtp_checked_by_depth[i];
                     ++spec_stats.mtp_accepted_by_depth[i];
+                    if (auto_depth) controller.observe_acceptance(i + 1, true);
                 }
                 if (!running) break;
             }
@@ -541,7 +542,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 running = emit(bv.next_token);
                 if (gen_count != before && bv.accepted < proposed) {
                     ++checked_count;
-                    if (native_mtp) ++spec_stats.mtp_checked_by_depth[bv.accepted];
+                    if (native_mtp) {
+                        ++spec_stats.mtp_checked_by_depth[bv.accepted];
+                        if (auto_depth) controller.observe_acceptance(bv.accepted + 1, false);
+                    }
                 }
             }
         } else for (int i = 0; i <= proposed; ++i) {

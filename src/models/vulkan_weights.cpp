@@ -69,14 +69,12 @@ DenseGQAConfig dense_config(const HybridModelConfig& cfg, const LoadedLayerRaw& 
     auto d = cfg.dense;
     d.gated_q_attn = l.gated_q_attn;
     d.qk_norm = !l.q_norm.bytes().empty();
-    if (cfg.model_architecture == "gemma4") {
-        d.num_attention_heads = l.query_heads;
-        d.num_key_value_heads = l.kv_heads;
-        d.head_dim = l.head_dim;
-        d.rope_theta = l.rope_theta;
-        d.partial_rotary_factor = static_cast<float>(l.rotary_dims) / l.head_dim;
-        d.intermediate_size = static_cast<int>(l.down.desc.shape[1]);
-    }
+    if (l.query_heads > 0) d.num_attention_heads = l.query_heads;
+    if (l.kv_heads > 0) d.num_key_value_heads = l.kv_heads;
+    if (l.head_dim > 0) d.head_dim = l.head_dim;
+    if (l.rope_theta > 0.0f) d.rope_theta = l.rope_theta;
+    if (l.rotary_dims > 0) d.partial_rotary_factor = static_cast<float>(l.rotary_dims) / d.head_dim;
+    if (!l.down.bytes().empty() && l.down.desc.ndim == 2) d.intermediate_size = static_cast<int>(l.down.desc.shape[1]);
     return d;
 }
 
@@ -642,7 +640,9 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         if (lr.kind == 0) {
             VulkanDenseWeights L;
             L.cfg = dense_config(cfg, lr);
-            L.gemma4 = cfg.model_architecture == "gemma4";
+            L.geglu = lr.geglu;
+            L.v_norm = lr.v_norm;
+            L.attention_scale = lr.attention_scale;
             L.sliding_window = lr.sliding_window;
             L.output_scale = lr.output_scale;
             L.attn_norm_w = upload_f32(lr.attn_norm);

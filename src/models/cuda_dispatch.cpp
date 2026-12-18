@@ -340,7 +340,9 @@ bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K
         const DType dt = t.w->dtype;
         const bool ok_gemv = decode_gemv(dt) != nullptr &&
             (M == 1 || K % 256 == 0 || dt == DType::Q4_0 || dt == DType::Q8_0);
-        const bool ok_packed = cuda_ops::supports_packed_gemv_q8_1(dt) && K % dtype_block_size(dt) == 0;
+        const bool ok_packed = ctx.info().sm_major >= 8 &&
+            cuda_ops::supports_packed_gemv_q8_1(dt) && K % dtype_block_size(dt) == 0 &&
+            (M <= 4 || (dt != DType::IQ4_NL && dt != DType::IQ4_XS && dt != DType::MXFP4));
         if (!ok_gemv && !ok_packed) return false;
     }
     auto& arena = ctx.scratch_arena();

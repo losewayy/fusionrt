@@ -149,7 +149,6 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             work.flops = 5 * m * k;
             linear(*node.weight, true);
             break;
-        case OpKind::GEMMA_PLE_GATE:
         case OpKind::GEGLU_INTERLEAVED:
         case OpKind::SWIGLU_INTERLEAVED:
             work.bytes = work.working_set_bytes = 3 * f32 * m * n;

@@ -45,10 +45,13 @@ struct LoadedQwen4LayerWeights {
 // These groups describe checkpoint tensors, not device storage or kernel layouts.
 struct LoadedAttentionWeights {
     bool gated_q_attn = false;
+    bool geglu = false;
+    bool v_norm = false;
     int kv_source_layer = -1;
     int sliding_window = 0;
     int query_heads = 0, kv_heads = 0, head_dim = 0, rotary_dims = 0;
     float rope_theta = 0.0f;
+    float attention_scale = 0.0f;  // 0 selects 1 / sqrt(head_dim).
     HostTensor attn_norm, attn_post_norm;
     HostTensor q_proj, k_proj, v_proj, qkv_proj, q_norm, k_norm, o_proj;
     HostTensor q_bias, k_bias, v_bias;

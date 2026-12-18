@@ -47,7 +47,6 @@ inline bool row_local(OpKind op) {
         case OpKind::SHARED_Q8_PROJECTIONS:
         case OpKind::GEGLU_INTERLEAVED:
         case OpKind::GEGLU_Q8_LINEAR:
-        case OpKind::GEMMA_PLE_GATE:
         case OpKind::GEMMA_PLE_PROJECT:
         case OpKind::FUSED_RMSNORM_RESIDUAL:
             return true;

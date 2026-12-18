@@ -21,7 +21,9 @@ struct VulkanDenseWeights {
     int moe_index = -1;
     int sliding_window = 0;
     int kv_source = -1;
-    bool gemma4 = false;
+    bool geglu = false;
+    bool v_norm = false;
+    float attention_scale = 0.0f;  // 0 selects 1 / sqrt(head_dim).
     float output_scale = 1.0f;
     Tensor rope_factors, attn_post_norm, ffn_post_norm;
     Tensor ple_gate, ple_projection, ple_post_norm;

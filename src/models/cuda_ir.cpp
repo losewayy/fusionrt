@@ -497,6 +497,8 @@ void execute_ir_graph_cuda(
                 break;
             }
             case OpKind::MLA_ATTN_BLOCK: {
+                if (decode_batch)
+                    throw std::invalid_argument("Batched multi-slot decode is unsupported for MLA layers");
                 const auto index = static_cast<size_t>(node.layer_index);
                 if (index >= dense_layers.size() || index >= kv_states.size())
                     throw std::invalid_argument("Invalid CUDA MLA layer index");
@@ -892,14 +894,6 @@ void execute_ir_graph_cuda(
                 } else {
                     dispatch_linear(ctx, input, w, out, rows, cols, width, use_fused, verify, linear, decode_math);
                 }
-                break;
-            }
-            case OpKind::GEMMA_PLE_GATE: {
-                const int width = node.output_cols;
-                auto& out = get_out_buf(node.out, width, rows);
-                cuda_ops::gemma_ple_gate_f32(bufs[node.inputs[0]].ptr<float>(), ple.ptr<float>(),
-                    out.template ptr<float>(), rows, width, static_cast<int>(ple.shape[1]),
-                    node.layer_index * width, ctx.stream());
                 break;
             }
             case OpKind::GEGLU_INTERLEAVED:

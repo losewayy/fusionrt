@@ -207,7 +207,7 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
             if ((embeds || verify) && q * sizeof(float) % align != 0) bytes += 2 * tile(q);
         }
         if (layer.moe_index >= 0) bytes += moe_scratch;
-        if (layer.moe_index < 0 || layer.dense_post_norm.vk_buffer) bytes += ffn(layer, layer.gemma4);
+        if (layer.moe_index < 0 || layer.dense_post_norm.vk_buffer) bytes += ffn(layer, layer.geglu);
         if (layer.dense_post_norm.vk_buffer) bytes += tile(h);
         if (layer.ple_gate.vk_buffer) bytes += tile(layer.ple_gate.shape[0]) + tile(h);
         layer_scratch = std::max(layer_scratch, bytes);
@@ -544,7 +544,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
             if (layer.moe_index >= 0 && !layer.dense_post_norm.vk_buffer) {
                 append_moe(weights_.moe_layers()[layer.moe_index], *next, *next);
             } else {
-                const auto update = dense_ffn(layer, normalized, layer.gemma4);
+                const auto update = dense_ffn(layer, normalized, layer.geglu);
                 if (layer.dense_post_norm.vk_buffer) {
                     const auto routed = scratch(hidden);
                     append_moe(weights_.moe_layers()[layer.moe_index], *next, routed);
