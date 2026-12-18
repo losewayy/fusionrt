@@ -155,7 +155,7 @@ public:
                                            size_t attached_device_bytes, size_t pending_scratch_bytes, bool speculative_graph = false);
     std::optional<CudaPlacementReport> cuda_placement() const;
     CudaWarmupStatus cuda_warmup_status() const;
-    bool save_moe_fprof_cuda(const std::string& path) const;
+    bool save_moe_fprof_cuda(const std::string& path, size_t min_observations = 0) const;
     EvalPplResult eval_ppl_cuda(CudaContext& ctx, std::span<const int32_t> tokens,
                                 bool use_fused = true, bool use_graph = true,
                                 bool spec_mtp = false, int draft_tokens = 2,

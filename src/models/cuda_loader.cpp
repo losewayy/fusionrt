@@ -1719,6 +1719,15 @@ CudaWarmupStatus CudaModelWeights::warmup_status() const {
     return status;
 }
 
+void CudaModelWeights::set_foreground_active(bool active) noexcept {
+    std::lock_guard lock(warmup_mu_);
+    for (const auto& p : warmup_pools_) {
+        if (!p) continue;
+        if (active) p->pinned_l2.begin_foreground();
+        else p->pinned_l2.end_foreground();
+    }
+}
+
 void CudaModelWeights::sync_warmup_pools() {
     std::lock_guard lock(warmup_mu_);
     warmup_pools_ = moe_pools_;

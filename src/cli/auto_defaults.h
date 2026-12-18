@@ -153,4 +153,58 @@ inline std::string discover_auto_mmproj(const std::string& model_path) {
     return best->utf8_path;
 }
 
+// Stable per-model cache path for learned MoE heat profiles under ~/.fusionrt/fprof/.
+inline std::string default_fprof_cache_path(const std::string& model_path) {
+    if (model_path.empty()) return {};
+    const char* home = std::getenv("USERPROFILE");
+    if (!home || !*home) home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    std::error_code ec;
+    const auto p = utf8_fs_path(model_path);
+    const bool is_dir = std::filesystem::is_directory(p, ec) && !ec;
+    const auto stem_raw = is_dir ? fs_path_to_utf8(p.filename().empty() ? p.parent_path().filename() : p.filename())
+                                 : fs_path_to_utf8(p.stem());
+    const auto key = normalized_model_name(stem_raw);
+    if (key.empty()) return {};
+    return fs_path_to_utf8(utf8_fs_path(home) / ".fusionrt" / "fprof" / (key + ".fprof"));
+}
+
+// Auto-discover an existing MoE heat profile (.fprof) for `model_path` when --moe-fprof is omitted:
+//   1. Exact sibling `<model_stem>.fprof` (or an unambiguous single `*.fprof` inside a Safetensors model dir).
+//   2. User-level learned cache `~/.fusionrt/fprof/<normalized_model_key>.fprof`.
+inline std::string discover_default_fprof(const std::string& model_path) {
+    if (model_path.empty()) return {};
+    std::error_code ec;
+    const auto p = utf8_fs_path(model_path);
+    const bool is_dir = std::filesystem::is_directory(p, ec) && !ec;
+    ec.clear();
+    if (is_dir) {
+        const auto dir_name = fs_path_to_utf8(p.filename().empty() ? p.parent_path().filename() : p.filename());
+        if (!dir_name.empty()) {
+            const auto exact = p / (dir_name + ".fprof");
+            if (std::filesystem::is_regular_file(exact, ec) && !ec) return fs_path_to_utf8(exact);
+            ec.clear();
+        }
+        std::vector<std::filesystem::path> found;
+        for (auto it = std::filesystem::directory_iterator(p, ec);
+             !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+            if (!it->is_regular_file(ec) || ec) { ec.clear(); continue; }
+            if (to_lower_ascii(fs_path_to_utf8(it->path().extension())) == ".fprof") {
+                found.push_back(it->path());
+            }
+        }
+        if (found.size() == 1) return fs_path_to_utf8(found.front());
+    } else {
+        auto sibling = p;
+        sibling.replace_extension(".fprof");
+        if (std::filesystem::is_regular_file(sibling, ec) && !ec) return fs_path_to_utf8(sibling);
+        ec.clear();
+    }
+    const auto cached = default_fprof_cache_path(model_path);
+    if (!cached.empty() && std::filesystem::is_regular_file(utf8_fs_path(cached), ec) && !ec) {
+        return cached;
+    }
+    return {};
+}
+
 }  // namespace fusionrt::cli

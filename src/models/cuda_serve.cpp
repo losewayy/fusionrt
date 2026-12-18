@@ -130,6 +130,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
         sessions_->require_loaded();
         const auto runtime = ctx.lock_runtime();
         const auto device = ctx.activate();
+        CudaModelWeights::ScopedForeground fg_guard(weights_.get());
         auto& stats = turn.stats;
         auto& opts = turn.options;
         bool fused_step = false;

@@ -467,7 +467,7 @@ CudaWarmupStatus FusionModel::cuda_warmup_status() const {
     return weights_ ? weights_->warmup_status() : CudaWarmupStatus{};
 }
 
-bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
+bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observations) const {
     if (path.empty()) return false;
     const std::lock_guard lock(cuda_mutex_);
     const auto fspath = std::filesystem::path(std::u8string(path.begin(), path.end()));
@@ -478,18 +478,24 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
         int experts = 0;
         int total_slots = 0;
         bool has_lifetime = false;
+        size_t max_observations = 0;
         for (const auto& p : pools) {
             if (!p || !p->arena.initialized()) continue;
             if (!experts) experts = p->E;
             else if (p->E != experts) { experts = 0; break; }
             total_layers += p->arena.num_layers();
             total_slots += p->arena.l1_slots();
+            if (p->lifetime_observations > 0)
+                max_observations = std::max(max_observations, static_cast<size_t>(p->lifetime_observations));
             if (p->lifetime_observations > 0 &&
                 p->lifetime_counts.size() == static_cast<size_t>(p->arena.num_layers()) * static_cast<size_t>(p->E)) {
                 has_lifetime = true;
             }
         }
+        if (min_observations > 0 && max_observations < min_observations) return false;
         if (total_layers > 0 && experts > 0 && total_slots > 0 && total_slots < total_layers * experts) {
+            std::error_code ec;
+            if (fspath.has_parent_path()) std::filesystem::create_directories(fspath.parent_path(), ec);
             GlobalExpertArena::Config cfg{};
             cfg.num_layers = total_layers;
             cfg.experts_per_layer = experts;
@@ -514,7 +520,10 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
             return merged.save_fprof(fspath, prefetch);
         }
     }
+    if (min_observations > 0) return false;
     if (const auto& prior = weights_->global_expert_arena(); prior && prior->initialized()) {
+        std::error_code ec;
+        if (fspath.has_parent_path()) std::filesystem::create_directories(fspath.parent_path(), ec);
         return prior->save_fprof(fspath, prefetch);
     }
     return false;

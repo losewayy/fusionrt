@@ -148,6 +148,18 @@ public:
     const std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() const { return moe_pools_; }
     std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() { return moe_pools_; }
     CudaWarmupStatus warmup_status() const;
+    void set_foreground_active(bool active) noexcept;
+    struct ScopedForeground {
+        CudaModelWeights* weights = nullptr;
+        explicit ScopedForeground(CudaModelWeights* w) noexcept : weights(w) {
+            if (weights) weights->set_foreground_active(true);
+        }
+        ~ScopedForeground() {
+            if (weights) weights->set_foreground_active(false);
+        }
+        ScopedForeground(const ScopedForeground&) = delete;
+        ScopedForeground& operator=(const ScopedForeground&) = delete;
+    };
     void sync_warmup_pools();
     void clear_warmup_pools();
     CudaMoePrefetch* moe_prefetch() const { return moe_prefetch_.get(); }

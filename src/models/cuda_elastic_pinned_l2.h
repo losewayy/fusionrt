@@ -114,6 +114,18 @@ public:
         if (target == 0) return;
         candidates.resize(target);
 
+        // Preserve heat/tier priority across 256-slot bands while sorting each band
+        // by (layer, expert) so NVMe reads become ascending sequential I/O.
+        constexpr size_t kLocalityBand = 256;
+        for (size_t off = 0; off < candidates.size(); off += kLocalityBand) {
+            const size_t end = std::min(candidates.size(), off + kLocalityBand);
+            std::sort(candidates.begin() + static_cast<std::ptrdiff_t>(off),
+                      candidates.begin() + static_cast<std::ptrdiff_t>(end),
+                      [](const PinL2Candidate& a, const PinL2Candidate& b) {
+                          return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
+                      });
+        }
+
         device_id_ = device_id;
         num_layers_ = num_layers;
         E_ = num_experts;
@@ -173,6 +185,8 @@ public:
 
     bool enabled() const noexcept { return active_.load(std::memory_order_acquire); }
     bool packing() const noexcept { return packing_.load(std::memory_order_acquire); }
+    void begin_foreground() noexcept { foreground_busy_.fetch_add(1, std::memory_order_release); }
+    void end_foreground() noexcept { foreground_busy_.fetch_sub(1, std::memory_order_release); }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
     int target_slots() const noexcept { return target_slots_; }
     size_t ready_bytes() const noexcept {
@@ -315,8 +329,22 @@ private:
         if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
 
         const size_t unit = unit_gate_ + unit_up_ + unit_down_;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned pack_threads = std::clamp(hw >= 8 ? hw / 4 : 2u, 1u, 4u);
+        auto wait_while_foreground_busy = [&]() -> bool {
+            while (!stop.stop_requested() && foreground_busy_.load(std::memory_order_acquire) > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return !stop.stop_requested();
+        };
+
         size_t cursor = 0;
         while (cursor < cands.size() && !stop.stop_requested()) {
+            // Pause background cudaHostAlloc, working-set trims, and SSD reads while
+            // foreground inference is active so cold-start requests pay zero WDDM/NVMe
+            // contention.
+            if (!wait_while_foreground_busy()) break;
+
             const int cap = static_cast<int>(std::min<size_t>(kSlabSlots, cands.size() - cursor));
             const size_t slab_bytes = static_cast<size_t>(cap) * unit;
             size_t avail = query_host_available_memory_bytes();
@@ -331,6 +359,8 @@ private:
                 }
             }
 
+            if (!wait_while_foreground_busy()) break;
+
             Slab slab;
             slab.slot_begin = static_cast<int>(cursor);
             slab.count = cap;
@@ -343,24 +373,47 @@ private:
             slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down_);
             if (unit_down_ > 0 && !slab.down_host) break;
 
-            bool aborted = false;
-            for (int i = 0; i < cap; ++i) {
-                if (stop.stop_requested()) {
-                    aborted = true;
-                    break;
+            std::atomic<int> next_i{0};
+            std::atomic<bool> aborted{false};
+            auto pack_worker = [&]() {
+                while (!aborted.load(std::memory_order_relaxed)) {
+                    if (stop.stop_requested()) {
+                        aborted.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    // Yield politely mid-slab if a foreground request arrives.
+                    while (!stop.stop_requested() && foreground_busy_.load(std::memory_order_acquire) > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (stop.stop_requested()) {
+                        aborted.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const int i = next_i.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= cap) break;
+                    const auto& c = cands[cursor + static_cast<size_t>(i)];
+                    if (c.pl < 0 || static_cast<size_t>(c.pl) >= stores.size() || !stores[static_cast<size_t>(c.pl)])
+                        continue;
+                    const auto& store = *stores[static_cast<size_t>(c.pl)];
+                    if (unit_gate_ > 0)
+                        store.expert(0, c.e).pack(slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, 0, unit_gate_);
+                    if (unit_up_ > 0)
+                        store.expert(1, c.e).pack(slab.up_host.get() + static_cast<size_t>(i) * unit_up_, 0, unit_up_);
+                    if (unit_down_ > 0)
+                        store.expert(2, c.e).pack(slab.down_host.get() + static_cast<size_t>(i) * unit_down_, 0, unit_down_);
                 }
-                const auto& c = cands[cursor + static_cast<size_t>(i)];
-                if (c.pl < 0 || static_cast<size_t>(c.pl) >= stores.size() || !stores[static_cast<size_t>(c.pl)])
-                    continue;
-                const auto& store = *stores[static_cast<size_t>(c.pl)];
-                if (unit_gate_ > 0)
-                    store.expert(0, c.e).pack(slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, 0, unit_gate_);
-                if (unit_up_ > 0)
-                    store.expert(1, c.e).pack(slab.up_host.get() + static_cast<size_t>(i) * unit_up_, 0, unit_up_);
-                if (unit_down_ > 0)
-                    store.expert(2, c.e).pack(slab.down_host.get() + static_cast<size_t>(i) * unit_down_, 0, unit_down_);
+            };
+            const unsigned n_threads = std::min<unsigned>(pack_threads, static_cast<unsigned>(cap));
+            if (n_threads <= 1) {
+                pack_worker();
+            } else {
+                std::vector<std::thread> readers;
+                readers.reserve(n_threads - 1);
+                for (unsigned t = 1; t < n_threads; ++t) readers.emplace_back(pack_worker);
+                pack_worker();
+                for (auto& th : readers) th.join();
             }
-            if (aborted) break;
+            if (aborted.load(std::memory_order_relaxed)) break;
 
             // Publish slot pointers BEFORE setting atomic map_ entries with release semantics.
             {
@@ -409,6 +462,7 @@ private:
 
     std::atomic<bool> active_{false};
     std::atomic<bool> packing_{false};
+    std::atomic<int> foreground_busy_{0};
     std::atomic<int> ready_slots_{0};
     std::unique_ptr<std::atomic<int32_t>[]> map_;
     size_t map_size_ = 0;

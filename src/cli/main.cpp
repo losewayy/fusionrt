@@ -71,9 +71,9 @@ void print_usage(std::string_view command = {}) {
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
-                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE]\n"
+                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE|--no-moe-fprof] [--save-moe-fprof FILE]\n"
                            "  [--vram-reserve-mib N] [--ram-reserve-mib N] (extra placement reserves; default 0)\n"
-                           "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
+                           "  [--pin-l2 auto|0|GiB|--no-pin-l2] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --mtp-model GGUF | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
@@ -302,9 +302,19 @@ struct CudaPlacementOptions {
     bool global_arena = true;
     std::string heat_profile;
     std::string save_heat_profile;
+    bool no_heat_profile = false;
     std::optional<int> vram_reserve_mib, ram_reserve_mib;
-    int pin_l2_gib = 0;
+    int pin_l2_gib = -1;  // Default: auto elastic pinned L2 for partial-offload MoE (--pin-l2 0 / --no-pin-l2 to disable).
     bool hc8 = false, mtp_draft_q2 = false;
+
+    void resolve_auto_fprof(const std::string& model_path) {
+        if (no_heat_profile || !heat_profile.empty() || model_path.empty()) return;
+        const auto discovered = cli::discover_default_fprof(model_path);
+        if (!discovered.empty()) {
+            heat_profile = discovered;
+            std::clog << "auto-config: using --moe-fprof " << heat_profile << " (pass --no-moe-fprof to disable)\n";
+        }
+    }
 
     bool parse_flag(std::string_view option) {
         if (option == "--fit") {
@@ -321,6 +331,15 @@ struct CudaPlacementOptions {
         if (option == "--no-moe-global-arena") {
             global_arena = false;
             return specified = true;
+        }
+        if (option == "--no-moe-fprof") {
+            no_heat_profile = true;
+            heat_profile.clear();
+            return specified = true;
+        }
+        if (option == "--no-pin-l2") {
+            pin_l2_gib = 0;
+            return specified = cuda_only = true;
         }
         if (option == "--hc8") return specified = hc8 = true;
         if (option == "--no-hc8") {
@@ -1187,6 +1206,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
+    placement.resolve_auto_fprof(path);
     HybridModelConfig initial_cfg = placement.configure();
     if (cmd == "serve" && lazy && !preflight) {
         std::string cfg_err;
@@ -1195,6 +1215,30 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     FusionModel model(std::move(initial_cfg));
     const FlushDiskKvOnExit flush_disk_kv{ctx, model, !placement.cache_dir.empty() && placement.cache_budget != 0};
+    struct SaveFprofOnExit {
+        const FusionModel& model;
+        std::string explicit_path;
+        std::string auto_path;
+        ~SaveFprofOnExit() {
+            try {
+                if (!explicit_path.empty()) {
+                    if (model.save_moe_fprof_cuda(explicit_path))
+                        std::clog << "MoE global arena saved fprof " << explicit_path << '\n';
+                    else
+                        std::clog << "MoE global arena could not write fprof " << explicit_path << '\n';
+                } else if (!auto_path.empty()) {
+                    if (model.save_moe_fprof_cuda(auto_path, /*min_observations=*/128))
+                        std::clog << "auto-config: saved learned MoE fprof " << auto_path << '\n';
+                }
+            } catch (...) {
+            }
+        }
+    };
+    const SaveFprofOnExit save_fprof_on_exit{
+        model,
+        placement.save_heat_profile,
+        (cmd == "serve" || cmd == "chat") && !placement.no_heat_profile && !preflight
+            ? cli::default_fprof_cache_path(path) : std::string{}};
     model.set_num_slots(slots);
     auto serve_placement = placement;
     if (cmd == "serve" && !serve_placement.host_explicit) {
@@ -2269,6 +2313,7 @@ int cmd_run(int argc, char** argv) {
     cfg.gdn.weight_dtype = wdt;
     cfg.moe.weight_dtype = wdt;
 
+    placement.resolve_auto_fprof(model_path);
     FusionModel model(placement.configure(cfg));
     BpeTokenizer tok;
     if (model_path.empty()) tok.init_byte_fallback(cfg.vocab_size);
@@ -2498,6 +2543,10 @@ int cmd_run(int argc, char** argv) {
                 std::clog << "MoE global arena saved fprof " << placement.save_heat_profile << '\n';
             else
                 std::clog << "MoE global arena could not write fprof " << placement.save_heat_profile << '\n';
+        } else if (!placement.no_heat_profile && !model_path.empty()) {
+            const auto auto_fprof = cli::default_fprof_cache_path(model_path);
+            if (!auto_fprof.empty() && model.save_moe_fprof_cuda(auto_fprof, /*min_observations=*/128))
+                std::clog << "auto-config: saved learned MoE fprof " << auto_fprof << '\n';
         }
         return 0;
 #endif

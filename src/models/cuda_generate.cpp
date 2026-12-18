@@ -300,6 +300,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         return Sampler::sample(row, cfg_.vocab_size, tokens, options.sampling, rng);
     };
 
+    CudaModelWeights::ScopedForeground fg_guard(weights_.get());
     auto tp0 = std::chrono::high_resolution_clock::now();
     int prefilled = prompt_len;
     OpTrace* prefill_trace = options.op_trace ? &prefill_profile : nullptr;
