@@ -260,6 +260,21 @@ uint64_t KvDiskCache::fingerprint(const std::filesystem::path& path) {
     return h;
 }
 
+uint64_t KvDiskCache::fingerprint_with_sidecar(const std::filesystem::path& model,
+                                               const std::filesystem::path& sidecar) {
+    const auto primary = fingerprint(model);
+    if (!primary || sidecar.empty() || model == sidecar) return primary;
+    std::error_code ec;
+    if (std::filesystem::equivalent(model, sidecar, ec)) return primary;
+    if (ec) return 0;
+    const auto auxiliary = fingerprint(sidecar);
+    if (!auxiliary) return 0;
+    // A large table may change between the two sampled regions.
+    const auto stamp = std::filesystem::last_write_time(sidecar, ec);
+    if (ec) return 0;
+    return mix(mix(primary, auxiliary), static_cast<uint64_t>(stamp.time_since_epoch().count()));
+}
+
 void KvDiskCache::scan() {
     entries_.clear();
     if (!enabled()) return;

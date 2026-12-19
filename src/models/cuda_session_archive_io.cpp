@@ -76,7 +76,12 @@ void CudaSessionManager::identify_kv_model(const std::filesystem::path& file) {
     if (!kv_disk_cache_) return;
     std::error_code ec;
     if (std::filesystem::is_regular_file(file, ec) && file.extension() == ".gguf") {
-        model_disk_identity_ = KvDiskCache::fingerprint(file);
+        // The PLE table may reside in another GGUF shard or a separate file.
+        const auto& config = weights_.config().qwen4exp;
+        const auto& table = config.ngram_table_path;
+        const auto sidecar = config.has_ple() ? std::filesystem::path(
+            std::u8string_view(reinterpret_cast<const char8_t*>(table.data()), table.size())) : std::filesystem::path{};
+        model_disk_identity_ = KvDiskCache::fingerprint_with_sidecar(file, sidecar);
         return;
     }
     ec.clear();

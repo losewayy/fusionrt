@@ -305,6 +305,22 @@ static void test_kv_disk_cache_integrity() {
     const auto entry = reader.entries().front();
     CHECK(entry.tokens == tokens && entry.key == key);
     {
+        const auto table = root / "external-table.gguf";
+        const auto primary = KvDiskCache::fingerprint(entry.path);
+        CHECK(primary != 0);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, {}) == primary);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, entry.path) == primary);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, table) == 0);
+        std::ofstream(table, std::ios::binary) << "first";
+        const auto combined = KvDiskCache::fingerprint_with_sidecar(entry.path, table);
+        CHECK(combined != 0 && combined != primary);
+        const auto stamp = std::filesystem::last_write_time(table);
+        std::ofstream(table, std::ios::binary) << "other";
+        std::filesystem::last_write_time(table, stamp);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, table) != combined);
+        std::filesystem::remove(table);
+    }
+    {
         // Use the slow bitwise IEEE reference on the actual serialized bytes.
         // A reader/writer round trip alone could miss a format-incompatible CRC.
         std::vector<uint8_t> bytes_on_disk(static_cast<size_t>(entry.bytes));
