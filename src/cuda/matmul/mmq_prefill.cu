@@ -1285,7 +1285,7 @@ void mmq_q4_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, 
 void hc_up_mmq_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
                      int rows, int width, cudaStream_t stream) {
     if (rows <= 0 || width <= 0 || width > std::numeric_limits<int>::max() / 4 ||
-        !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
+        !packed || !up || (!input.residual && !input.residual_bf16) || !input.norm || !input.inverse_rms || !mixed)
         throw std::invalid_argument("Invalid HC packed prefill inputs");
     const auto grid = matrix_grid(rows, 4 * width, kHcUpTile, kHcUpTile);
     const auto* x = static_cast<const BlockQ8_1*>(packed);

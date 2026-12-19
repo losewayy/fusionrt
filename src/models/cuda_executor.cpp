@@ -637,6 +637,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     std::vector<CudaIRSegment> layer_plan;
     int layer_tile = 0;
     bool pool_entered = false;
+    bool borrowed_res_hc_bf16 = false;
     const int logical_rows = std::min({count, ctx.prefill_batch(), weights_.config().dense.max_seq_len});
     // A ranked sweep also needs grouped projection and residual storage. The
     // eager row limit alone can fit the input while the live tensors overflow.
@@ -663,8 +664,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const size_t ple_w = weights_.has_per_layer_embeddings()
                 ? static_cast<size_t>(weights_.per_layer_embedding_width())
                 : static_cast<size_t>(weights_.layered_ple_width());
+            const bool use_bf16_res_hc = weights_.config().qwen4exp.enabled() && !qwen4_prefill::active &&
+                !layer_trace && use_fused && !capture_mtp_hidden_ && ctx.info().sm_major >= 8 &&
+                target_rows >= kMoePrefillLayerTileRows;
+            const size_t res_hc_elem_bytes = use_bf16_res_hc ? sizeof(uint16_t) : sizeof(float);
             const size_t res_hc_bytes = detail::checked_align_up(
-                residual_streams * static_cast<size_t>(d.hidden_size) * static_cast<size_t>(target_rows) * sizeof(float),
+                residual_streams * static_cast<size_t>(d.hidden_size) * static_cast<size_t>(target_rows) * res_hc_elem_bytes,
                 size_t{256});
             const size_t carry_bytes =
                 (physical.hidden_copies * d.hidden_size + ple_w + residual_streams + 1) *
@@ -743,6 +748,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
                                               prefill_pool_guard.borrowed_scratch_bytes());
                 capacity = target_rows;
+                borrowed_res_hc_bf16 = use_bf16_res_hc;
                 pool_entered = true;
                 std::clog << "MoE single-sweep prefill: logical_rows=" << capacity
                           << " borrowed_scratch_mib=" << (prefill_pool_guard.borrowed_scratch_bytes() >> 20)
@@ -914,7 +920,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 last && compute_logits, false, false, trunk_res_hc, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
                 vision.positions, vision.rope_offset, observation ? &*observation : nullptr, group ? &*group : nullptr,
-                prompt_suffix.get(), rows >= kWindowPrefillRows || !inputs_embeds.empty() ? progress : nullptr);
+                prompt_suffix.get(), rows >= kWindowPrefillRows || !inputs_embeds.empty() ? progress : nullptr,
+                borrowed_res_hc_bf16 && nextn == nullptr);
             if (draft) {
                 if (group && observation) group->commit(ctx, *draft, position, *observation, host_tokens);
                 else if (need_draft_chunk) draft->commit(ctx, position, rows, host_tokens);

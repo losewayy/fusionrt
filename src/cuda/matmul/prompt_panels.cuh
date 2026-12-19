@@ -55,6 +55,56 @@ __device__ __forceinline__ void write_activation(PromptTile<Rows, G>& panel, int
 }
 
 template<int Rows,bool Write>
+__global__ void pack_normalized_residual_bf16(uint16_t* __restrict__ res, const float* __restrict__ weight,
+                          const float* __restrict__ last, const float* __restrict__ inject,
+                          float* __restrict__ inverse, PromptTile<Rows>* __restrict__ panels, float eps) {
+    __shared__ float red[32];
+    const int group = blockIdx.x, row = group / 4, channel = group % 4;
+    const int tid = threadIdx.x;
+    auto* dst = reinterpret_cast<uint2*>(res) + group * 512;
+    const auto* norm = reinterpret_cast<const float4*>(weight) + channel * 512;
+    float square = 0.f;
+    float4 saved[2];
+    float coeff = 0.f;
+    if constexpr(Write) coeff = 2.f / (1.f + expf(-inject[group]));
+    #pragma unroll
+    for(int i = 0; i < 2; ++i) {
+        const int pos = tid + 256*i;
+        const uint2 u = dst[pos];
+        float4 v = make_float4(
+            __uint_as_float((u.x & 0xffffu) << 16),
+            __uint_as_float(u.x & 0xffff0000u),
+            __uint_as_float((u.y & 0xffffu) << 16),
+            __uint_as_float(u.y & 0xffff0000u));
+        if constexpr(Write) {
+            const auto b = reinterpret_cast<const float4*>(last)[row * 512 + pos];
+            v.x = fmaf(b.x,coeff,v.x);
+            v.y = fmaf(b.y,coeff,v.y);
+            v.z = fmaf(b.z,coeff,v.z);
+            v.w = fmaf(b.w,coeff,v.w);
+            const uint2 nu = make_uint2(gr_f32x2_to_bf16x2_rn(v.x, v.y), gr_f32x2_to_bf16x2_rn(v.z, v.w));
+            dst[pos] = nu;
+            v = make_float4(
+                __uint_as_float((nu.x & 0xffffu) << 16),
+                __uint_as_float(nu.x & 0xffff0000u),
+                __uint_as_float((nu.y & 0xffffu) << 16),
+                __uint_as_float(nu.y & 0xffff0000u));
+        }
+        saved[i] = v;
+        square += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    const float s = rsqrtf(block_reduce_sum(square, red) / 2048.f + eps);
+    if (!tid) inverse[group] = s;
+    #pragma unroll
+    for(int i = 0; i < 2; ++i) {
+        const int pos = tid + 256*i;
+        const auto v = saved[i], w = norm[pos];
+        auto& panel = panels[(row / Rows) * 64 + channel * 16 + pos / 32];
+        write_activation(panel, row % Rows, make_float4(v.x*s*w.x,v.y*s*w.y,v.z*s*w.z,v.w*s*w.w));
+    }
+}
+
+template<int Rows,bool Write>
 __global__ void pack_normalized_residual(float* __restrict__ res, const float* __restrict__ weight,
                           const float* __restrict__ last, const float* __restrict__ inject,
                           float* __restrict__ inverse, PromptTile<Rows>* __restrict__ panels, float eps) {
@@ -288,17 +338,30 @@ cudaError_t project_q4_panel(const float* raw, void* activation, const void* pan
     return cudaGetLastError();
 }
 
+void prepare_hc_down_panel(const void* down, void* panel, cudaStream_t stream) {
+    using Tile = PromptTile<64>;
+    constexpr int outputs = 260, panels = 8192 / 128, padded = ((outputs + 63) / 64) * 64;
+    static_assert((padded / 64) * panels * sizeof(Tile) == hc_down_panel_bytes());
+    pack_prompt_tiles<<<padded, 256, 0, stream>>>(
+        static_cast<const BlockQ8_A*>(down), static_cast<Tile*>(panel), outputs, panels);
+}
+
 void hc_prompt_bulk(float* residual, const float* norm, const float* previous,
                     const void* down, const void* up, float* mixed, float* inject, float eps,
-                    float* inverse, float* raw, void* low, void* workspace, cudaStream_t stream) {
+                    float* inverse, float* raw, void* low, void* workspace, cudaStream_t stream,
+                    const void* packed_down) {
     using Tile = PromptTile<64>;
     constexpr int rows = 1024, outputs = 260, groups = 4;
     constexpr int panels = 8192 / 128, padded = ((outputs + 63) / 64) * 64;
     constexpr int inputs = rows / 64 * panels;
     static_assert((inputs + padded / 64 * panels) * sizeof(Tile) <= rows * 256 * sizeof(BlockQ8_1));
     auto* activation = static_cast<Tile*>(workspace);
-    auto* weight = activation + inputs;
-    pack_prompt_tiles<<<padded, 256, 0, stream>>>(static_cast<const BlockQ8_A*>(down), weight, outputs, panels);
+    const Tile* weight = static_cast<const Tile*>(packed_down);
+    if (!weight) {
+        auto* weight_mut = activation + inputs;
+        pack_prompt_tiles<<<padded, 256, 0, stream>>>(static_cast<const BlockQ8_A*>(down), weight_mut, outputs, panels);
+        weight = weight_mut;
+    }
     if (previous)
         pack_normalized_residual<64, true><<<rows * groups, 256, 0, stream>>>(
             residual, norm, previous, inject, inverse, activation, eps);
@@ -308,7 +371,35 @@ void hc_prompt_bulk(float* residual, const float* norm, const float* previous,
     project_tiles<64, 64, 2><<<dim3(padded / 64, rows / 64), 128, 4 * sizeof(Tile), stream>>>(
         activation, weight, raw, outputs, panels);
     hc_scale_silu_pack_q8_1(raw, low, inject, rows, groups, 256, false, stream);
-    hc_up_mmq_q8_a(low, up, {residual, norm, inverse}, mixed, rows, 2048, stream);
+    hc_up_mmq_q8_a(low, up, {residual, norm, inverse, nullptr}, mixed, rows, 2048, stream);
+}
+
+void hc_prompt_bulk_bf16(uint16_t* residual, const float* norm, const float* previous,
+                         const void* down, const void* up, float* mixed, float* inject, float eps,
+                         float* inverse, float* raw, void* low, void* workspace, cudaStream_t stream,
+                         const void* packed_down) {
+    using Tile = PromptTile<64>;
+    constexpr int rows = 1024, outputs = 260, groups = 4;
+    constexpr int panels = 8192 / 128, padded = ((outputs + 63) / 64) * 64;
+    constexpr int inputs = rows / 64 * panels;
+    static_assert((inputs + padded / 64 * panels) * sizeof(Tile) <= rows * 256 * sizeof(BlockQ8_1));
+    auto* activation = static_cast<Tile*>(workspace);
+    const Tile* weight = static_cast<const Tile*>(packed_down);
+    if (!weight) {
+        auto* weight_mut = activation + inputs;
+        pack_prompt_tiles<<<padded, 256, 0, stream>>>(static_cast<const BlockQ8_A*>(down), weight_mut, outputs, panels);
+        weight = weight_mut;
+    }
+    if (previous)
+        pack_normalized_residual_bf16<64, true><<<rows * groups, 256, 0, stream>>>(
+            residual, norm, previous, inject, inverse, activation, eps);
+    else
+        pack_normalized_residual_bf16<64, false><<<rows * groups, 256, 0, stream>>>(
+            residual, norm, nullptr, nullptr, inverse, activation, eps);
+    project_tiles<64, 64, 2><<<dim3(padded / 64, rows / 64), 128, 4 * sizeof(Tile), stream>>>(
+        activation, weight, raw, outputs, panels);
+    hc_scale_silu_pack_q8_1(raw, low, inject, rows, groups, 256, false, stream);
+    hc_up_mmq_q8_a(low, up, {nullptr, norm, inverse, residual}, mixed, rows, 2048, stream);
 }
 
 }  // namespace fusionrt::cuda_ops

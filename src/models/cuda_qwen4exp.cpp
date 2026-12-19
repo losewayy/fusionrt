@@ -167,15 +167,18 @@ void pp_inner_time(double& acc, cudaStream_t stream, Fn&& fn) {
 
 enum class HcMixPath { Reference, Trunk, Groups8 };
 
-void run_hc_mix(CudaContext& ctx, float* res_hc,
+void run_hc_mix(CudaContext& ctx, void* res_hc_raw,
                 const Tensor& w_norm, const Tensor& w_down_inject,
                 const Tensor& w_down, const Tensor& w_up, const Tensor& w_inject,
                 float* mixed_out, float* inject_out,
                 int M, int hc, int H, int hc_lr, float eps, bool use_fused, bool verify,
-                HcMixPath path = HcMixPath::Reference, const float* previous_out = nullptr) {
+                HcMixPath path = HcMixPath::Reference, const float* previous_out = nullptr,
+                bool res_bf16 = false, const void* packed_down = nullptr) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const int hc_dim = hc * H;
+    auto* res_hc_f32 = res_bf16 ? nullptr : static_cast<float*>(res_hc_raw);
+    auto* res_hc_bf16 = res_bf16 ? static_cast<uint16_t*>(res_hc_raw) : nullptr;
     const auto& down = w_down_inject.data ? w_down_inject : w_down;
     const bool combined = w_down_inject.data && inject_out;
     const bool canonical_small = !verify && qwen4_prefill::short_rows(M);
@@ -195,28 +198,41 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
             auto down_rewind = arena.scoped_rewind();
             auto* input = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
 #if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+            const uintptr_t res_align_mask = res_bf16 ? 7u : 15u;
             if (M == 1024 && H == 2048 && combined && !groups8 && !verify && prefill &&
                 ctx.info().sm_major == 12 && w_norm.data && down.is_contiguous() && w_up.is_contiguous() &&
                 down.nbytes() == 260 * 32 * sizeof(BlockQ8_A) &&
                 w_up.nbytes() == 8192 * sizeof(BlockQ8_A) &&
                 !down.hadamard_signs && !w_up.hadamard_signs &&
-                ((reinterpret_cast<uintptr_t>(res_hc) | reinterpret_cast<uintptr_t>(w_norm.ptr()) |
+                (reinterpret_cast<uintptr_t>(res_hc_raw) & res_align_mask) == 0 &&
+                ((reinterpret_cast<uintptr_t>(w_norm.ptr()) |
                   reinterpret_cast<uintptr_t>(previous_out) | reinterpret_cast<uintptr_t>(down.ptr()) |
                   reinterpret_cast<uintptr_t>(w_up.ptr()) | reinterpret_cast<uintptr_t>(input)) & 15u) == 0) {
                 cudaStreamCaptureStatus capture{};
                 FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
                 if (capture == cudaStreamCaptureStatusNone) {
-                    cuda_ops::hc_prompt_bulk(res_hc, w_norm.ptr<float>(), previous_out,
-                        down.ptr(), w_up.ptr(), mixed_out, inject_out, eps, inverse.ptr<float>(),
-                        raw_down.ptr<float>(), low, input, stream);
+                    if (res_bf16) {
+                        cuda_ops::hc_prompt_bulk_bf16(res_hc_bf16, w_norm.ptr<float>(), previous_out,
+                            down.ptr(), w_up.ptr(), mixed_out, inject_out, eps, inverse.ptr<float>(),
+                            raw_down.ptr<float>(), low, input, stream, packed_down);
+                    } else {
+                        cuda_ops::hc_prompt_bulk(res_hc_f32, w_norm.ptr<float>(), previous_out,
+                            down.ptr(), w_up.ptr(), mixed_out, inject_out, eps, inverse.ptr<float>(),
+                            raw_down.ptr<float>(), low, input, stream, packed_down);
+                    }
                     FUSIONRT_CUDA_CHECK(cudaGetLastError());
                     return;
                 }
             }
 #endif
             pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
-                cuda_ops::hc_norm_pack_q8_1(res_hc, w_norm.ptr<float>(), previous_out,
-                    previous_out ? inject_out : nullptr, inverse.ptr<float>(), input, M, hc, H, eps, stream);
+                if (res_bf16) {
+                    cuda_ops::hc_norm_pack_q8_1_bf16(res_hc_bf16, w_norm.ptr<float>(), previous_out,
+                        previous_out ? inject_out : nullptr, inverse.ptr<float>(), input, M, hc, H, eps, stream);
+                } else {
+                    cuda_ops::hc_norm_pack_q8_1(res_hc_f32, w_norm.ptr<float>(), previous_out,
+                        previous_out ? inject_out : nullptr, inverse.ptr<float>(), input, M, hc, H, eps, stream);
+                }
             });
             pp_inner_time(g_pp_inner.hc_down, stream, [&]() {
                 const int channels = hc_lr + (combined ? hc : 0);
@@ -235,7 +251,7 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
                                                    decode_small, stream);
             });
         }
-        const cuda_ops::HcReadRows rows{res_hc, w_norm.ptr<float>(), inverse.ptr<float>()};
+        const cuda_ops::HcReadRows rows{res_hc_f32, w_norm.ptr<float>(), inverse.ptr<float>(), res_hc_bf16};
         pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
             if (groups8) {
                 cuda_ops::hc_up_groups8(low, w_up.ptr(), rows, mixed_out, M, H, stream);
@@ -247,11 +263,14 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
         });
         return;
     }
-    if (previous_out)
-        cuda_ops::hc_post_inject_f32(res_hc, previous_out, inject_out, M, hc, H, stream);
+    if (previous_out) {
+        if (res_bf16) cuda_ops::hc_post_inject_bf16(res_hc_bf16, previous_out, inject_out, M, hc, H, stream);
+        else cuda_ops::hc_post_inject_f32(res_hc_f32, previous_out, inject_out, M, hc, H, stream);
+    }
     auto xn = cuda_scratch(ctx, {M, hc_dim});
     pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
-        cuda_ops::hc_grouped_rmsnorm_f32(res_hc, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
+        if (res_bf16) cuda_ops::hc_grouped_rmsnorm_bf16_to_f32(res_hc_bf16, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
+        else cuda_ops::hc_grouped_rmsnorm_f32(res_hc_f32, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
     });
 
     auto lo_silu = cuda_scratch(ctx, {M, hc_lr});
@@ -295,9 +314,9 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
 }
 
 void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4ExpConfig& q4,
-                   CudaQwen4ExpState& q4_state, const Tensor& ple_emb, float* res_hc,
+                   CudaQwen4ExpState& q4_state, const Tensor& ple_emb, void* res_hc_raw,
                    int M, int hc, int H, float eps, bool use_fused, bool verify,
-                   Qwen4ExpReplay* q4_replay) {
+                   Qwen4ExpReplay* q4_replay, bool res_bf16 = false) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const int hc_dim = hc * H;
@@ -335,7 +354,11 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
     auto key = cuda_scratch(ctx, {M, hc_dim});
     auto query = cuda_scratch(ctx, {M, hc_dim});
     cuda_ops::hc_grouped_rmsnorm_f32(key_raw.ptr<float>(), q4l.ple_norm_key.ptr<float>(), key.ptr<float>(), M, hc, H, eps, stream);
-    cuda_ops::hc_grouped_rmsnorm_f32(res_hc, q4l.ple_norm_query.ptr<float>(), query.ptr<float>(), M, hc, H, eps, stream);
+    if (res_bf16) {
+        cuda_ops::hc_grouped_rmsnorm_bf16_to_f32(static_cast<const uint16_t*>(res_hc_raw), q4l.ple_norm_query.ptr<float>(), query.ptr<float>(), M, hc, H, eps, stream);
+    } else {
+        cuda_ops::hc_grouped_rmsnorm_f32(static_cast<const float*>(res_hc_raw), q4l.ple_norm_query.ptr<float>(), query.ptr<float>(), M, hc, H, eps, stream);
+    }
 
     // Reuse dead activation buffers: key_raw died after key rmsnorm; key/query die after gating.
     Tensor gated = key_raw;
@@ -351,10 +374,17 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
             static_cast<size_t>(M) * hc_dim * sizeof(float),
             cudaMemcpyDeviceToDevice, stream));
     }
-    cuda_ops::ple_dilated_conv1d_silu_add_f32(
-        norm_gated.ptr<float>(), q4l.ple_conv1d.ptr<float>(), q4_state.ple_conv_state.ptr<float>(),
-        gated.ptr<float>(), res_hc, M, hc_dim, q4.ple_conv_kernel, q4.ple_ngram_size,
-        /*update_state=*/!read_only, stream);
+    if (res_bf16) {
+        cuda_ops::ple_dilated_conv1d_silu_add_bf16(
+            norm_gated.ptr<float>(), q4l.ple_conv1d.ptr<float>(), q4_state.ple_conv_state.ptr<float>(),
+            gated.ptr<float>(), static_cast<uint16_t*>(res_hc_raw), M, hc_dim, q4.ple_conv_kernel, q4.ple_ngram_size,
+            /*update_state=*/!read_only, stream);
+    } else {
+        cuda_ops::ple_dilated_conv1d_silu_add_f32(
+            norm_gated.ptr<float>(), q4l.ple_conv1d.ptr<float>(), q4_state.ple_conv_state.ptr<float>(),
+            gated.ptr<float>(), static_cast<float*>(res_hc_raw), M, hc_dim, q4.ple_conv_kernel, q4.ple_ngram_size,
+            /*update_state=*/!read_only, stream);
+    }
 }
 
 struct PromptPanel {
@@ -978,7 +1008,8 @@ void execute_qwen4exp_trunk_cuda(
     const int* pos_dev, const int* kv_len_dev,
     const CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
-    const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix, CudaPrefillProgress* progress) {
+    const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix, CudaPrefillProgress* progress,
+    bool bf16_res_hc) {
     const qwen4_prefill::ScopedPromptMath canonical(!verify && !q4_replay && M >= 2 && qwen4_prefill::enabled());
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
@@ -1118,8 +1149,10 @@ void execute_qwen4exp_trunk_cuda(
         (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
     const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
     const bool alias_nextn = nextn_out != nullptr && !verify;
+    const bool use_bf16_res = bf16_res_hc && alias_nextn && !verify && !layer_trace &&
+        !all_logits && !group && !use_graph && M >= 1024;
     auto res_hc = alias_nextn
-        ? Tensor::make_contiguous({M, hc_dim}, DType::F32, Backend::CUDA, nextn_out)
+        ? Tensor::make_contiguous({M, hc_dim}, use_bf16_res ? DType::BF16 : DType::F32, Backend::CUDA, nextn_out)
         : cuda_scratch(ctx, {M, hc_dim});
     // The prefill executor owns this scratch tensor and the stream consumes it
     // in the residual expand before any layer writes to its storage.
@@ -1321,8 +1354,20 @@ void execute_qwen4exp_trunk_cuda(
             auto tail_rewind = ctx.scratch_arena().scoped_rewind();
             const bool tail_only = !all_logits && M > 1;
             const int logit_rows = tail_only ? 1 : M;
-            float* hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
-                                      : res_hc.ptr<float>();
+            Tensor final_hc_f32;
+            float* hc_src = nullptr;
+            if (use_bf16_res) {
+                final_hc_f32 = cuda_scratch(ctx, {logit_rows, hc_dim});
+                const uint16_t* bf_src = tail_only
+                    ? (res_hc.ptr<uint16_t>() + static_cast<size_t>(M - 1) * hc_dim)
+                    : res_hc.ptr<uint16_t>();
+                cuda_ops::bf16_to_f32_rows(bf_src, final_hc_f32.ptr<float>(),
+                                           static_cast<int64_t>(logit_rows) * hc_dim, stream);
+                hc_src = final_hc_f32.ptr<float>();
+            } else {
+                hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
+                                   : res_hc.ptr<float>();
+            }
             auto final_h = cuda_scratch(ctx, {logit_rows, H});
             const Tensor empty;
             pp_run(pp.hc_ms, [&]() {
@@ -1458,7 +1503,11 @@ void execute_qwen4exp_trunk_cuda(
     }
 
     if (!defer_post_moe) {
-        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+        if (use_bf16_res) {
+            cuda_ops::gated_residual_expand_bf16(tok_embd_in.ptr<float>(), res_hc.ptr<uint16_t>(), nullptr, M, hc, H, stream);
+        } else {
+            cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+        }
     }
     if (suffix) {
         auto& a = *suffix;
@@ -1667,6 +1716,35 @@ void execute_qwen4exp_trunk_cuda(
         }
 #endif
         auto* state_only = il + 1 == cfg.num_layers ? state_only_tail : nullptr;
+        const void* hc_attn_down_panel = nullptr;
+        const void* hc_ffn_down_panel = nullptr;
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+        if (M >= 2048 && span == 1024 && !wide_hc && !verify && use_fused && hc == 4 && H == 2048 && hc_lr == 256 &&
+            ctx.info().sm_major == 12 && !qwen4_prefill::active) {
+            const auto can_pack_hc_down = [](const Tensor& w) {
+                return w.data && w.dtype == DType::Q8_A && w.is_contiguous() &&
+                    w.nbytes() == 260 * 32 * sizeof(BlockQ8_A) && !w.hadamard_block && !w.hadamard_signs &&
+                    (reinterpret_cast<uintptr_t>(w.ptr()) & 15u) == 0;
+            };
+            const size_t pbytes = cuda_ops::hc_down_panel_bytes();
+            const size_t avail_hc = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
+                ? (ctx.scratch_arena().capacity() - ctx.scratch_arena().used()) : 0;
+            const size_t need_panels = (can_pack_hc_down(q4l.hc_attn_down_inject) ? pbytes : 0) +
+                                       (!state_only && can_pack_hc_down(q4l.hc_ffn_down_inject) ? pbytes : 0);
+            if (need_panels > 0 && need_panels + (160ULL << 20) <= avail_hc) {
+                if (can_pack_hc_down(q4l.hc_attn_down_inject)) {
+                    void* p = ctx.scratch_arena().alloc(pbytes);
+                    cuda_ops::prepare_hc_down_panel(q4l.hc_attn_down_inject.ptr(), p, stream);
+                    hc_attn_down_panel = p;
+                }
+                if (!state_only && can_pack_hc_down(q4l.hc_ffn_down_inject)) {
+                    void* p = ctx.scratch_arena().alloc(pbytes);
+                    cuda_ops::prepare_hc_down_panel(q4l.hc_ffn_down_inject.ptr(), p, stream);
+                    hc_ffn_down_panel = p;
+                }
+            }
+        }
+#endif
         // Hoist packed QSA K4V4/NVFP4 cells once per QSA layer sweep so sub-tiles only
         // incrementally pack newly appended KV cells instead of repacking [0..pos+m) on every tile.
         QsaHoistedCells hoisted_cells{};
@@ -1703,8 +1781,14 @@ void execute_qwen4exp_trunk_cuda(
             if (panel.packed && sm != 1024) {
                 panel_frame.rewind();
                 panel = {};
+                hc_attn_down_panel = nullptr;
+                hc_ffn_down_panel = nullptr;
             }
-            float* sub_res_hc = res_hc.ptr<float>() + static_cast<size_t>(sub) * hc_dim;
+            auto sub_res_hc_at = [&](int row_off) -> void* {
+                const size_t idx = static_cast<size_t>(sub + row_off) * hc_dim;
+                return use_bf16_res ? static_cast<void*>(res_hc.ptr<uint16_t>() + idx)
+                                    : static_cast<void*>(res_hc.ptr<float>() + idx);
+            };
             float* sub_mixed = mixed.ptr<float>() + static_cast<size_t>(sub) * H;
             float* sub_inject = inject.ptr<float>() + static_cast<size_t>(sub) * hc;
             const Tensor sub_ple = (q4l.has_ple && ple_emb.data)
@@ -1713,19 +1797,20 @@ void execute_qwen4exp_trunk_cuda(
 
             if (q4l.has_ple && sub_ple.data) {
                 pp_run(pp.ple_proj_ms, [&]() {
-                    run_qwen4_ple(ctx, q4l, q4, q4_state, sub_ple, sub_res_hc,
-                                  sm, hc, H, eps, use_fused, verify, q4_replay);
+                    run_qwen4_ple(ctx, q4l, q4, q4_state, sub_ple, sub_res_hc_at(0),
+                                  sm, hc, H, eps, use_fused, verify, q4_replay, use_bf16_res);
                 });
             }
 
             // Attention / GDN sublayer
             pp_run(pp.hc_ms, [&]() {
                 for (int r = 0; r < sm; r += hc_rows) {
-                    run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                    run_hc_mix(ctx, sub_res_hc_at(r), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                                sub_mixed + r * H, sub_inject + r * hc, std::min(hc_rows, sm - r),
                                hc, H, hc_lr, eps, use_fused, verify, mix_path,
-                               pending_residual ? sub_mixed + r * H : nullptr);
+                               pending_residual ? sub_mixed + r * H : nullptr,
+                               use_bf16_res, hc_attn_down_panel);
                 }
             });
             record_draft_tap(il, sub_mixed, sub, sm);
@@ -1763,14 +1848,16 @@ void execute_qwen4exp_trunk_cuda(
             if (!state_only) pp_run(pp.hc_ms, [&]() {
                 // MoE FFN sublayer
                 for (int r = 0; r < sm; r += hc_rows) {
-                    run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                    run_hc_mix(ctx, sub_res_hc_at(r), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
                                q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
                                sub_mixed + r * H, sub_inject + r * hc, std::min(hc_rows, sm - r),
-                               hc, H, hc_lr, eps, use_fused, verify, mix_path, block_out.ptr<float>() + r * H);
+                               hc, H, hc_lr, eps, use_fused, verify, mix_path, block_out.ptr<float>() + r * H,
+                               use_bf16_res, hc_ffn_down_panel);
                 }
             });
             if (state_only && suffix) {
-                const size_t bytes = static_cast<size_t>(sub + sm) * hc_dim * sizeof(float);
+                const size_t bytes = static_cast<size_t>(sub + sm) * hc_dim *
+                                     (use_bf16_res ? sizeof(uint16_t) : sizeof(float));
                 if (bytes - last_release >= CudaExpertCache::slot_bytes || sub + sm == M) {
                     const auto& moe = moe_layers[static_cast<size_t>(q4l.moe_index)];
                     state_only->restore_aux_prefix(moe, res_hc.ptr(), bytes, stream, sub + sm == M);
@@ -1860,7 +1947,11 @@ void execute_qwen4exp_trunk_cuda(
         pending_residual = fuse_residual && il + 1 < cfg.num_layers &&
             !q4w.layers[static_cast<size_t>(il + 1)].has_ple;
         if (!pending_residual && !state_only) pp_run(pp.hc_ms, [&]() {
-            cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+            if (use_bf16_res) {
+                cuda_ops::hc_post_inject_bf16(res_hc.ptr<uint16_t>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+            } else {
+                cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+            }
         });
 
         if (layer_trace) {
@@ -2203,7 +2294,7 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
     const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group,
-    CudaPromptSuffix* suffix, CudaPrefillProgress* progress) {
+    CudaPromptSuffix* suffix, CudaPrefillProgress* progress, bool bf16_res_hc) {
     if (weights.config().deepseek_v4.enabled()) {
         execute_deepseek_v4_trunk_cuda(ctx, weights, sessions.deepseek_v4_state(), embeddings, host_tokens,
                                        logits, rows, start_pos, fused, compute_logits, all_logits);
@@ -2213,7 +2304,7 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
         pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
-        mrope_positions, rope_offset, observation, group, suffix, progress);
+        mrope_positions, rope_offset, observation, group, suffix, progress, bf16_res_hc);
     auto& state = sessions.qwen4exp_state();
     if (!verify) state.committed_tokens = start_pos + rows;
     state.rope_offset = rope_offset;

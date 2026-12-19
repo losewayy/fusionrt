@@ -143,7 +143,8 @@ void execute_qwen4exp_trunk_cuda(
     const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
     const int32_t* mrope_positions = nullptr, int rope_offset = 0,
     const DraftObservation* draft_observation = nullptr, CudaPromptGroup* group = nullptr,
-    CudaPromptSuffix* suffix = nullptr, CudaPrefillProgress* progress = nullptr);
+    CudaPromptSuffix* suffix = nullptr, CudaPrefillProgress* progress = nullptr,
+    bool bf16_res_hc = false);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).

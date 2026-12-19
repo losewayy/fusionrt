@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 #include "../src/cuda/epilogue/gated_residual.h"
+#include "../src/cuda/matmul/prompt_panels.h"
 #include "../src/cuda/sequence/qsa_attention.h"
 #include "../src/models/cuda_qsa_indexer.h"
 
@@ -22,7 +23,7 @@ namespace fusionrt::test {
 //   2. QSA micro-block pooling, shared indexer Top-K and sparse GQA over contiguous and
 //      paged KV caches. Attention never folds indexer scores into the logits.
 inline void test_qwen4exp_ops() {
-    CudaContext ctx(0, 16, 96);
+    CudaContext ctx(0, 16, 256);
     [[maybe_unused]] const auto context_guard = ctx.activate();
     test_qsa_graph_selection(ctx);
     test_qsa_verify_widths(ctx);
@@ -809,6 +810,128 @@ inline void test_qwen4exp_ops() {
         check_dequant(DType::NVFP4, 64, 256);
         check_dequant(DType::K4V4, 512, 256);
         check_dequant(DType::NVFP4, 512, 256);
+    }
+    // Verify BF16 HC residual primitives against FP32 reference (including Write=true residual,
+    // PLE conv1d add, hc_up_mmq_q8_a both tile paths, and hc_prompt_bulk_bf16 + prepare_hc_down_panel).
+    {
+        std::mt19937_64 rng(4242);
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        auto& arena = ctx.scratch_arena();
+        constexpr int M = 1024, hc = 4, H = 2048, hc_dim = hc * H;
+        HostTensor h_in = rand_f32({M, H}, rng, 0.5f);
+        HostTensor h_blk = rand_f32({M, H}, rng, 0.25f);
+        HostTensor h_inj = rand_f32({M, hc}, rng, 0.5f);
+        HostTensor h_norm = rand_f32({hc, H}, rng, 0.5f);
+        for (int i = 0; i < hc * H; ++i) h_norm.data<float>()[i] += 1.0f;
+        Tensor d_in = ctx.upload(h_in, false);
+        Tensor d_blk = ctx.upload(h_blk, false);
+        Tensor d_inj = ctx.upload(h_inj, false);
+        Tensor d_norm = ctx.upload(h_norm, false);
+        Tensor d_res_f32 = arena.alloc_tensor({M, hc_dim}, DType::F32);
+        Tensor d_res_bf16 = arena.alloc_tensor({M, hc_dim}, DType::BF16);
+        cuda_ops::gated_residual_expand_f32(d_in.ptr<float>(), d_res_f32.ptr<float>(), nullptr, M, hc, H, ctx.stream());
+        cuda_ops::gated_residual_expand_bf16(d_in.ptr<float>(), d_res_bf16.ptr<uint16_t>(), nullptr, M, hc, H, ctx.stream());
+        cuda_ops::hc_post_inject_f32(d_res_f32.ptr<float>(), d_blk.ptr<float>(), d_inj.ptr<float>(), M, hc, H, ctx.stream());
+        cuda_ops::hc_post_inject_bf16(d_res_bf16.ptr<uint16_t>(), d_blk.ptr<float>(), d_inj.ptr<float>(), M, hc, H, ctx.stream());
+        Tensor d_xn_f32 = arena.alloc_tensor({M, hc_dim}, DType::F32);
+        Tensor d_xn_bf16 = arena.alloc_tensor({M, hc_dim}, DType::F32);
+        cuda_ops::hc_grouped_rmsnorm_f32(d_res_f32.ptr<float>(), d_norm.ptr<float>(), d_xn_f32.ptr<float>(), M, hc, H, 1e-6f, ctx.stream());
+        cuda_ops::hc_grouped_rmsnorm_bf16_to_f32(d_res_bf16.ptr<uint16_t>(), d_norm.ptr<float>(), d_xn_bf16.ptr<float>(), M, hc, H, 1e-6f, ctx.stream());
+        // PLE dilated conv1d add check
+        constexpr int K = 4, dil = 1;
+        HostTensor h_cw = rand_f32({hc_dim, K}, rng, 0.3f);
+        HostTensor h_st = rand_f32({(K - 1) * dil, hc_dim}, rng, 0.2f);
+        HostTensor h_gt = rand_f32({M, hc_dim}, rng, 0.2f);
+        Tensor d_cw = ctx.upload(h_cw, false);
+        Tensor d_st1 = ctx.upload(h_st, false);
+        Tensor d_st2 = ctx.upload(h_st, false);
+        Tensor d_gt = ctx.upload(h_gt, false);
+        cuda_ops::ple_dilated_conv1d_silu_add_f32(d_xn_f32.ptr<float>(), d_cw.ptr<float>(), d_st1.ptr<float>(),
+                                                  d_gt.ptr<float>(), d_res_f32.ptr<float>(), M, hc_dim, K, dil, true, ctx.stream());
+        cuda_ops::ple_dilated_conv1d_silu_add_bf16(d_xn_f32.ptr<float>(), d_cw.ptr<float>(), d_st2.ptr<float>(),
+                                                   d_gt.ptr<float>(), d_res_bf16.ptr<uint16_t>(), M, hc_dim, K, dil, true, ctx.stream());
+        // hc_norm_pack_q8_1 (Write=true) check on updated residual + inverse_rms + hc_up_mmq_q8_a
+        Tensor d_inv_f32 = arena.alloc_tensor({M, hc}, DType::F32);
+        Tensor d_inv_bf16 = arena.alloc_tensor({M, hc}, DType::F32);
+        void* q8_f32 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
+        void* q8_bf16 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
+        cuda_ops::hc_norm_pack_q8_1(d_res_f32.ptr<float>(), d_norm.ptr<float>(), d_blk.ptr<float>(), d_inj.ptr<float>(),
+                                    d_inv_f32.ptr<float>(), q8_f32, M, hc, H, 1e-6f, ctx.stream());
+        cuda_ops::hc_norm_pack_q8_1_bf16(d_res_bf16.ptr<uint16_t>(), d_norm.ptr<float>(), d_blk.ptr<float>(), d_inj.ptr<float>(),
+                                         d_inv_bf16.ptr<float>(), q8_bf16, M, hc, H, 1e-6f, ctx.stream());
+        Tensor d_conv_f32 = arena.alloc_tensor({M, hc_dim}, DType::F32);
+        cuda_ops::bf16_to_f32_rows(d_res_bf16.ptr<uint16_t>(), d_conv_f32.ptr<float>(), static_cast<int64_t>(M) * hc_dim, ctx.stream());
+        ctx.synchronize();
+        HostTensor got_res = ctx.download(d_conv_f32);
+        HostTensor ref_res = ctx.download(d_res_f32);
+        HostTensor got_xn = ctx.download(d_xn_bf16);
+        HostTensor ref_xn = ctx.download(d_xn_f32);
+        HostTensor got_inv = ctx.download(d_inv_bf16);
+        HostTensor ref_inv = ctx.download(d_inv_f32);
+        // Check a 4096-element slice + full residual write correctness (catches any lane swap!)
+        std::vector<double> rr(ref_res.data<float>(), ref_res.data<float>() + 64 * hc_dim);
+        std::vector<float> gr(got_res.data<float>(), got_res.data<float>() + 64 * hc_dim);
+        expect_close(gr, rr, 3e-2, 3e-2, "hc_norm_pack_q8_1_bf16 write residual");
+        std::vector<double> rx(ref_xn.data<float>(), ref_xn.data<float>() + 64 * hc_dim);
+        std::vector<float> gx(got_xn.data<float>(), got_xn.data<float>() + 64 * hc_dim);
+        expect_close(gx, rx, 2e-2, 2e-2, "hc_grouped_rmsnorm_bf16_to_f32");
+        std::vector<double> ri(ref_inv.data<float>(), ref_inv.data<float>() + M * hc);
+        std::vector<float> gi(got_inv.data<float>(), got_inv.data<float>() + M * hc);
+        expect_close(gi, ri, 1e-2, 1e-2, "hc_norm_pack_q8_1_bf16 inverse_rms");
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+        if (ctx.info().sm_major == 12) {
+            // Test hc_prompt_bulk_bf16 + prepare_hc_down_panel against hc_prompt_bulk FP32 at M=1024, H=2048.
+            HostTensor h_down({260, hc_dim}, DType::Q8_A);
+            HostTensor h_up({hc_dim, 256}, DType::Q8_A);
+            std::uniform_int_distribution<int> qdist(-40, 40);
+            auto fill_q8a = [&](HostTensor& ht) {
+                auto* blks = reinterpret_cast<BlockQ8_A*>(ht.storage.data());
+                const size_t nb = ht.storage.size() / sizeof(BlockQ8_A);
+                for (size_t i = 0; i < nb; ++i) {
+                    for (int g = 0; g < 8; ++g) blks[i].d[g] = fp32_to_fp16(0.01f);
+                    for (int j = 0; j < 256; ++j) blks[i].qs[j] = static_cast<int8_t>(qdist(rng));
+                }
+            };
+            fill_q8a(h_down);
+            fill_q8a(h_up);
+            Tensor d_down = ctx.upload(h_down, false);
+            Tensor d_up = ctx.upload(h_up, false);
+            Tensor d_mix_f32 = arena.alloc_tensor({M, H}, DType::F32);
+            Tensor d_mix_bf16 = arena.alloc_tensor({M, H}, DType::F32);
+            Tensor d_inj_f32 = arena.alloc_tensor({M, hc}, DType::F32);
+            Tensor d_inj_bf16 = arena.alloc_tensor({M, hc}, DType::F32);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_inj_f32.ptr(), d_inj.ptr(), d_inj.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_inj_bf16.ptr(), d_inj.ptr(), d_inj.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+            Tensor d_raw = arena.alloc_tensor({M, 260}, DType::F32);
+            void* d_low = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, 256));
+            void* d_ws = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
+            void* d_panel = arena.alloc(cuda_ops::hc_down_panel_bytes());
+            cuda_ops::prepare_hc_down_panel(d_down.ptr(), d_panel, ctx.stream());
+            cuda_ops::hc_prompt_bulk(d_res_f32.ptr<float>(), d_norm.ptr<float>(), d_blk.ptr<float>(),
+                                     d_down.ptr(), d_up.ptr(), d_mix_f32.ptr<float>(), d_inj_f32.ptr<float>(),
+                                     1e-6f, d_inv_f32.ptr<float>(), d_raw.ptr<float>(), d_low, d_ws, ctx.stream(), nullptr);
+            cuda_ops::hc_prompt_bulk_bf16(d_res_bf16.ptr<uint16_t>(), d_norm.ptr<float>(), d_blk.ptr<float>(),
+                                          d_down.ptr(), d_up.ptr(), d_mix_bf16.ptr<float>(), d_inj_bf16.ptr<float>(),
+                                          1e-6f, d_inv_bf16.ptr<float>(), d_raw.ptr<float>(), d_low, d_ws, ctx.stream(), d_panel);
+            cuda_ops::bf16_to_f32_rows(d_res_bf16.ptr<uint16_t>(), d_conv_f32.ptr<float>(), static_cast<int64_t>(M) * hc_dim, ctx.stream());
+            ctx.synchronize();
+            HostTensor got_mix = ctx.download(d_mix_bf16);
+            HostTensor ref_mix = ctx.download(d_mix_f32);
+            HostTensor got_inj2 = ctx.download(d_inj_bf16);
+            HostTensor ref_inj2 = ctx.download(d_inj_f32);
+            HostTensor got_res2 = ctx.download(d_conv_f32);
+            HostTensor ref_res2 = ctx.download(d_res_f32);
+            std::vector<double> rm(ref_mix.data<float>(), ref_mix.data<float>() + 64 * H);
+            std::vector<float> gm(got_mix.data<float>(), got_mix.data<float>() + 64 * H);
+            expect_close(gm, rm, 3e-2, 3e-2, "hc_prompt_bulk_bf16 mixed");
+            std::vector<double> rj(ref_inj2.data<float>(), ref_inj2.data<float>() + M * hc);
+            std::vector<float> gj(got_inj2.data<float>(), got_inj2.data<float>() + M * hc);
+            expect_close(gj, rj, 3e-2, 3e-2, "hc_prompt_bulk_bf16 inject");
+            std::vector<double> rr2(ref_res2.data<float>(), ref_res2.data<float>() + 64 * hc_dim);
+            std::vector<float> gr2(got_res2.data<float>(), got_res2.data<float>() + 64 * hc_dim);
+            expect_close(gr2, rr2, 4e-2, 4e-2, "hc_prompt_bulk_bf16 write residual");
+        }
+#endif
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";

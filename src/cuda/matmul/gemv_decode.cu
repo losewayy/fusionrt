@@ -1810,7 +1810,7 @@ void hc_up_groups8(const void* x, const void* w, HcReadRows input, float* y, int
 
 void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
                      int width, cudaStream_t stream, int rows) {
-    if (width <= 0 || rows <= 0 || !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
+    if (width <= 0 || rows <= 0 || !packed || !up || (!input.residual && !input.residual_bf16) || !input.norm || !input.inverse_rms || !mixed)
         throw std::invalid_argument("Invalid HC packed decode inputs");
     constexpr int warps = 8;
     const unsigned blocks = static_cast<unsigned>((width - 1) / warps + 1);

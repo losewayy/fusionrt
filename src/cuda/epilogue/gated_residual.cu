@@ -667,6 +667,286 @@ void qsa_pool_verify_dev_f32(const float* raw_k, float* pooled_k, const float* r
     }
 }
 
+namespace {
+
+__device__ __forceinline__ float gr_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ uint16_t gr_f32_to_bf16_rn(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return r;
+#else
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t bias = 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>((u + bias) >> 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t gr_f32x2_to_bf16x2_rn(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+#else
+    return static_cast<uint32_t>(gr_f32_to_bf16_rn(lo)) |
+           (static_cast<uint32_t>(gr_f32_to_bf16_rn(hi)) << 16);
+#endif
+}
+
+__global__ void k_gr_expand_elem_bf16(const float* __restrict__ x_in, uint16_t* __restrict__ x_streams,
+                                      const float* __restrict__ init_scale, int M, int S, int H) {
+    const int64_t total = static_cast<int64_t>(M) * H;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int64_t m = idx / H;
+        const int64_t h = idx - m * H;
+        const float v = x_in[idx];
+        uint16_t* dst = x_streams + (m * S) * H + h;
+        for (int s = 0; s < S; ++s) {
+            const float scale = init_scale ? init_scale[s] : 1.0f;
+            dst[static_cast<int64_t>(s) * H] = gr_f32_to_bf16_rn(v * scale);
+        }
+    }
+}
+
+__global__ void k_hc_grouped_rmsnorm_bf16(const uint16_t* __restrict__ x, const float* __restrict__ w,
+                                          float* __restrict__ out, int hc, int H, float eps) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;
+    const int c = row % hc;
+    const int tid = threadIdx.x;
+    const uint16_t* src = x + static_cast<int64_t>(row) * H;
+    const float* wc = w + static_cast<int64_t>(c) * H;
+    float* dst = out + static_cast<int64_t>(row) * H;
+    float sq = 0.0f;
+    for (int h = tid; h < H; h += blockDim.x) {
+        const float v = gr_bf16_to_f32(src[h]);
+        sq += v * v;
+    }
+    const float inv = rsqrtf(block_reduce_sum(sq, red) / static_cast<float>(H) + eps);
+    for (int h = tid; h < H; h += blockDim.x) dst[h] = gr_bf16_to_f32(src[h]) * inv * wc[h];
+}
+
+__global__ void k_hc_post_inject_bf16(uint16_t* __restrict__ res_hc, const float* __restrict__ block_out,
+                                      const float* __restrict__ inject, int M, int hc, int H) {
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int64_t row = idx / H;
+        const int64_t h = idx - row * H;
+        const int64_t m = row / hc;
+        const float w = 2.0f / (1.0f + expf(-inject[row]));
+        const float cur = gr_bf16_to_f32(res_hc[idx]);
+        res_hc[idx] = gr_f32_to_bf16_rn(fmaf(block_out[m * H + h], w, cur));
+    }
+}
+
+template <bool Write, bool SinglePass = false>
+__global__ void k_hc_norm_pack_bf16(uint16_t* __restrict__ residual, const float* __restrict__ norm,
+                                    const float* __restrict__ previous_out,
+                                    const float* __restrict__ previous_inject, float* __restrict__ inverse_rms,
+                                    BlockQ8_1* __restrict__ packed, int streams, int width, float eps) {
+    __shared__ float red[32];
+    const int64_t group = blockIdx.x;
+    const int stream = group % streams;
+    const int tid = threadIdx.x;
+    uint16_t* row = residual + group * width;
+    const float* weight = norm + static_cast<int64_t>(stream) * width;
+    float coefficient = 0.f;
+    if constexpr (Write) coefficient = 2.f / (1.f + expf(-previous_inject[group]));
+    const int64_t previous_row = (group / streams) * width;
+
+    auto* out = packed + group * (width / 32);
+    auto* rows4 = reinterpret_cast<uint2*>(row);
+    const auto* weights4 = reinterpret_cast<const float4*>(weight);
+
+    if constexpr (SinglePass) {
+        float4 reg_v[4];
+        float square = 0.f;
+        int k = 0;
+        for (int col = tid; col < width / 4; col += blockDim.x, ++k) {
+            const uint2 u = rows4[col];
+            float4 v = make_float4(
+                __uint_as_float((u.x & 0xffffu) << 16),
+                __uint_as_float(u.x & 0xffff0000u),
+                __uint_as_float((u.y & 0xffffu) << 16),
+                __uint_as_float(u.y & 0xffff0000u));
+            if constexpr (Write) {
+                const float4 po = reinterpret_cast<const float4*>(previous_out + previous_row)[col];
+                v.x = fmaf(po.x, coefficient, v.x);
+                v.y = fmaf(po.y, coefficient, v.y);
+                v.z = fmaf(po.z, coefficient, v.z);
+                v.w = fmaf(po.w, coefficient, v.w);
+                const uint2 nu = make_uint2(gr_f32x2_to_bf16x2_rn(v.x, v.y), gr_f32x2_to_bf16x2_rn(v.z, v.w));
+                rows4[col] = nu;
+                v = make_float4(
+                    __uint_as_float((nu.x & 0xffffu) << 16),
+                    __uint_as_float(nu.x & 0xffff0000u),
+                    __uint_as_float((nu.y & 0xffffu) << 16),
+                    __uint_as_float(nu.y & 0xffff0000u));
+            }
+            reg_v[k] = v;
+            square += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float inverse = rsqrtf(block_reduce_sum(square, red) / static_cast<float>(width) + eps);
+        if (tid == 0) inverse_rms[group] = inverse;
+        k = 0;
+        for (int col = tid; col < width / 4; col += blockDim.x, ++k) {
+            const float4 v = reg_v[k], w = weights4[col];
+            store_q8_1x4(make_float4(v.x * inverse * w.x, v.y * inverse * w.y,
+                                     v.z * inverse * w.z, v.w * inverse * w.w), out + col / 8);
+        }
+        return;
+    }
+
+    float square = 0.f;
+    for (int h = tid; h < width; h += blockDim.x) {
+        float value = gr_bf16_to_f32(row[h]);
+        if constexpr (Write) {
+            value = fmaf(previous_out[previous_row + h], coefficient, value);
+            const uint16_t b = gr_f32_to_bf16_rn(value);
+            row[h] = b;
+            value = gr_bf16_to_f32(b);
+        }
+        square += value * value;
+    }
+    const float inverse = rsqrtf(block_reduce_sum(square, red) / static_cast<float>(width) + eps);
+    if (tid == 0) inverse_rms[group] = inverse;
+    for (int col = tid; col < width / 4; col += blockDim.x) {
+        const uint2 u = rows4[col];
+        const float4 v = make_float4(
+            __uint_as_float((u.x & 0xffffu) << 16),
+            __uint_as_float(u.x & 0xffff0000u),
+            __uint_as_float((u.y & 0xffffu) << 16),
+            __uint_as_float(u.y & 0xffff0000u));
+        const float4 w = weights4[col];
+        store_q8_1x4(make_float4(v.x * inverse * w.x, v.y * inverse * w.y,
+                                 v.z * inverse * w.z, v.w * inverse * w.w), out + col / 8);
+    }
+}
+
+__global__ void k_ple_dilated_conv1d_silu_add_bf16(const float* __restrict__ x_norm, const float* __restrict__ conv_w,
+                                                   float* __restrict__ conv_state, const float* __restrict__ gated,
+                                                   uint16_t* __restrict__ res_hc, int M, int C, int K, int dil,
+                                                   bool update_state) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    const float* wc = conv_w + static_cast<int64_t>(c) * K;
+    auto read_ext = [&](int pos) -> float {
+        if (pos < hist) return conv_state[static_cast<int64_t>(pos) * C + c];
+        return x_norm[static_cast<int64_t>(pos - hist) * C + c];
+    };
+    for (int t = 0; t < M; ++t) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const int ext_pos = t + hist - (K - 1 - k) * dil;
+            acc += wc[k] * read_ext(ext_pos);
+        }
+        const int64_t off = static_cast<int64_t>(t) * C + c;
+        const float cur = gr_bf16_to_f32(res_hc[off]);
+        res_hc[off] = gr_f32_to_bf16_rn(cur + gated[off] + silu_f(acc));
+    }
+    if (update_state) {
+        if (M >= hist) {
+            for (int r = 0; r < hist; ++r) {
+                conv_state[static_cast<int64_t>(r) * C + c] =
+                    x_norm[static_cast<int64_t>(M - hist + r) * C + c];
+            }
+        } else {
+            const int keep = hist - M;
+            for (int r = 0; r < keep; ++r) {
+                conv_state[static_cast<int64_t>(r) * C + c] =
+                    conv_state[static_cast<int64_t>(r + M) * C + c];
+            }
+            for (int r = 0; r < M; ++r) {
+                conv_state[static_cast<int64_t>(keep + r) * C + c] =
+                    x_norm[static_cast<int64_t>(r) * C + c];
+            }
+        }
+    }
+}
+
+__global__ void k_bf16_to_f32_rows(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t count) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < count; idx += step) {
+        dst[idx] = gr_bf16_to_f32(src[idx]);
+    }
+}
+
+}  // namespace
+
+void gated_residual_expand_bf16(const float* x_in, uint16_t* x_streams,
+                                const float* init_scale,
+                                int M, int S, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t count = static_cast<int64_t>(M) * H;
+    k_gr_expand_elem_bf16<<<gr_grid_blocks(count), kGRThreads, 0, stream>>>(x_in, x_streams, init_scale, M, S, H);
+}
+
+void hc_grouped_rmsnorm_bf16_to_f32(const uint16_t* x, const float* w, float* out,
+                                    int M, int hc, int H, float eps, cudaStream_t stream) {
+    if (M <= 0) return;
+    k_hc_grouped_rmsnorm_bf16<<<M * hc, kGRThreads, 0, stream>>>(x, w, out, hc, H, eps);
+}
+
+void hc_post_inject_bf16(uint16_t* res_hc, const float* block_out, const float* inject,
+                         int M, int hc, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    k_hc_post_inject_bf16<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(res_hc, block_out, inject, M, hc, H);
+}
+
+void hc_norm_pack_q8_1_bf16(uint16_t* residual, const float* norm, const float* previous_out,
+                            const float* previous_inject, float* inverse_rms, void* packed,
+                            int rows, int streams, int width, float eps, cudaStream_t stream) {
+    if (rows == 0) return;
+    const int64_t groups = static_cast<int64_t>(rows) * streams;
+    if (rows < 0 || streams <= 0 || groups > INT32_MAX || width <= 0 || width % 32 != 0 ||
+        !residual || !norm || !inverse_rms || !packed || bool(previous_out) != bool(previous_inject) ||
+        (reinterpret_cast<uintptr_t>(residual) % alignof(uint2) != 0) ||
+        (reinterpret_cast<uintptr_t>(norm) % alignof(float4) != 0))
+        throw std::invalid_argument("Invalid BF16 HC grouped norm inputs");
+    const unsigned grid = static_cast<unsigned>(groups);
+    auto* out = static_cast<BlockQ8_1*>(packed);
+    const bool single_pass = width <= 4 * 4 * kGRThreads &&
+                             (!previous_out || reinterpret_cast<uintptr_t>(previous_out) % alignof(float4) == 0);
+    if (previous_out) {
+        if (single_pass) {
+            k_hc_norm_pack_bf16<true, true><<<grid, kGRThreads, 0, stream>>>(
+                residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
+        } else {
+            k_hc_norm_pack_bf16<true, false><<<grid, kGRThreads, 0, stream>>>(
+                residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
+        }
+    } else if (single_pass) {
+        k_hc_norm_pack_bf16<false, true><<<grid, kGRThreads, 0, stream>>>(
+            residual, norm, nullptr, nullptr, inverse_rms, out, streams, width, eps);
+    } else {
+        k_hc_norm_pack_bf16<false, false><<<grid, kGRThreads, 0, stream>>>(
+            residual, norm, nullptr, nullptr, inverse_rms, out, streams, width, eps);
+    }
+}
+
+void ple_dilated_conv1d_silu_add_bf16(const float* x_norm, const float* conv_w, float* conv_state,
+                                      const float* gated, uint16_t* res_hc,
+                                      int M, int C, int K, int dil, bool update_state,
+                                      cudaStream_t stream) {
+    if (M <= 0) return;
+    const int blocks = (C + kGRThreads - 1) / kGRThreads;
+    k_ple_dilated_conv1d_silu_add_bf16<<<blocks, kGRThreads, 0, stream>>>(
+        x_norm, conv_w, conv_state, gated, res_hc, M, C, K, dil, update_state);
+}
+
+void bf16_to_f32_rows(const uint16_t* src, float* dst, int64_t count, cudaStream_t stream) {
+    if (count <= 0) return;
+    k_bf16_to_f32_rows<<<gr_grid_blocks(count), kGRThreads, 0, stream>>>(src, dst, count);
+}
+
 }  // namespace fusionrt::cuda_ops
 
 #if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080

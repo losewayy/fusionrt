@@ -14,6 +14,9 @@ namespace fusionrt::cuda_ops {
 void gated_residual_expand_f32(const float* x_in, float* x_streams,
                                const float* init_scale,
                                int M, int S, int H, cudaStream_t stream);
+void gated_residual_expand_bf16(const float* x_in, uint16_t* x_streams,
+                                const float* init_scale,
+                                int M, int S, int H, cudaStream_t stream);
 
 // 2. Pre-sublayer Gated Residual Mix (O(1) fused per token):
 //    Given x_streams[M, S, H], computes RMSNorm per stream with preserved offset norm (1.0f + norm_w[h])
@@ -46,6 +49,8 @@ void gated_residual_final_mix_f32(const float* x_streams, const float* final_w,
 // 1. Grouped RMSNorm across hc streams: x[M, hc, H], w[hc, H] (pre-folded 1+gamma) -> out[M, hc*H]
 void hc_grouped_rmsnorm_f32(const float* x, const float* w, float* out,
                             int M, int hc, int H, float eps, cudaStream_t stream);
+void hc_grouped_rmsnorm_bf16_to_f32(const uint16_t* x, const float* w, float* out,
+                                    int M, int hc, int H, float eps, cudaStream_t stream);
 
 // 2. Scale combined [lo(n_lo), inject(hc)] by 1/hc, apply SiLU to lo -> lo_silu[M, n_lo] & inject_out[M, hc]
 //    If inject_out == nullptr, treats input as [M, n_lo] only (output_hc_down path).
@@ -60,13 +65,16 @@ void hc_pre_gated_mean_f32(const float* xn, const float* gate, float* out,
 //    res_hc[m, c, h] += block_out[m, h] * (2.0f * sigmoid(inject[m, c]))
 void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inject,
                         int M, int hc, int H, cudaStream_t stream);
+void hc_post_inject_bf16(uint16_t* res_hc, const float* block_out, const float* inject,
+                         int M, int hc, int H, cudaStream_t stream);
 
 // The fused mix reconstructs the normalized value using the original, rounded
 // residual and one inverse RMS per stream, instead of materializing FP32 rows.
 struct HcReadRows {
-    const float* residual = nullptr;     // [rows, streams, width]
+    const float* residual = nullptr;     // [rows, streams, width] (when FP32)
     const float* norm = nullptr;         // [streams, width]
     const float* inverse_rms = nullptr;  // [rows, streams]
+    const uint16_t* residual_bf16 = nullptr; // [rows, streams, width] (when BF16)
 };
 
 // Optionally apply a preceding sublayer's write before the grouped norm. Both
@@ -74,6 +82,9 @@ struct HcReadRows {
 void hc_norm_pack_q8_1(float* residual, const float* norm, const float* previous_out,
                        const float* previous_inject, float* inverse_rms, void* packed,
                        int rows, int streams, int width, float eps, cudaStream_t stream);
+void hc_norm_pack_q8_1_bf16(uint16_t* residual, const float* norm, const float* previous_out,
+                            const float* previous_inject, float* inverse_rms, void* packed,
+                            int rows, int streams, int width, float eps, cudaStream_t stream);
 
 // Pack the scaled SiLU of the low-rank rows, and split out the scaled injection.
 void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
@@ -97,7 +108,10 @@ void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float
 __device__ __forceinline__ float hc_normalized_value(HcReadRows input, int row, int stream, int h,
                                                       int streams, int width) {
     const int64_t group = static_cast<int64_t>(row) * streams + stream;
-    return input.residual[group * width + h] * input.inverse_rms[group] * input.norm[stream * width + h];
+    const float r = input.residual_bf16
+        ? __uint_as_float(static_cast<uint32_t>(input.residual_bf16[group * width + h]) << 16)
+        : input.residual[group * width + h];
+    return r * input.inverse_rms[group] * input.norm[stream * width + h];
 }
 #endif
 
@@ -116,6 +130,11 @@ void ple_dilated_conv1d_silu_add_f32(const float* x_norm, const float* conv_w, f
                                      const float* gated, float* res_hc,
                                      int M, int C, int K, int dil, bool update_state,
                                      cudaStream_t stream);
+void ple_dilated_conv1d_silu_add_bf16(const float* x_norm, const float* conv_w, float* conv_state,
+                                      const float* gated, uint16_t* res_hc,
+                                      int M, int C, int K, int dil, bool update_state,
+                                      cudaStream_t stream);
+void bf16_to_f32_rows(const uint16_t* src, float* dst, int64_t count, cudaStream_t stream);
 
 // 7. MTP HC concat: broadcast e_norm[M, H] across hc streams and concat with h_norm[M, hc, H]
 //    -> out[M * hc, 2 * H] where row (m*hc + c) is [e_norm[m, 0..H-1], h_norm[m, c, 0..H-1]].
