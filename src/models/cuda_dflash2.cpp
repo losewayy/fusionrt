@@ -863,7 +863,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                         if (ri[k] >= 0 && rp[k] > 0.0f) dist.emplace_back(static_cast<double>(rp[k]), ri[k]);
                     }
                     std::sort(dist.begin(), dist.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-                    DraftToken tok{id, std::move(dist), confidence, {}, {}};
+                    DraftToken tok{id, std::move(dist), confidence, {}, {}, true};
                     if (h_scores_) {
                         const float* rs = h_scores_ + static_cast<size_t>(i) * static_cast<size_t>(sk);
                         tok.topk_vals.assign(rs, rs + sk);

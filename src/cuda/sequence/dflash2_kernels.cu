@@ -681,15 +681,15 @@ k_dflash2_candidate_path(
                     }
                 }
                 const int32_t picked = row_ids[ord[chosen_i]];
-                // Keep confidence on an unscaled (T=1) scale so draft temperature
-                // shaping never biases AdaptiveDraft's confidence buckets.
-                float unscaled_mass = 0.0f;
-                for (int i = 0; i < active; ++i) {
-                    const int idx = ord[i];
-                    const float sc = s_scores[idx];
-                    if (row_ids[idx] >= 0 && isfinite(sc)) unscaled_mass += expf(sc - best_s);
-                }
-                const float top1_conf = unscaled_mass > 0.0f ? (1.0f / unscaled_mass) : 1.0f;
+                // Only the parallel block logits are independent of this round's draws.
+                // Conditional selector scores above still define the exact proposal law.
+                float peak = -INFINITY;
+                for (int i = 0; i < top_k; ++i)
+                    if (row_ids[i] >= 0) peak = fmaxf(peak, row_vals[i]);
+                float mass = 0.f;
+                for (int i = 0; i < top_k; ++i)
+                    if (row_ids[i] >= 0 && isfinite(row_vals[i])) mass += expf(row_vals[i] - peak);
+                const float top1_conf = mass > 0.f ? 1.f / mass : 0.f;
                 picks[p] = {picked, top1_conf};
                 if (p < 16) s_picked[p] = picked;
                 s_prev = picked;

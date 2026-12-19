@@ -14,6 +14,7 @@
 #endif
 
 #include <cublas_v2.h>
+#include <bit>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -838,7 +839,30 @@ void test_dflash2_gpu_kernels(cudaStream_t stream) {
             require(std::abs(gpu_path[p].confidence - 1.0 / mass) < 1e-5, "DFlash 2 shortlist posterior mismatch");
             prev = ref_id;
         }
-        std::cout << "  [PASS] DFlash 2 batched mapped top-K + GPU greedy candidate path parity\n";
+        Buffer<int32_t> sample_meta(10);
+        Buffer<float> probs(limit * top_k);
+        for (int seed : {17, 29}) {
+            sample_meta.upload(std::vector<int32_t>{anchor, 0, 0, std::bit_cast<int32_t>(0.7f),
+                std::bit_cast<int32_t>(0.95f), top_k, seed, 0, std::bit_cast<int32_t>(1.f), 0}, stream);
+            dflash2_candidate_path_f32(d_top_i.ptr, d_top_v.ptr, d_proj.ptr, d_pred.ptr, d_succ.ptr,
+                                       sample_meta.ptr, limit, top_k, rank, d_picks.ptr, probs.ptr, stream);
+            const auto sampled = d_picks.download(limit, stream);
+            const auto q = probs.download(limit * top_k, stream);
+            for (int p = 0; p < limit; ++p) {
+                double mass = 0, total = 0;
+                bool supported = false;
+                for (int k = 0; k < top_k; ++k) {
+                    const int idx = p * top_k + k;
+                    mass += std::exp(got_v[idx] - got_v[p * top_k]);
+                    total += q[idx];
+                    supported |= got_i[idx] == sampled[p].id && q[idx] > 0;
+                }
+                require(std::abs(sampled[p].confidence - 1.0 / mass) < 1e-5,
+                        "DFlash 2 width confidence must be independent of sampled predecessors");
+                require(supported && std::abs(total - 1.0) < 1e-5, "Invalid sampled DFlash 2 proposal");
+            }
+        }
+        std::cout << "  [PASS] DFlash 2 batched mapped top-K + greedy and stochastic candidate paths\n";
     }
 }
 

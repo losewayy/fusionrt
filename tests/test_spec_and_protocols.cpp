@@ -127,6 +127,13 @@ static void test_adaptive_draft() {
     for (auto& token : path) token.confidence = 1.f;
     if (sampled.proposals(path, 0.f, true) != 1 || sampled.proposals(path, 0.f, true) != 7)
         throw std::runtime_error("Sampled window must use the preceding round");
+    AdaptiveDraft independent(true, true, 7);
+    for (auto& token : path) {
+        token.confidence = 0.f;
+        token.pre_sample_confidence = true;
+    }
+    if (independent.proposals(path, 0.f, true) != 1)
+        throw std::runtime_error("Independent block scores should price the current sampled window");
     auto_window.fallback();
     for (auto fixed : {auto_window, AdaptiveDraft(false, true, 7), AdaptiveDraft(true, false, 7),
                        AdaptiveDraft(std::nullopt, false, 7), AdaptiveDraft(true, true, 1)}) {

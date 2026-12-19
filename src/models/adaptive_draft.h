@@ -126,6 +126,9 @@ public:
         // its confidence to truncate that same path would bias rejection sampling,
         // so apply both heuristic and measured-cost decisions with a 1-round lag.
         if (!sampling || !enabled_ || !(l1_hit < 1.f)) return selected;
+        // Parallel, unconditioned block scores can safely price this very window.
+        if (std::all_of(path.begin(), path.end(), [](const DraftToken& t) { return t.pre_sample_confidence; }))
+            return selected;
         const int previous = next_sample_count_;
         next_sample_count_ = selected;
         return std::min(previous, static_cast<int>(path.size()));

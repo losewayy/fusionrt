@@ -24,6 +24,8 @@ struct DraftToken {
     // Optional pre-softmax top-k candidate scores/ids for online draft temperature calibration.
     std::vector<float> topk_vals;
     std::vector<int32_t> topk_ids;
+    // True only for width predictors independent of all draws in this block.
+    bool pre_sample_confidence = false;
 };
 
 struct DraftObservation {
