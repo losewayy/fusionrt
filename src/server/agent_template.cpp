@@ -28,7 +28,7 @@ constexpr std::string_view ds_outs_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "ou
 constexpr std::string_view ds_outs_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "outputs\xe2\x96\x81" "end\xef\xbd\x9c>";
 constexpr std::string_view ds_out_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "output\xe2\x96\x81" "begin\xef\xbd\x9c>";
 constexpr std::string_view ds_out_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "output\xe2\x96\x81" "end\xef\xbd\x9c>";
-constexpr std::string_view mistral_calls_open = "[TOOL_CALLS]";
+constexpr std::string_view mistral_calls_open = "[TOOL_CALLS]", mistral_args = "[ARGS]";
 constexpr std::string_view python_tag = "<|python_tag|>";
 constexpr std::string_view function_open = "<function=", function_close = "</function>";
 constexpr std::string_view parameter_open = "<parameter=", parameter_close = "</parameter>";
@@ -1181,12 +1181,12 @@ bool ToolParser::emit_call(std::string_view raw) {
             }
             return any;
         }
-        const auto args_tag = raw.find("[ARGS]");
-        if (args_tag != raw.npos) {
+        const auto args_tag = raw.find(mistral_args);
+        if (!raw.starts_with('{') && args_tag != raw.npos) {
             const auto name = trim(raw.substr(0, args_tag));
             const auto* tool = find_tool(name);
             if (!tool) return false;
-            auto parsed = parse_json(trim(raw.substr(args_tag + 6)));
+            auto parsed = parse_json(trim(raw.substr(args_tag + mistral_args.size())));
             if (!parsed || !parsed->is_object()) return false;
             call.name = tool->name;
             call.arguments = std::move(std::get<JsonObject>(parsed->val));
@@ -1305,51 +1305,31 @@ void ToolParser::drain(bool final) {
             continue;
         }
         if (mode_ == Mode::mistral_call) {
-            // Buffer until matching JSON array ']' or next [TOOL_CALLS] or final EOF.
             auto tail = view.substr(payload_start_);
             skip_space(tail);
             if (!final && tail.empty()) return;
-            if (!tail.empty() && tail.front() == '[') {
-                size_t end = 0, payload_end = 0;
-                for (; scanned_ < view.size(); ++scanned_) {
-                    const char c = view[scanned_];
-                    if (quoted_) {
-                        if (escape_) escape_ = false;
-                        else if (c == '\\') escape_ = true;
-                        else if (c == '"') quoted_ = false;
-                        continue;
-                    }
-                    if (c == '"') quoted_ = true;
-                    else if (c == '[') ++depth_;
-                    else if (c == ']' && --depth_ == 0) {
-                        end = payload_end = scanned_ + 1;
-                        break;
-                    }
+            if (tail.starts_with('[') || tail.starts_with('{')) {
+                mode_ = tail.front() == '[' ? Mode::json_array : Mode::json;
+            } else {
+                // Devstral keeps the name in the payload. Only scan the JSON
+                // after [ARGS]: a marker inside a string is argument data.
+                const auto args = view.find(mistral_args, payload_start_);
+                const auto next = view.find(mistral_calls_open, payload_start_);
+                if (args < next) {
+                    scanned_ = args + mistral_args.size();
+                    mode_ = Mode::json;
+                } else {
+                    if (next == view.npos && !final) return;
+                    const auto end = next == view.npos ? view.size() : next;
+                    if (end > injected_) emit_text(view.substr(injected_, end - injected_));
+                    consume(end);
+                    mode_ = Mode::text;
+                    scanned_ = payload_start_ = 0;
+                    continue;
                 }
-                if (!end && !final) return;
-                if (!end) { end = view.size(); truncated_call_ = true; }
-                const bool call = payload_end > payload_start_ &&
-                    emit_call(view.substr(payload_start_, payload_end - payload_start_));
-                if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
-                consume(end);
-                mode_ = Mode::text;
-                scanned_ = payload_start_ = 0;
-                depth_ = 0;
-                quoted_ = escape_ = false;
-                continue;
             }
-            const auto next_call = view.find(mistral_calls_open, payload_start_);
-            if (next_call == view.npos && !final) return;
-            const size_t end = next_call != view.npos ? next_call : view.size();
-            const bool call = end > payload_start_ &&
-                emit_call(view.substr(payload_start_, end - payload_start_));
-            if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
-            consume(end);
-            mode_ = Mode::text;
-            scanned_ = payload_start_ = 0;
-            continue;
         }
-        if (mode_ == Mode::tagged || mode_ == Mode::json) {
+        if (mode_ == Mode::tagged || mode_ == Mode::json || mode_ == Mode::json_array) {
             size_t end = 0, payload_end = 0;
             if (mode_ == Mode::tagged && tagged_ == Tagged::undecided) {
                 auto tail = view.substr(scanned_);
@@ -1407,9 +1387,10 @@ void ToolParser::drain(bool final) {
                         break;
                     }
                     if (!final && tool_close.starts_with(tail)) return;
-                } else if (mode_ == Mode::json) {
-                    if (c == '{') ++depth_;
-                    else if (c == '}' && --depth_ == 0) {
+                } else if (mode_ != Mode::tagged) {
+                    const bool array = mode_ == Mode::json_array;
+                    if (c == (array ? '[' : '{')) ++depth_;
+                    else if (c == (array ? ']' : '}') && --depth_ == 0) {
                         end = payload_end = scanned_ + 1;
                         break;
                     } else if (!depth_ && !std::isspace(static_cast<unsigned char>(c))) {

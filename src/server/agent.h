@@ -138,7 +138,7 @@ public:
     bool in_thought() const { return mode_ == Mode::thought; }
 
 private:
-    enum class Mode { text, thought, tagged, json, gemma4_call, deepseek_call, mistral_call };
+    enum class Mode { text, thought, tagged, json, json_array, gemma4_call, deepseek_call, mistral_call };
     void emit_text(std::string_view text);
     bool emit_call(std::string_view payload);
     void consume(size_t bytes);

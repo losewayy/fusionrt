@@ -1011,6 +1011,43 @@ static void test_model_behavior_and_jinja_edge_cases() {
         check(limited.single_call_complete() && mis_calls.size() == 1 && mis_calls.front().name == "alpha",
               "Single-call mode selects only the first valid tool inside a batch");
 
+        // A coding agent can include the protocol itself in a file or command argument.
+        const std::string devstral = R"json([TOOL_CALLS]alpha[ARGS] {"x":{"code":"print(\"}[TOOL_CALLS]beta[ARGS]{}\")"}})json";
+        for (size_t split = 0; split <= devstral.size(); ++split) {
+            mis_calls.clear();
+            std::string text;
+            ToolParser streamed(single, mis_prompt, [&](std::string_view t) { text += t; },
+                                [&](ToolCall c) { mis_calls.push_back(std::move(c)); });
+            streamed.push(std::string_view(devstral).substr(0, split));
+            if (split < devstral.size()) check(mis_calls.empty(), "Premature Devstral tool call");
+            streamed.push(std::string_view(devstral).substr(split));
+            check(streamed.single_call_complete() && mis_calls.size() == 1 && mis_calls[0].name == "alpha" &&
+                  mis_calls[0].arguments.at("x").as_object().at("code").as_string() ==
+                      R"code(print("}[TOOL_CALLS]beta[ARGS]{}"))code",
+                  "Devstral call must complete at the closing brace without splitting quoted markers");
+            streamed.finish();
+            check(text.empty() && !streamed.truncated_call(), "Devstral argument leaked into assistant text");
+        }
+        mis_calls.clear();
+        ToolParser partial(mis_req, mis_prompt, [](std::string_view) {},
+                           [&](ToolCall c) { mis_calls.push_back(std::move(c)); });
+        partial.push(R"([TOOL_CALLS]alpha[ARGS]{"x":1}[TOOL_CALLS]beta[ARGS]{"y":)");
+        partial.finish();
+        check(partial.truncated_call() && mis_calls.size() == 1 && mis_calls.front().name == "alpha",
+              "A truncated Devstral argument must not be published or hidden by an earlier valid call");
+
+        mis_calls.clear();
+        std::string trailing;
+        ToolParser mixed(mis_req, mis_prompt, [&](std::string_view t) { trailing += t; },
+                         [&](ToolCall c) { mis_calls.push_back(std::move(c)); });
+        const std::string formats =
+            R"([TOOL_CALLS] {"name":"alpha","arguments":{"x":"[ARGS]"}}[TOOL_CALLS] [{"name":"beta","arguments":{"y":["]"]}}]done)";
+        for (const char c : formats) mixed.push(std::string_view(&c, 1));
+        mixed.finish();
+        check(mis_calls.size() == 2 && mis_calls[0].arguments.at("x").as_string() == "[ARGS]" &&
+              mis_calls[1].arguments.at("y").as_array().front().as_string() == "]" && trailing == "done",
+              "Chunked Mistral object and array payloads must preserve quoted delimiters and trailing text");
+
         // Phi & GLM native summaries + GLM clear_thinking / observation role.
         const auto phi_tok = make_family_tok("phi3", "", "",
             {"<pad>", "<|endoftext|>", "<|end|>", "<|system|>", "<|user|>", "<|assistant|>"});
