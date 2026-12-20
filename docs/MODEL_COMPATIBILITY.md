@@ -119,6 +119,8 @@ The Safetensors cases `qwen2_window`, `qwen3_window` and `qwen2_moe_window` test
 
 The `gemma3_window`, `olmo3_window` and `gpt_oss_window` cases cover periodic full attention in compact Safetensors configs. Counting from layer one, Gemma 3 uses full attention every `sliding_window_pattern` layers (default 6), OLMo 3 every fourth layer and GPT-OSS every second layer. The remaining layers use sliding attention. Explicit layer schedules take precedence. GPT-OSS runs on CUDA eager and Graph only.
 
+The `smollm3_nope` and `llama4_nope` cases omit the per-layer rotary mask and its interval. Both default to skipping rotary embeddings every fourth layer. With sliding attention enabled, SmolLM3 defaults to windowing only those layers. Llama 4 defaults to chunked attention on rotary layers and full attention elsewhere. The `llama4_mask` case verifies that explicit attention types can override this pattern independently of rotary embeddings.
+
 The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
 
 The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
@@ -127,10 +129,10 @@ The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection
 
 | Scale | Named cases | Runs |
 |---|---:|---:|
-| `tiny` | 38 | 150 |
+| `tiny` | 41 | 157 |
 | `realdim` | 5 | 17 |
 | `real_layout` | 6 | 12 |
-| **All** | **49** | **179** |
+| **All** | **52** | **186** |
 
 After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 

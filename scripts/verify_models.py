@@ -719,9 +719,11 @@ class CaseSpec:
 
 
 def _save_st_case(out_dir: Path, model: torch.nn.Module, extra_cfg: dict[str, Any] | None = None,
-                  st_dtype: torch.dtype = torch.float32) -> Path:
+                  st_dtype: torch.dtype = torch.float32, *, omit_cfg: tuple[str, ...] = ()) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = model.config.to_dict()
+    for key in omit_cfg:
+        cfg.pop(key, None)
     if extra_cfg:
         cfg.update(extra_cfg)
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -1541,6 +1543,28 @@ def build_llama4() -> dict[str, Any]:
     return {"model": model, "arch": "llama4", "tokens": [3, 9, 16, 22, 5, 12, 29, 7]}
 
 
+def build_nope_schedule(arch: str, explicit: bool = False) -> dict[str, Any]:
+    # Let Transformers expand the same compact configuration the loader sees.
+    cfg = dict(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=4,
+               num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+               pad_token_id=0, bos_token_id=1, eos_token_id=2, tie_word_embeddings=False,
+               rope_parameters={"rope_type": "default", "rope_theta": 500000.0})
+    if arch == "smollm3":
+        config = tf.SmolLM3Config(**cfg, use_sliding_window=True, sliding_window=3)
+        model = tf.SmolLM3ForCausalLM(config)
+    else:
+        layers = ["full_attention", "chunked_attention"] * 2 if explicit else None
+        config = tf.Llama4TextConfig(**cfg, intermediate_size_mlp=96, num_local_experts=4,
+                                     num_experts_per_tok=2, moe_layers=[1, 3], attention_chunk_size=4,
+                                     layer_types=layers, floor_scale=4)
+        model = tf.Llama4ForCausalLM(config)
+    init_deterministic_weights(model, seed=212)
+    omit = () if explicit else ("layer_types", "no_rope_layers", "no_rope_layer_interval",
+                                  "use_qk_norm", "attn_temperature_tuning")
+    return {"model": model, "arch": arch, "tokens": [3, 9, 16, 22, 5, 12, 29, 7, 11],
+            "st_saver": lambda path: _save_st_case(path, model, omit_cfg=omit)}
+
+
 def build_deepseek_v32() -> dict[str, Any]:
     H, L, nq, q_r, kv_r, nope, rdim, dv, inter, moe_i, E, K, V = 64, 2, 4, 32, 24, 16, 16, 16, 128, 32, 4, 2, 64
     cfg = tf.DeepseekV32Config(
@@ -2125,6 +2149,9 @@ def make_cases() -> list[CaseSpec]:
         # --- 2026 Wave B architectures (sinks, chunked attn, iRoPE, MoE biases/QuickGELU-GLU/input-scale) ---
         CaseSpec("gpt_oss", "tiny", ["st"], "F32", build_gpt_oss, cuda_backends),
         CaseSpec("mimo_v2_flash", "tiny", ["st"], "F32", build_mimo_v2_flash, cuda_backends),
+        CaseSpec("smollm3_nope", "tiny", ["st"], "F32", lambda: build_nope_schedule("smollm3"), std_backends),
+        CaseSpec("llama4_nope", "tiny", ["st"], "F32", lambda: build_nope_schedule("llama4"), cuda_backends),
+        CaseSpec("llama4_mask", "tiny", ["st"], "F32", lambda: build_nope_schedule("llama4", True), cuda_backends),
         CaseSpec("llama4", "tiny", ["st"], "F32", build_llama4, cuda_backends),
         # --- 2026 Wave C architectures (DSA Lightning Indexer + MLA) ---
         CaseSpec("deepseek_v32", "tiny", ["st"], "F32", build_deepseek_v32, cuda_backends),

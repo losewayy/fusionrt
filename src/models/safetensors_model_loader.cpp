@@ -272,7 +272,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto rope_number = [&](const char* key, float fallback) {
         return obj_number(rope_parameters, key, fallback);
     };
-    const int attn_chunk_size = get_int("attention_chunk_size", 0);
+    const bool llama4 = norm_arch == "llama4";
+    const bool smollm3 = norm_arch == "smollm3";
+    const int attn_chunk_size = get_int("attention_chunk_size", llama4 ? 8192 : 0);
     std::vector<std::string> layer_types;
     if (const auto* lt_val = lookup_value("layer_types"); lt_val && lt_val->is_array()) {
         for (const auto& elem : lt_val->as_array())
@@ -301,6 +303,32 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         return false;
     }
 
+    // Llama4TextConfig and SmolLM3Config use 0 for NoPE and 1 for RoPE.
+    // Both default to NoPE on every fourth layer, with different attention masks.
+    const auto* rope_mask = lookup_value("no_rope_layers");
+    if (rope_mask && !rope_mask->is_array())
+        throw std::runtime_error("Invalid Safetensors no_rope_layers");
+    if (llama4 && rope_mask && rope_mask->as_array().empty()) rope_mask = nullptr;
+    const int rope_interval = rope_mask ? 0 : get_int("no_rope_layer_interval", llama4 || smollm3 ? 4 : 0);
+    if (llama4 || smollm3) {
+        if (const auto* types = lookup_value("layer_types"); types &&
+            (!types->is_array() || types->as_array().size() != static_cast<size_t>(num_layers) ||
+             layer_types.size() != types->as_array().size()))
+            throw std::runtime_error("Expected one layer_types string per layer");
+        if (rope_mask && rope_mask->as_array().size() != static_cast<size_t>(num_layers))
+            throw std::runtime_error("Expected one no_rope_layers entry per layer");
+        if (!rope_mask && !rope_interval)
+            throw std::runtime_error("Invalid Safetensors no_rope_layer_interval");
+    }
+    const auto no_rope_at = [&](int layer) {
+        if (!rope_mask) return rope_interval > 0 && (layer + 1) % rope_interval == 0;
+        if (static_cast<size_t>(layer) >= rope_mask->as_array().size()) return false;
+        const auto& entry = rope_mask->as_array()[static_cast<size_t>(layer)];
+        if (entry.is_bool()) return !std::get<bool>(entry.val);
+        if (!entry.is_int()) throw std::runtime_error("Invalid Safetensors no_rope_layers entry");
+        return entry.as_int() == 0;
+    };
+
     // Transformers expands compact Qwen configs before constructing attention.
     // Use the same schedule for KV shape inference and execution. Qwen3-MoE
     // has no layer boundary. Defaults follow Qwen2Config, Qwen3Config and Qwen2MoeConfig.
@@ -320,7 +348,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     if (!qwen4_moe) {
         const auto* sw_val = lookup_value("sliding_window");
         if (!sw_val) sw_val = lookup_value("sliding_window_size");
-        const bool enabled = get_bool("use_sliding_window", !qwen_schedule || !layer_types.empty());
+        const bool enabled = get_bool("use_sliding_window", !smollm3 && (!qwen_schedule || !layer_types.empty()));
         if (sw_val && !sw_val->is_null()) {
             if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
                 throw std::runtime_error("Invalid Safetensors sliding_window");
@@ -337,6 +365,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto uses_window = [&](int layer) {
         if (layer < static_cast<int>(layer_types.size()))
             return layer_types[static_cast<size_t>(layer)] == "sliding_attention";
+        if (smollm3) return global_sliding_window > 0 && no_rope_at(layer);
         if (full_period) return global_sliding_window > 0 && (layer + 1) % full_period != 0;
         if (!infer_schedule) return global_sliding_window > 0;
         if (norm_arch == "qwen2moe") return layer < window_boundary && layer % 2 == 0;
@@ -1310,15 +1339,6 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
         model_type == "llama_interleaved";
     out.cfg.dense.rope_neox = !get_bool("rope_interleave", default_interleave);
-    std::vector<int> no_rope_layers;
-    if (const auto* nrl = lookup_value("no_rope_layers"); nrl && nrl->is_array()) {
-        for (const auto& elem : nrl->as_array())
-            if (elem.is_int()) no_rope_layers.push_back(static_cast<int>(elem.as_int()));
-    } else if (const int interval = get_int("no_rope_layer_interval", 0); interval > 0) {
-        no_rope_layers.resize(static_cast<size_t>(num_layers), 1);
-        for (int li = 0; li < num_layers; ++li)
-            if ((li + 1) % interval == 0) no_rope_layers[static_cast<size_t>(li)] = 0;
-    }
     out.cfg.dense.qk_norm = false;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
 
@@ -1345,8 +1365,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const int full_vhd = get_int("v_head_dim", hd);
     const int swa_vhd = get_int("swa_v_head_dim", full_vhd);
     const float attn_value_scale = get_flt("attention_value_scale", 1.0f);
-    const bool llama4_qk_norm = get_bool("use_qk_norm", false);
-    const bool llama4_irope = get_bool("attn_temperature_tuning", false);
+    const bool llama4_qk_norm = get_bool("use_qk_norm", llama4);
+    const bool llama4_irope = get_bool("attn_temperature_tuning", llama4);
     const float llama4_attn_scale = get_flt("attn_scale", 0.1f);
     const float llama4_floor_scale = get_flt("floor_scale", 8192.0f);
     float query_pre_attn_scale = 0.0f;
@@ -1514,9 +1534,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const bool layer_is_swa = uses_window(i);
         L.sliding_window = layer_is_swa ? global_sliding_window : 0;
         if (layer_is_swa && swa_rope_theta != out.cfg.dense.rope_theta) L.rope_theta = swa_rope_theta;
-        if (i < static_cast<int>(no_rope_layers.size()) && no_rope_layers[static_cast<size_t>(i)] == 0)
-            L.no_rope = true;
-        if (!L.no_rope && attn_chunk_size > 0 && L.sliding_window == 0)
+        L.no_rope = no_rope_at(i);
+        const bool chunked = llama4 && static_cast<size_t>(i) < layer_types.size()
+            ? layer_types[static_cast<size_t>(i)] == "chunked_attention" : !L.no_rope;
+        if (chunked && attn_chunk_size > 0 && L.sliding_window == 0)
             L.sliding_window = -attn_chunk_size;
         if (L.no_rope && llama4_irope) {
             L.irope_attn_scale = llama4_attn_scale;
