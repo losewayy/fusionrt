@@ -524,6 +524,7 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
         const auto moe_out = arena.alloc_tensor({1, K}, DType::F32);
         const auto ref = codec_reference_moe(gate, up, down, values, {route_ids.data<int32_t>(), 2},
                                              {route_weights.data<float>(), 2}, 1, 2);
+        std::vector<float> q8_resident;
         for (int resident : {2, 1}) {
             cuda_ops::moe_indexed_swiglu_gemv(dx.ptr<float>(), rid.ptr<int32_t>(), dg.ptr(), f.type,
                 du.ptr(), f.type, dd.ptr(), f.type, rw.ptr<float>(), moe_out.ptr<float>(),
@@ -552,8 +553,14 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
                     std::vector<float> cold(K);
                     CpuMoeWorkspace workspace;
                     cpu_moe_accumulate_layer(nullptr, workspace, gate, up, down, route_ids.data<int32_t>(),
-                        route_weights.data<float>(), resident, 0, 1, 2, values.data(), cold.data(), CpuMoeMode::Parallel);
+                        route_weights.data<float>(), resident, 0, 1, 2, values.data(), cold.data(), CpuMoeMode::ParallelQ8_1);
                     for (int i = 0; i < K; ++i) q8_mixed[i] += cold[i];
+                    // Compare placement directly, before the looser FP32 quantization check.
+                    // Without a Q8 CPU dot the cold path falls back to FP32.
+                    if (cpu_moe_basis_q8_dot(f.type) && !(codec_rel_l2(q8_mixed, q8_resident) < 1e-6))
+                        throw std::runtime_error(std::string(dtype_name(f.type)) + " Q8_1 resident/cold mismatch");
+                } else {
+                    q8_resident = q8_mixed;
                 }
                 const double rel = codec_rel_l2(q8_mixed, ref);
                 if (!(rel < 0.025))

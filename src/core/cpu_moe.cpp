@@ -979,8 +979,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     };
     if (!quantize_codecs || use_l2 || mapped) prepared = nullptr;
     const auto plane = [&](DType type, const CpuMoeRepackedMatrix CpuMoePreparedWeights::* member) {
-        // Native K repacks are laid out for the legacy Q8K dot.
-        const auto* p = prepared && !(match_q8_1 && native_small(type)) ? &(prepared->*member) : nullptr;
+        const auto* p = prepared && cpu_moe_can_repack(type, mode) ? &(prepared->*member) : nullptr;
         return p && p->use_packed(rows == 1) ? p : nullptr;
     };
     const auto* repacked_gate = plane(gate.desc.dtype, &CpuMoePreparedWeights::gate);

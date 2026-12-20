@@ -41,8 +41,16 @@ struct CpuMoePreparedWeights {
     CpuMoeRepackedMatrix gate, up, down;
 };
 
+// Native K repacks use one Q8K scale per 256 values. Indexed CUDA MoE
+// instead requires Q8_1 scales per 32 values, including its cold routes.
+inline bool cpu_moe_can_repack(DType type, CpuMoeMode mode) {
+    return mode == CpuMoeMode::ParallelQ8 ||
+        (mode == CpuMoeMode::ParallelQ8_1 && !visit_native_moe_q8_1(type, []<DType> { return true; }));
+}
+
 CpuMoeRepackedMatrix cpu_moe_prepare_weight(CpuWorkers& workers, const HostTensor& weights,
-                                           CpuMoeRepackPolicy policy = CpuMoeRepackPolicy::Always);
+                                           CpuMoeRepackPolicy policy = CpuMoeRepackPolicy::Always,
+                                           CpuMoeMode mode = CpuMoeMode::ParallelQ8);
 
 CpuMoeQ8SmallDot cpu_moe_repacked_small_dot(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);
 CpuMoeQ8Dot cpu_moe_repacked_q8_dot(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);

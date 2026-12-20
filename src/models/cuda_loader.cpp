@@ -524,10 +524,10 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     // materialize a second model-sized CPU image for cache-enabled GGUF.
     if (!readonly_cache && ctx.cpu_moe_q8() && resident < experts) {
         auto& workers = ctx.cpu_workers();
-        constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
-        CpuMoePreparedWeights weights{cpu_moe_prepare_weight(workers, layer.cpu_gate_up_w, policy),
-                                      cpu_moe_prepare_weight(workers, layer.cpu_up_w, policy),
-                                      cpu_moe_prepare_weight(workers, layer.cpu_down_w, policy)};
+        const auto prepare = [&](const HostTensor& w) {
+            return cpu_moe_prepare_weight(workers, w, CpuMoeRepackPolicy::IfFaster, CpuMoeMode::ParallelQ8_1);
+        };
+        CpuMoePreparedWeights weights{prepare(layer.cpu_gate_up_w), prepare(layer.cpu_up_w), prepare(layer.cpu_down_w)};
         const auto prepared = [](const CpuMoeRepackedMatrix& p) { return p.data || p.has_prefill_cost(); };
         if (prepared(weights.gate) || prepared(weights.up) || prepared(weights.down))
             layer.cpu_prepared_w = std::make_shared<CpuMoePreparedWeights>(std::move(weights));

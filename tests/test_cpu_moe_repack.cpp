@@ -53,6 +53,11 @@ void test_dots(CpuWorkers& workers, std::mt19937& rng, DType type, int cols) {
     auto weights = fixture({count, cols}, type, rng);
     const auto raw_stride = row_nbytes(type, cols);
     const auto packed = cpu_moe_prepare_weight(workers, weights);
+    const auto mixed = cpu_moe_prepare_weight(workers, weights, CpuMoeRepackPolicy::Always, CpuMoeMode::ParallelQ8_1);
+    if (type == DType::Q4_K)
+        require(!mixed.data && !mixed.has_prefill_cost(), "Q8_1 cannot use Q8K weights or their timing");
+    else
+        require(mixed.bytes == packed.bytes, "Q8_1-compatible repack lost");
     const auto k = cpu_moe_repacked_q8_dot(type);
     const auto small = cpu_moe_repacked_small_dot(type);
     if (!k && !small) {

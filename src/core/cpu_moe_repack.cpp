@@ -220,8 +220,10 @@ LayoutChoice choose_layout(CpuWorkers& workers, DType type, const uint8_t* raw, 
 }
 }  // namespace
 
-CpuMoeRepackedMatrix cpu_moe_prepare_weight(CpuWorkers& workers, const HostTensor& weights, CpuMoeRepackPolicy policy) {
+CpuMoeRepackedMatrix cpu_moe_prepare_weight(CpuWorkers& workers, const HostTensor& weights,
+                                           CpuMoeRepackPolicy policy, CpuMoeMode mode) {
     const auto type = weights.desc.dtype;
+    if (!cpu_moe_can_repack(type, mode)) return {};
     const auto meta_bytes = metadata_bytes(type);
     if (weights.desc.ndim == 0 || weights.bytes().empty() || !meta_bytes ||
         (!cpu_moe_repacked_small_dot(type) && !cpu_moe_repacked_q8_dot(type))) return {};
