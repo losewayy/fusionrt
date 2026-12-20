@@ -5,6 +5,7 @@
 #include "fusionrt/tokenizer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -28,6 +29,33 @@ void SamplingParams::validate() const {
     }
 }
 
+// Monotone buckets partition the work only. Keep the original double scores
+// and sort ties by id so that both softmax reductions run in their original order.
+static void sort_full_vocabulary(Sampler::Distribution& candidates, auto better) {
+    const size_t n = candidates.size();
+    // Aim for log2(n) entries per bucket, using O(n / log n) offsets.
+    const size_t buckets = n / std::bit_width(n);
+    const auto [first, last] = std::minmax_element(candidates.begin(), candidates.end(), better);
+    const double high = first->first, low = last->first;
+    if (buckets < 2 || high == low || !std::isfinite(high)) {
+        std::sort(candidates.begin(), candidates.end(), better);
+        return;
+    }
+    const double scale = static_cast<double>(buckets - 1) / (high - low);
+    const auto bucket = [&](double score) { return static_cast<size_t>((high - score) * scale); };
+    std::vector<size_t> ends(buckets);
+    for (const auto& entry : candidates) ++ends[bucket(entry.first)];
+    std::exclusive_scan(ends.begin(), ends.end(), ends.begin(), size_t{0});
+    Sampler::Distribution sorted(n);
+    for (const auto& entry : candidates) sorted[ends[bucket(entry.first)]++] = entry;
+    size_t start = 0;
+    for (size_t end : ends) {
+        std::sort(sorted.begin() + start, sorted.begin() + end, better);
+        start = end;
+    }
+    candidates.swap(sorted);
+}
+
 static Sampler::Distribution finalize_candidates(Sampler::Distribution candidates,
                                                  const SamplingParams& params, bool& draw_required) {
     if (candidates.empty()) throw std::invalid_argument("Sampling found no selectable logits");
@@ -38,7 +66,8 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
     if (params.top_k > 0) k = std::min(k, static_cast<size_t>(params.top_k));
     // Full-vocabulary sampling needs a total ordering. Avoid building and
     // draining a heap of the entire vocabulary for every sampled row.
-    if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
+    if (params.top_k == 0 && k > 1) sort_full_vocabulary(candidates, better);
+    else if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
     else std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), better);
     if (k == 1) return {{1.0, candidates.front().second}};
     draw_required = true;

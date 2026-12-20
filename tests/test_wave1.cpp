@@ -456,6 +456,40 @@ void test_http_response_pipe_budget() {
                   "Forced thinking close must replace only the bonus distribution");
         }
     }
+    {
+        // An explicit top-k covering the vocabulary uses the comparison sort.
+        // Its probabilities and seeded draws must also match unbounded top-p.
+        constexpr int vocab = 8193;
+        std::vector<float> scores(vocab);
+        const std::vector<int32_t> history{5, 9, 9, 37, 111, 250};
+        std::mt19937_64 gen(19), a(42), b(42);
+        SamplingParams p;
+        p.temperature = .7f;
+        p.repeat_penalty = 1.13f;
+        p.presence_penalty = .5f;
+        p.prompt_tokens = 2;
+        for (int trial = 0; trial < 6; ++trial) {
+            for (auto& score : scores) score = (static_cast<int>(gen() % 1024) - 512) / 64.f;
+            scores[0] = -0.f;
+            scores[1] = 0.f;
+            scores[2] = std::numeric_limits<float>::quiet_NaN();
+            scores[3] = -std::numeric_limits<float>::infinity();
+            if (trial == 3) scores[4] = std::numeric_limits<float>::infinity();
+            if (trial == 4) scores[6] = std::numeric_limits<float>::lowest();
+            if (trial == 5) std::fill(scores.begin(), scores.end(), 1.f);
+            p.top_k = 0;
+            p.top_p = trial == 1 ? .95f : 1.f;
+            p.min_p = trial == 2 ? .05f : 0.f;
+            auto reference = p;
+            reference.top_k = vocab;
+            require(Sampler::distribution(scores.data(), vocab, history, p) ==
+                    Sampler::distribution(scores.data(), vocab, history, reference),
+                    "Full vocabulary sampling changed probability or tie order");
+            require(Sampler::sample(scores.data(), vocab, history, p, a) ==
+                    Sampler::sample(scores.data(), vocab, history, reference, b) && a == b,
+                    "Full vocabulary sampling changed the draw or RNG state");
+        }
+    }
     // Verify lossless Block Verification (Sun et al., ICLR 2025) preserves the exact
     // target joint distribution and strictly improves expected acceptance length.
     {
