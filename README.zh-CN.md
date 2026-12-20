@@ -40,6 +40,8 @@ ctest --test-dir build --output-on-failure
 
 把 [webui 资源](webui/README.md#dashboard-without-the-launcher) 放在可执行文件同目录后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
 
+CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，首问需等待加载。空闲时可用 `--idle-sleep SEC` 休眠并保留权重，或用 `--idle-unload SEC` 卸载权重。两项默认关闭，都从队列进入空闲时开始计时。查看 `GET /health` 的 `lifecycle` 可区分未加载（`unloaded`）、就绪（`ready`）和休眠（`sleeping`）。
+
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 
 使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。

@@ -57,6 +57,22 @@ Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler
 | `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用。`serve` 未显式传 `--host-kv-mb` 时按空闲内存自适应：扣除 CPU 常驻权重与安全余量 `max(4 GiB, 15% 总内存)` 后，取剩余的一半（上限 12 GiB）作主机缓存，按 75%/25% 分给 KV 溢出与递归状态检查点；锁页内存不超过可用内存的 25%，超出部分回落为可分页内存。显式 `--host-kv-mb` 优先级最高，完全绕过自适应 |
 | `--gdn-state-dtype` | `fp32` | GDN 递归状态存储精度：`fp32`、`bf16` | 仅 CUDA。`bf16` 把递归状态显存砍半（多槽并发收益翻倍）；内部递推仍严格 FP32 累加，仅写回时单次 RNE 舍入。BF16 状态下预填走逐 token 通用路径（chunked 快路径与 r1 寄存器路径自动禁用），与 `--block-diffusion` 互斥。长程数值质量建议先用 `kernprobe quality-diff` 对拍后再启用 |
 
+#### 按需加载和空闲释放（CUDA serve）
+
+```sh
+fusionrt serve --model ./model.gguf --lazy --idle-sleep 60 --idle-unload 300
+```
+
+`--lazy` 启动时读取模型元数据，首个通过输入解析的推理请求触发权重加载。查询 `GET /health`、发送无效 JSON 或空消息列表都不会唤醒模型。实际可用上下文长度取决于加载后的内存分配，超长请求仍可能触发加载。
+
+示例中，队列连续空闲 60 秒后休眠，空闲满 300 秒后卸载。两个计时器可单独使用，默认均为 0（关闭）。如果卸载时间早于或等于休眠时间，服务直接卸载。正在生成的请求不受空闲计时器限制。
+
+| `GET /health` 中的 `lifecycle` | `loaded` | `sleeping` | 下次推理 |
+|---|---|---|---|
+| `unloaded` | false | false | 加载权重 |
+| `sleeping` | true | true | 唤醒已加载的模型 |
+| `ready` | true | false | 使用当前模型 |
+
 #### 跨进程复用文本前缀（CUDA）
 
 为 `serve` 或 `run` 指定 `--kv-cache-dir`，下次启动时指向同一目录。示例使用本机私有目录。

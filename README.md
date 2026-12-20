@@ -40,6 +40,8 @@ See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for speculative decoding (`--dflash2`
 
 If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed alongside the binary, `/dashboard` serves a live request view on the same port. `GET /health` reports warmup progress, memory placement, and reasoning controls; `GET /v1/telemetry/stream` streams active request metrics.
 
+CUDA `serve --lazy` defers loading weights until the first inference request passes input validation. That request pays the load cost. To release resources between requests, set `--idle-sleep SEC` to keep weights loaded or `--idle-unload SEC` to unload them. Both timers start when the queue becomes idle and default to off. Check `lifecycle` in `GET /health` for `unloaded`, `ready`, or `sleeping`.
+
 On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes across restarts. Allow idle unload to finish before stopping the server. Resend the full history after restart and check `disk_prefix.hits` and `disk_prefix.restored_tokens` in `GET /health`. In-memory reuse also contributes to the request log’s `cached_tokens`.
 
 For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
