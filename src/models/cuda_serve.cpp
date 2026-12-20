@@ -67,11 +67,12 @@ struct ServeTurn : GenerationBatchItem {
         return !greedy() && !json_active() && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
                p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax;
     }
-    bool json_gpu_topk() const {
+    bool can_use_json_gpu_topk() const {
         const auto& p = options.sampling;
-        return json_active() && p.repeat_penalty == 1.0f &&
+        return options.json_constraint && p.repeat_penalty == 1.0f &&
                (p.temperature <= 0.0f || (p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax));
     }
+    bool json_gpu_topk() const { return !in_thought && can_use_json_gpu_topk(); }
     int32_t sample_cpu(float* row, int vocab) {
         if (json_active())
             options.json_constraint->mask({row, static_cast<size_t>(vocab)}, grammar, max_new_tokens - stats.generated_tokens);
@@ -193,7 +194,9 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             turn.slot = sessions_->try_lease(stats.prompt_tokens + turn.max_new_tokens,
                 turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images);
             if (!turn.slot) return Progress::waiting;
-            if ((turn.gpu_topk() || turn.json_gpu_topk()) && opts.sampling.presence_penalty != 0.0f) {
+            // JSON can switch to GPU Top-K after a CPU-sampled thought.
+            // Track presence from the first token, before the grammar activates.
+            if ((turn.gpu_topk() || turn.can_use_json_gpu_topk()) && opts.sampling.presence_penalty != 0.0f) {
                 turn.presence_mask.init(ctx, cfg_.vocab_size, turn.tokens, opts.sampling.prompt_tokens);
             }
             sessions_->adjust_elasticity(ctx);

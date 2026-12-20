@@ -877,6 +877,38 @@ void test_cuda_session_slots() {
                 throw std::runtime_error("Natural </think> before budget must preserve baseline tokens");
             }
         }
+        // At zero temperature the thought uses the CPU sampler, but JSON may
+        // switch to GPU Top-K. Its presence history must include both phases.
+        {
+            auto json_cfg = dense_cfg;
+            json_cfg.vocab_size = 260;
+            FusionModel json_model(json_cfg);
+            json_model.init_synthetic(ctx, 131);
+            BpeTokenizer tokenizer;
+            tokenizer.init_byte_fallback(json_cfg.vocab_size);
+            JsonConstraint array(tokenizer, json_cfg.vocab_size, JsonRoot::array);
+            GenerationOptions opts;
+            opts.open_thought = true;
+            opts.thinking_budget = 3;
+            opts.think_close_id = 259;
+            opts.json_constraint = &array;
+            opts.sampling.presence_penalty = -2.f;
+            const auto run = [&](bool cpu) {
+                // A zero repetition window leaves scores unchanged while
+                // a non-unit penalty forces full-vocabulary host sampling.
+                opts.sampling.repeat_last_n = 0;
+                opts.sampling.repeat_penalty = cpu ? 1.1f : 1.f;
+                GenerationStats stats;
+                std::vector<int32_t> ids;
+                opts.on_token = [&](int32_t id) { ids.push_back(id); return true; };
+                auto step = json_model.serve_cuda_steps(ctx, prompt, 24, false, stats, opts);
+                while (step() != GenerationProgress::done) {}
+                return ids;
+            };
+            const auto ref = run(true);
+            if (ref.size() <= 4 || ref[3] != opts.think_close_id || run(false) != ref)
+                throw std::runtime_error("CUDA JSON presence history lost across thought boundary");
+        }
         // serve_cuda_steps scalar & fused batch thinking budget.
         {
             GenerationStats s1, s2;
