@@ -73,6 +73,12 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 * 复用取决于权重指纹、运行参数、实际 token 前缀与可用检查点。GGUF 的外部 PLE 表也参与识别。镜像校验失败时回退到重新计算。包含图片的会话不写出。投机草稿的工作窗口可能需要重新积累。
 * 快照含输入 token 和模型状态。只使用可信、访问受限的本地目录。更换同路径权重后建议清空对应缓存，文件指纹仅抽样读取。不要把快照放进仓库或与其他用户共享。
 
+#### 请求级前缀复用
+
+`/v1/completions` 的 `usage.prompt_tokens_details.cached_tokens` 表示本次请求的复用量，已包含在 `prompt_tokens` 中。流式请求同时设置 `"stream":true` 和 `"stream_options":{"include_usage":true}`，在结束原因之后、`[DONE]` 之前读取 `choices: []` 的用量事件。默认流不发送该事件。
+
+Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非投机聊天可在系统提示内已有的预填批次边界保存一个共享检查点，短系统提示可能没有这样的边界。投机回滚会覆盖共享检查点。各槽仍保留自己的检查点，相同文本在 CUDA 和 Vulkan 上的复用量可能不同。
+
 ### 3. MoE 混合推理调度
 
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
@@ -99,6 +105,8 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 | `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` / `--mtp-model` |
 | `--draft-model GGUF` / `--spec-ngram K` / `--spec-corpus PATH` | 关闭 | 外挂小模型草稿投机 / SAM 后缀匹配投机（可挂载静态语料目录） | 适用于无原生 MTP 的模型，`--spec-corpus` 默认配 `--spec-ngram 7` |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
+
+Clover 预览版默认使用自回归解码。CUDA `run` 或 `serve` 加 `--block-diffusion` 后，模型先补全整块，再按顺序输出。请为最后一块留足上下文。此模式要求 FP32 GDN 状态，不复用请求前缀，不支持 JSON 语法约束和显式思考预算。可在 `GET /health` 确认 `block_diffusion`。使用 `run` 时，`diffusion_rounds` 是预览次数，`diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms` 已计入 `decode_ms`，无需重复相加。
 
 CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。`serve` 可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。`run --image` 不支持 DFlash 2。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在带图请求中仍会停用。
 

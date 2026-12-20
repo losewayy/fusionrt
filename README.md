@@ -42,6 +42,10 @@ If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed
 
 On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes across restarts. Allow idle unload to finish before stopping the server. Resend the full history after restart and check `disk_prefix.hits` and `disk_prefix.restored_tokens` in `GET /health`. In-memory reuse also contributes to the request log’s `cached_tokens`.
 
+For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
+
+Clover preview GGUF uses autoregressive decoding by default. Add `--block-diffusion` to CUDA `run` or `serve` for block decoding. The CLI reports `diffusion_preview_ms`, `diffusion_sampling_ms` and `diffusion_replay_ms` separately. Keep the decoding mode and sampling settings fixed when comparing timings.
+
 ## Benchmarks
 
 Measured on a single RTX 5070 Ti Laptop GPU (12 GB, 140 W performance profile, hybrid display mode), Ryzen 9 8945HX, 32 GB DDR5-5600, Windows 11, driver `621.47`. All runs are single-process with zero prefix cache reuse against `llama.cpp` (`b13467`), `Basalt` (`v0.9.0`), and `Strata` (`0.1.84` / `v0.2.34`).

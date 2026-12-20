@@ -42,6 +42,10 @@ ctest --test-dir build --output-on-failure
 
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 
+使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
+
+Clover 预览版 GGUF 默认走自回归解码。CUDA 的 `run` 或 `serve` 加 `--block-diffusion` 可启用块扩散。命令行分别报告预览、采样和回放耗时 `diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms`。比较耗时前请确认解码模式和采样参数相同。
+
 ## 实测数据
 
 测试环境为 RTX 5070 Ti Laptop 12 GB（140 W 性能档、混合输出模式）、Ryzen 9 8945HX、32 GB DDR5-5600、Windows 11、驱动 `621.47`。全部结果均为单进程独占、零前缀复用，对比 `llama.cpp`（`b13467`）、`Basalt`（`v0.9.0`）与 `Strata`（`0.1.84` / `v0.2.34`）。
