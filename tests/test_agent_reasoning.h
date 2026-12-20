@@ -521,6 +521,57 @@ inline void test_native_reasoning() {
         RecipientFilter direct(true);
         check(!direct.visible(" to=user") && !direct.visible("<|message|>") && direct.visible("ok") &&
               RecipientFilter(false).visible("raw"), "Direct answer and raw text remain visible");
+        {
+            const auto atem = make_tok("custom", "",
+                "{{ '<|start|>assistant to=self<|message|><|eom|><|eot|><atem:function_calls>' }}", {});
+            auto request = parse(R"({"messages":[{"role":"user","content":"weather"}],
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object",
+                "properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]})");
+            const auto prompt = render_prompt(request, atem);
+            check(prompt.tool_syntax == ToolSyntax::atem, "Recipient template advertises ATEM");
+            const std::string payload = R"(<atem:function_calls>
+<atem:invoke name="lookup">
+<atem:parameter name="city">Paris</atem:parameter>
+<atem:parameter name="days">2</atem:parameter>
+</atem:invoke>
+</atem:function_calls>)";
+            std::string public_text;
+            std::vector<ToolCall> calls;
+            auto send = [&](std::string_view name, std::string_view body) {
+                ToolParser parser(request, prompt, [&](auto t) { public_text += t; },
+                                  [&](ToolCall c) { calls.push_back(std::move(c)); });
+                RecipientFilter filter(true, &parser);
+                filter.visible(" to=");
+                filter.visible(name);
+                filter.visible("<|message|>");
+                for (char c : body) {
+                    std::string_view piece(&c, 1);
+                    if (filter.visible(piece)) parser.push(piece);
+                }
+                filter.end_message();
+                parser.finish();
+            };
+            send("self", payload);
+            send("unknown", payload);
+            send("lookup", payload.substr(0, payload.size() - 1));
+            send("lookup", payload + "extra");
+            send("lookup", std::string(payload).replace(payload.find("days"), 4, "city"));
+            send("lookup", std::string(payload).replace(payload.find(">2<"), 3, ">bad<"));
+            send("lookup", std::string(payload).replace(payload.find("lookup"), 6, "other"));
+            send("user", payload);
+            check(calls.empty() && public_text == payload, "Only complete addressed invocations become calls");
+            send("lookup", payload);
+            check(calls.size() == 1 && calls.front().name == "lookup" &&
+                  calls.front().arguments.at("city").as_string() == "Paris" &&
+                  calls.front().arguments.at("days").as_int() == 2, "ATEM parses typed parameters");
+            request.choice = Choice::named;
+            request.tool_name = "other";
+            send("lookup", payload);
+            check(calls.size() == 1, "Named tool choice does not redirect ATEM calls");
+            request.choice = Choice::none;
+            send("lookup", payload);
+            check(calls.size() == 1, "Disabled tools stay disabled for ATEM");
+        }
         const auto har_tok = make_tok("gptoss", "", "", {"<|start|>", "<|message|>", "<|channel|>", "<|end|>", "<|return|>"});
         check(har_tok.chat_format() == ChatFormat::harmony &&
               reasoning_capabilities(har_tok).at("efforts").dump(0) == R"(["low","medium","high"])",

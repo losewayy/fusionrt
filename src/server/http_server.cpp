@@ -285,9 +285,9 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const std::atomic_bool& faulted, Completion& completion,
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
-                       const agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
+                       agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
                        StallWatchdog* watchdog = nullptr) {
-    agent::RecipientFilter recipients(parser && tokenizer.recipient_template());
+    agent::RecipientFilter recipients(parser && tokenizer.recipient_template(), parser);
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     bool connected = true;
@@ -334,6 +334,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
         turn.token(completion.stats, backend.resident_experts ? backend.resident_experts() : -1);
         if (watchdog) watchdog->beat("decode", static_cast<int64_t>(completion.stats.generated_tokens));
         if (tokenizer.is_end_of_generation(id)) {
+            recipients.end_message();
             completion.finish = agent::Finish::stop;
             return false;
         }
@@ -359,6 +360,10 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             }
         }
         if (!recipients.visible(piece)) {
+            if (parser && parser->single_call_complete()) {
+                completion.finish = agent::Finish::stop;
+                return false;
+            }
             if (recipients.in_self() && piece != "<|message|>") ++completion.reasoning_tokens;
             maybe_keepalive();
             return connected && !cancelled.load(std::memory_order_relaxed);

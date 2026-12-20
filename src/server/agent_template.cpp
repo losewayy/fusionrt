@@ -184,6 +184,15 @@ std::optional<JsonValue> coerce(std::string raw, const JsonValue& schema) {
     return {};
 }
 
+const JsonValue& parameter_schema(const ToolDef& tool, const std::string& name) {
+    const auto& properties = field(tool.parameters, "properties");
+    if (properties.is_object()) {
+        const auto it = properties.as_object().find(name);
+        if (it != properties.as_object().end()) return it->second;
+    }
+    return field(tool.parameters, "additionalProperties");
+}
+
 std::string pin_billing_header(std::string text) {
     const auto hdr = text.find("x-anthropic-billing-header:");
     if (hdr == std::string::npos) return text;
@@ -743,7 +752,9 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     const bool mistral = format == ChatFormat::mistral;
     const auto tmpl = tokenizer.chat_template();
     const bool forced_tool = req.choice == Choice::required || req.choice == Choice::named;
-    if (gemma && tokenizer.token_id("<|tool_call>") >= 0 && tokenizer.token_id("<tool_call|>") >= 0) {
+    if (format == ChatFormat::jinja && tokenizer.recipient_template() && tmpl.find("<atem:function_calls>") != tmpl.npos) {
+        prompt.tool_syntax = ToolSyntax::atem;
+    } else if (gemma && tokenizer.token_id("<|tool_call>") >= 0 && tokenizer.token_id("<tool_call|>") >= 0) {
         prompt.tool_syntax = ToolSyntax::gemma4;
     } else if (deepseek && (tmpl.find(ds_calls_open) != tmpl.npos || tokenizer.token_id(ds_calls_open) >= 0)) {
         prompt.tool_syntax = ToolSyntax::deepseek;
@@ -757,7 +768,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         prompt.tool_syntax = ToolSyntax::tagged_json;
     }
     auto append_forced_tool_prefix = [&]() {
-        if (!forced_tool) return;
+        if (!forced_tool || prompt.tool_syntax == ToolSyntax::atem) return;
         if (prompt.tool_syntax == ToolSyntax::gemma4) {
             prompt.call_prefix = std::string(gemma_call_open) + "call:";
             if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "{";
@@ -1077,11 +1088,27 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     return prompt;
 }
 
+RecipientFilter::RecipientFilter(bool enabled, ToolParser* parser)
+    : state_(enabled ? State::header : State::plain) {
+    if (!enabled || !parser || parser->syntax_ != ToolSyntax::atem || parser->request_.choice == Choice::none) return;
+    parser_ = parser;
+    for (const auto& tool : parser->request_.tools)
+        header_limit_ = std::max(header_limit_, std::string_view("assistant to=").size() + tool.name.size());
+}
+
+void RecipientFilter::end_message() {
+    if (state_ == State::plain) return;
+    if (state_ == State::tool) parser_->emit_atem(*tool_, body_);
+    body_.clear();
+    state_ = State::hidden;
+}
+
 bool RecipientFilter::visible(std::string_view piece) {
     if (state_ == State::plain) return true;
     if (piece == "<|eom|>" || piece == "<|eot|>") {
-        state_ = State::hidden;
+        end_message();
     } else if (piece == "<|start|>" && state_ != State::self) {
+        body_.clear();
         header_.clear();
         state_ = State::header;
     } else if (state_ == State::header) {
@@ -1090,10 +1117,23 @@ bool RecipientFilter::visible(std::string_view piece) {
             if (recipient.starts_with("assistant")) recipient.remove_prefix(sizeof("assistant") - 1);
             if (recipient == " to=user" || recipient == " to=commentary") state_ = State::visible;
             else if (recipient == " to=self") state_ = State::self;
-            else state_ = State::hidden;
-        } else if (header_.size() + piece.size() <= std::string_view("assistant to=commentary").size()) {
+            else {
+                state_ = State::hidden;
+                if (parser_ && recipient.starts_with(" to=")) {
+                    recipient.remove_prefix(std::string_view(" to=").size());
+                    const auto& req = parser_->request_;
+                    const auto it = std::ranges::find(req.tools, recipient, &ToolDef::name);
+                    if (it != req.tools.end() && (req.choice != Choice::named || req.tool_name == recipient)) {
+                        tool_ = &*it;
+                        state_ = State::tool;
+                    }
+                }
+            }
+        } else if (header_.size() + piece.size() <= header_limit_) {
             header_ += piece;
         } else state_ = State::hidden;
+    } else if (state_ == State::tool) {
+        body_ += piece;
     } else return state_ == State::visible;
     return false;
 }
@@ -1105,7 +1145,46 @@ ToolParser::ToolParser(const AgentRequest& request, const AgentPrompt& prompt, T
     push(prompt.call_prefix);
 }
 
+// The template emits one invocation per addressed message. Validate the whole
+// envelope before publishing anything, including the match to the recipient.
+void ToolParser::emit_atem(const ToolDef& tool, std::string_view raw) {
+    if (single_call_complete_) return;
+    for (const auto& stop : request_.generation.stops)
+        if (!stop.empty() && raw.find(stop) != raw.npos) return;
+    const auto take = [&](std::string_view tag) {
+        skip_space(raw);
+        if (!raw.starts_with(tag)) return false;
+        raw.remove_prefix(tag.size());
+        return true;
+    };
+    const auto attribute = [&]() -> std::string {
+        const auto end = raw.find("\">");
+        if (!end || end == raw.npos || raw.substr(0, end).find_first_of("\"<>\r\n") != raw.npos) return {};
+        auto value = xml_value(raw.substr(0, end), false);
+        raw.remove_prefix(end + 2);
+        return value;
+    };
+    if (!take("<atem:function_calls>") || !take("<atem:invoke name=\"") || attribute() != tool.name) return;
+    ToolCall call;
+    call.name = tool.name;
+    constexpr std::string_view close = "</atem:parameter>";
+    while (take("<atem:parameter name=\"")) {
+        auto key = attribute();
+        const auto end = raw.find(close);
+        if (key.empty() || end == raw.npos) return;
+        const auto body = raw.substr(0, end);
+        if (body.find("<atem:") != body.npos || body.find("</atem:") != body.npos) return;
+        auto value = coerce(std::string(body), parameter_schema(tool, key));
+        if (!value || !call.arguments.emplace(std::move(key), std::move(*value)).second) return;
+        raw.remove_prefix(end + close.size());
+    }
+    if (!take("</atem:invoke>") || !take("</atem:function_calls>") || !trim(raw).empty()) return;
+    call_(std::move(call));
+    single_call_complete_ = !request_.parallel_tool_calls;
+}
+
 void ToolParser::push(std::string_view chunk) {
+    if (syntax_ == ToolSyntax::atem) return emit_text(chunk);
     pending_ += chunk;
     drain(false);
 }
@@ -1266,7 +1345,6 @@ bool ToolParser::emit_call(std::string_view raw) {
         call.name = tool->name;
         skip_space(raw);
         const auto& properties = field(tool->parameters, "properties");
-        const auto& additional = field(tool->parameters, "additionalProperties");
         if (raw.starts_with(arguments_open)) {
             raw.remove_prefix(arguments_open.size());
             const auto arg_end = raw.find(arguments_close);
@@ -1281,12 +1359,8 @@ bool ToolParser::emit_call(std::string_view raw) {
                 const auto key = read_tag(raw, parameter_open);
                 const auto end = find_parameter_close(raw);
                 if (!key || end == raw.npos) return false;
-                const JsonValue* schema = &additional;
-                if (properties.is_object()) {
-                    const auto it = properties.as_object().find(std::string(*key));
-                    if (it != properties.as_object().end()) schema = &it->second;
-                }
-                auto value = coerce(xml_value(raw.substr(0, end), reasoning_template_ == ReasoningTemplate::qwen4), *schema);
+                auto value = coerce(xml_value(raw.substr(0, end), reasoning_template_ == ReasoningTemplate::qwen4),
+                                    parameter_schema(*tool, std::string(*key)));
                 if (!value || !call.arguments.emplace(*key, std::move(*value)).second) return false;
                 raw.remove_prefix(end + parameter_close.size());
                 skip_space(raw);

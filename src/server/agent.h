@@ -75,7 +75,7 @@ struct AgentRequest {
     bool parallel_tool_calls = true;
 };
 
-enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral };
+enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral, atem };
 
 inline const char* tool_syntax_name(ToolSyntax s) {
     switch (s) {
@@ -84,6 +84,7 @@ inline const char* tool_syntax_name(ToolSyntax s) {
         case ToolSyntax::llama_json: return "llama_json";
         case ToolSyntax::gemma4: return "gemma4";
         case ToolSyntax::deepseek: return "deepseek";
+        case ToolSyntax::atem: return "atem";
         case ToolSyntax::mistral: return "mistral";
     }
     return "tagged_json";
@@ -91,16 +92,21 @@ inline const char* tool_syntax_name(ToolSyntax s) {
 
 // Inspect decoded tokens before UTF-8 buffering, stop matching or removal of special tokens.
 // The template prefills the first assistant role. Only a complete public header opens output.
+class ToolParser;
 class RecipientFilter {
 public:
-    explicit RecipientFilter(bool enabled) : state_(enabled ? State::header : State::plain) {}
+    explicit RecipientFilter(bool enabled, ToolParser* parser = nullptr);
+    void end_message();
     bool visible(std::string_view piece);
     bool in_self() const { return state_ == State::self; }
 
 private:
-    enum class State { plain, header, self, hidden, visible };
+    enum class State { plain, header, self, hidden, visible, tool };
     State state_;
-    std::string header_;
+    std::string header_, body_;
+    size_t header_limit_ = std::string_view("assistant to=commentary").size();
+    ToolParser* parser_ = nullptr;
+    const ToolDef* tool_ = nullptr;
 };
 
 struct AgentPrompt {
@@ -155,6 +161,8 @@ public:
 private:
     enum class Mode { text, thought, tagged, json, json_array, gemma4_call, deepseek_call, mistral_call };
     void emit_text(std::string_view text);
+    friend class RecipientFilter;
+    void emit_atem(const ToolDef& tool, std::string_view body);
     bool emit_call(std::string_view payload);
     void consume(size_t bytes);
     void drain(bool final);
