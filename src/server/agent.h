@@ -71,6 +71,7 @@ struct AgentRequest {
     Choice choice = Choice::automatic;
     std::string tool_name;
     GenerationParams generation;
+    bool parallel_tool_calls = true;
 };
 
 enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral };
@@ -132,6 +133,7 @@ public:
     ToolParser(const AgentRequest& request, const AgentPrompt& prompt, TextSink text, CallSink call, TextSink thought = {});
     void push(std::string_view chunk);
     void finish();
+    bool single_call_complete() const { return single_call_complete_; }
     bool truncated_call() const { return truncated_call_; }
     bool in_thought() const { return mode_ == Mode::thought; }
 
@@ -156,6 +158,7 @@ private:
     ReasoningTemplate reasoning_template_;
     bool quoted_ = false, escape_ = false;
     bool saw_text_ = false, truncated_call_ = false;
+    bool single_call_complete_ = false;
     bool at_line_start_ = true, in_code_fence_ = false;
     int fence_ticks_ = 0, line_indent_ = 0;
 };

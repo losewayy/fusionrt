@@ -39,7 +39,7 @@ public:
     Fixture(int slots, std::map<std::string, Script> scripts, bool legacy = false, bool fused = false)
         : scripts_(std::move(scripts)) {
         tokenizer_.init_byte_fallback();
-        cfg_.dense.max_seq_len = 512;
+        cfg_.dense.max_seq_len = 1024; // Byte tokenizer includes the full tool template.
         cfg_.vocab_size = tokenizer_.vocab_size();
         backend_.backend_name = "mock";
         backend_.max_context = cfg_.dense.max_seq_len;
@@ -324,6 +324,40 @@ void test_telemetry() {
     check(read(feed, "\"phase\":\"failed\"").find("\"phase\":\"failed\"") != std::string::npos,
           "Failure not reflected in telemetry");
     fixture.finish(1); // Shutdown must interrupt the still-connected SSE client.
+}
+
+void test_single_tool_request() {
+    const std::string first = R"(<tool_call>{"name":"alpha","arguments":{}}</tool_call>)";
+    Fixture fixture(1, {{"TWO-CALLS", {first + R"(<tool_call>{"name":"beta","arguments":{}}</tool_call>)"}}});
+    const auto post = [&](std::string_view route, std::string body) {
+        auto sock = fixture.send_request(route, std::move(body));
+        return read(sock);
+    };
+    const std::string chat = R"({"messages":[{"role":"user","content":"TWO-CALLS"}],"max_tokens":128,)"
+                             R"("tools":[{"type":"function","function":{"name":"alpha"}},{"type":"function","function":{"name":"beta"}}])";
+    const auto both = post(chat_route, chat + "}");
+    check(both.find(R"("name":"alpha")") != std::string::npos && both.find(R"("name":"beta")") != std::string::npos,
+          "Default parallel tool calls missing: " + both);
+    const auto one = post(chat_route, chat + R"(,"parallel_tool_calls":false})");
+    check(one.find(R"("name":"alpha")") != std::string::npos && one.find(R"("name":"beta")") == std::string::npos &&
+          one.find(R"("finish_reason":"tool_calls")") != std::string::npos,
+          "Chat must stop on the first call: " + one);
+    const auto json = JsonValue::parse(one.substr(one.find("\r\n\r\n") + 4));
+    check(json.as_object().at("usage").as_object().at("completion_tokens").as_int() == static_cast<int64_t>(first.size()),
+          "Stop the backend at the first closing tag");
+    check(post(chat_route, chat + R"(,"parallel_tool_calls":"false"})").starts_with("HTTP/1.1 400"),
+          "A string is not a parallel tool flag");
+    const auto responses = post("/v1/responses",
+        R"({"input":"TWO-CALLS","max_output_tokens":128,"parallel_tool_calls":false,"stream":true,)"
+        R"("tools":[{"type":"function","name":"alpha"},{"type":"function","name":"beta"}]})");
+    check(responses.find("response.completed") != std::string::npos && responses.find(R"("name":"alpha")") != std::string::npos &&
+          responses.find(R"("name":"beta")") == std::string::npos, "Responses SSE leaked a second call: " + responses);
+    const auto messages = post("/v1/messages",
+        R"({"messages":[{"role":"user","content":"TWO-CALLS"}],"max_tokens":128,"stream":true,)"
+        R"("tool_choice":{"type":"auto","disable_parallel_tool_use":true},"tools":[{"name":"alpha"},{"name":"beta"}]})");
+    check(messages.find("message_stop") != std::string::npos && messages.find(R"("name":"alpha")") != std::string::npos &&
+          messages.find(R"("name":"beta")") == std::string::npos, "Messages SSE leaked a second call: " + messages);
+    fixture.finish(1);
 }
 
 void test_interleaving() {
@@ -804,6 +838,7 @@ int main() {
         [[maybe_unused]] SocketRuntime sockets;
         test_telemetry();
         test_stall_watchdog();
+        test_single_tool_request();
         test_interleaving();
         test_grammar_stop();
         test_capacity_wait();

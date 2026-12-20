@@ -1074,6 +1074,12 @@ void ToolParser::emit_text(std::string_view text) {
 
 bool ToolParser::emit_call(std::string_view raw) {
     if (request_.choice == Choice::none || request_.tools.empty()) return false;
+    // One parsed payload can contain several calls (e.g. a Mistral array).
+    const auto publish = [&](ToolCall call) {
+        if (single_call_complete_) return;
+        call_(std::move(call));
+        single_call_complete_ = !request_.parallel_tool_calls;
+    };
     ToolCall call;
     const auto find_tool = [&](std::string_view name) -> const ToolDef* {
         if (request_.choice == Choice::named) {
@@ -1114,7 +1120,7 @@ bool ToolParser::emit_call(std::string_view raw) {
         if (!parsed || !parsed->is_object() || !args_sv.empty()) return false;
         call.name = tool->name;
         call.arguments = std::move(std::get<JsonObject>(parsed->val));
-        call_(std::move(call));
+        publish(std::move(call));
         return true;
     }
     if (syntax_ == ToolSyntax::deepseek && raw.find(ds_call_open) != raw.npos) {
@@ -1145,7 +1151,7 @@ bool ToolParser::emit_call(std::string_view raw) {
             ToolCall c;
             c.name = tool->name;
             c.arguments = std::move(std::get<JsonObject>(parsed->val));
-            call_(std::move(c));
+            publish(std::move(c));
             any = true;
         }
         return any;
@@ -1170,7 +1176,7 @@ bool ToolParser::emit_call(std::string_view raw) {
                 ToolCall c;
                 c.name = tool->name;
                 c.arguments = std::move(std::get<JsonObject>(args.val));
-                call_(std::move(c));
+                publish(std::move(c));
                 any = true;
             }
             return any;
@@ -1184,7 +1190,7 @@ bool ToolParser::emit_call(std::string_view raw) {
             if (!parsed || !parsed->is_object()) return false;
             call.name = tool->name;
             call.arguments = std::move(std::get<JsonObject>(parsed->val));
-            call_(std::move(call));
+            publish(std::move(call));
             return true;
         }
     }
@@ -1256,7 +1262,7 @@ bool ToolParser::emit_call(std::string_view raw) {
         if (!arguments.is_object()) return false;
         call.arguments = std::move(std::get<JsonObject>(arguments.val));
     }
-    call_(std::move(call));
+    publish(std::move(call));
     return true;
 }
 
@@ -1269,7 +1275,7 @@ void ToolParser::drain(bool final) {
                      : reasoning_template_ == ReasoningTemplate::harmony ? harmony_think_close : think_close;
     const std::array markers{open, close, tool_open, tool_close, python_tag,
                              gemma_call_open, ds_calls_open, mistral_calls_open};
-    while (!pending_.empty()) {
+    while (!pending_.empty() && !single_call_complete_) {
         const std::string_view view(pending_);
         if (mode_ == Mode::thought) {
             const auto end = view.find(close);

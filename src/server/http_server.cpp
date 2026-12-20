@@ -278,7 +278,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
-                       std::function<bool()> in_thought = {}, std::function<bool()> on_keepalive = {},
+                       const agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
                        StallWatchdog* watchdog = nullptr) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
@@ -350,10 +350,14 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                 identical_run = 1;
             }
         }
-        const bool was_thought = in_thought && in_thought();
+        const bool was_thought = parser && parser->in_thought();
         connected = emit(stop.push(utf8.push(piece)));
-        if (was_thought && in_thought && in_thought()) {
+        if (was_thought && parser->in_thought()) {
             ++completion.reasoning_tokens;
+        }
+        if (parser && parser->single_call_complete()) {
+            completion.finish = agent::Finish::stop;
+            return false;
         }
         maybe_keepalive();
         return connected && !stop.matched && !cancelled.load(std::memory_order_relaxed);
@@ -506,7 +510,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
             }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
-            [&] { return (!constraint || rendered.open_thought) && parser.in_thought(); }, sse_keepalive, watchdog);
+            (!constraint || rendered.open_thought) ? &parser : nullptr, sse_keepalive, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         // Reasoning close recovery: if the model emitted EOS inside an unclosed
@@ -531,7 +535,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     return response.connected();
                 }, nullptr, embeds, speculation, cancelled, retry_comp, turn, {},
                 system_prefix_tokens, false, rendered.think_close_id,
-                [&] { return parser.in_thought(); }, sse_keepalive, watchdog);
+                &parser, sse_keepalive, watchdog);
             for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
             if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
             completion.stats.generated_tokens += 1 + retry_comp.stats.generated_tokens;

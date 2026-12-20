@@ -354,6 +354,11 @@ void parse_tools(AgentRequest& req, const JsonObject& obj, Protocol protocol) {
         }
     }
     const auto& choice = field(obj, "tool_choice");
+    if (protocol == Protocol::messages) {
+        if (choice.is_object()) req.parallel_tool_calls = !boolean(choice.as_object(), "disable_parallel_tool_use");
+    } else if (!field(obj, "parallel_tool_calls").is_null()) {
+        req.parallel_tool_calls = boolean(obj, "parallel_tool_calls");
+    }
     if (!choice.is_null()) {
         const auto type = choice.is_string() ? choice.as_string() : identifier(object(choice, "tool_choice"), "type");
         if (type == "auto") req.choice = Choice::automatic;

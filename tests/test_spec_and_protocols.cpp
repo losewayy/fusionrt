@@ -1002,6 +1002,15 @@ static void test_model_behavior_and_jinja_edge_cases() {
               mis_calls[1].name == "beta" && mis_calls[1].arguments.at("y").as_string() == "two",
               "Mistral/Devstral sequential name[ARGS]{...} tool calls parse cleanly");
 
+        auto single = mis_req;
+        single.parallel_tool_calls = false;
+        mis_calls.clear();
+        ToolParser limited(single, mis_prompt, [](std::string_view) {}, [&](ToolCall c) { mis_calls.push_back(std::move(c)); });
+        limited.push(R"([TOOL_CALLS][{"name":"unknown"},{"name":"alpha","arguments":{}},{"name":"beta","arguments":{}}])");
+        limited.finish();
+        check(limited.single_call_complete() && mis_calls.size() == 1 && mis_calls.front().name == "alpha",
+              "Single-call mode selects only the first valid tool inside a batch");
+
         // Phi & GLM native summaries + GLM clear_thinking / observation role.
         const auto phi_tok = make_family_tok("phi3", "", "",
             {"<pad>", "<|endoftext|>", "<|end|>", "<|system|>", "<|user|>", "<|assistant|>"});
