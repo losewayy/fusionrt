@@ -1149,6 +1149,44 @@ static void test_model_behavior_and_jinja_edge_cases() {
                   "Jinja context exposes literal bos_token and eos_token strings");
         }
 
+        {
+            auto tok = make_family_tok("custom", "", "", {"<pad>", "<bos>", "<eos>"});
+            TestTempDirectory jdir{"jinja_images"};
+            const auto path = jdir.dir / "images.jinja";
+            auto use_template = [&](const char* tmpl) {
+                std::ofstream(path, std::ios::binary) << tmpl;
+                std::string err;
+                check(tok.set_chat_template_override(path.string(), true, &err), "Set image Jinja override");
+            };
+            use_template("{% for m in messages %}{{ m.content }}|{% endfor %}");
+            const Image preset[] = {{1, 1, {255, 0, 0}}};
+            AgentRequest req;
+            req.messages.push_back({Role::system, {std::string("<image>[image:0]")}});
+            req.messages.push_back({Role::user, {std::string("x"), Image{}, std::string("y")}});
+            ToolResult result{"id", "snapshot", "ab", true};
+            result.images.push_back({1, {}});
+            req.messages.push_back({Role::tool, {result}});
+            const auto rendered = render_prompt(req, tok, preset);
+            check(rendered.text == "<image>[image:0]|<image>x<image>y|Tool error: a<image>b|" &&
+                  rendered.image_offsets == std::vector<size_t>{17, 25, 47} &&
+                  rendered.images == std::vector<const Image*>{preset, &std::get<Image>(req.messages[1].content[1]),
+                      &std::get<ToolResult>(req.messages[2].content[0]).images[0].image},
+                  "Jinja keeps preset, user and tool images distinct from literal markers");
+            auto reject = [&] {
+                try { (void)render_prompt(req, tok, preset); }
+                catch (const std::invalid_argument&) { return; }
+                throw std::runtime_error("Lost, duplicated or reordered Jinja image");
+            };
+            for (const auto* tmpl : {"{{ messages[0].content }}",
+                     "{% for m in messages %}{{ m.content }}{{ m.content }}{% endfor %}",
+                     "{{ messages[2].content }}{{ messages[1].content }}"}) {
+                use_template(tmpl);
+                reject();
+            }
+            req.messages.resize(1);
+            reject();
+        }
+
         // 3b. Custom Jinja templates opening Gemma4/Mistral/Harmony/DeepSeek thoughts set reasoning_template & think_close_id.
         struct JinjaThoughtCase {
             const char* close_tok;

@@ -548,14 +548,61 @@ std::string special_token_text(const BpeTokenizer& tokenizer, int32_t id) {
     return tokenizer.decode_token(id);
 }
 
-JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, const AgentPrompt& prompt,
-                               const ServeBehaviorDefaults* server_defaults) {
+void append_tool_result(const ToolResult& result, auto append_text, auto append_image) {
+    if (result.is_error) append_text("Tool error: ");
+    size_t pos = 0;
+    const std::string_view value = result.content;
+    for (const auto& attachment : result.images) {
+        append_text(value.substr(pos, attachment.offset - pos));
+        append_image(attachment.image);
+        pos = attachment.offset;
+    }
+    append_text(value.substr(pos));
+}
+
+std::string image_probe(size_t index) {
+    return "[image:" + std::to_string(index) + "]";
+}
+
+// A string template may omit, repeat or reorder messages. Compare two renders
+// that differ only at real attachments, so literal "<image>" text is harmless.
+void locate_jinja_images(AgentPrompt& prompt, std::string_view probe) {
+    std::string_view original = prompt.text;
+    for (size_t i = 0; i < prompt.images.size(); ++i) {
+        const auto [a, b] = std::mismatch(original.begin(), original.end(), probe.begin(), probe.end());
+        original.remove_prefix(a - original.begin());
+        probe.remove_prefix(b - probe.begin());
+        const auto marker = image_probe(i);
+        if (!original.starts_with(image_placeholder) || !probe.starts_with(marker))
+            throw std::invalid_argument("Jinja template must preserve each image once in input order");
+        prompt.image_offsets.push_back(prompt.text.size() - original.size());
+        original.remove_prefix(image_placeholder.size());
+        probe.remove_prefix(marker.size());
+    }
+    if (original != probe) throw std::invalid_argument("Jinja template changed or duplicated image content");
+}
+
+JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, AgentPrompt& prompt,
+                               const ServeBehaviorDefaults* server_defaults, std::span<const Image> preset_images,
+                               bool probe) {
     JsonArray jmsgs;
+    size_t index = 0;
+    auto append_image = [&](std::string& text, const Image& image) {
+        if (probe) text += image_probe(index++);
+        else {
+            text += image_placeholder;
+            prompt.images.push_back(&image);
+        }
+    };
     for (const auto& msg : req.messages) {
         const char* role_name = msg.role == Role::system ? "system"
                               : msg.role == Role::user ? "user"
                               : msg.role == Role::assistant ? "assistant" : "tool";
         std::string text, thought;
+        if (msg.role == Role::user) {
+            for (const auto& image : preset_images) append_image(text, image);
+            preset_images = {};
+        }
         JsonArray calls;
         bool emitted_any = false;
         auto flush_msg = [&](bool force) {
@@ -574,18 +621,21 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
         for (const auto& blk : msg.content) {
             if (const auto* t = std::get_if<Thought>(&blk)) thought += t->text;
             else if (const auto* s = std::get_if<std::string>(&blk)) text += *s;
+            else if (const auto* image = std::get_if<Image>(&blk)) append_image(text, *image);
             else if (const auto* c = std::get_if<ToolCall>(&blk)) {
                 calls.emplace_back(JsonObject{
                     {"id", c->id}, {"type", "function"},
                     {"function", JsonObject{{"name", c->name}, {"arguments", c->arguments}}}});
             } else if (const auto* r = std::get_if<ToolResult>(&blk)) {
-                if (!r->images.empty()) throw std::invalid_argument("Jinja tool results do not support images");
                 flush_msg(false);
                 JsonObject tm;
                 tm["role"] = "tool";
                 tm["tool_call_id"] = r->call_id;
                 if (!r->name.empty()) tm["name"] = r->name;
-                tm["content"] = (r->is_error ? "Tool error: " : "") + r->content;
+                std::string body;
+                append_tool_result(*r, [&](std::string_view chunk) { body += chunk; },
+                                   [&](const Image& image) { append_image(body, image); });
+                tm["content"] = std::move(body);
                 jmsgs.emplace_back(std::move(tm));
                 emitted_any = true;
             }
@@ -684,6 +734,9 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                            std::span<const Image> preset_images,
                            const ServeBehaviorDefaults* server_defaults) {
     const auto format = tokenizer.chat_format();
+    if (!preset_images.empty() && std::none_of(req.messages.begin(), req.messages.end(),
+            [](const auto& msg) { return msg.role == Role::user; }))
+        throw std::invalid_argument("Preset images require a user message");
     const bool llama = format == ChatFormat::llama;
     std::vector<ChatMessage> messages;
     AgentPrompt prompt;
@@ -741,7 +794,12 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     };
     if (format == ChatFormat::jinja && !tmpl.empty()) {
         try {
-            prompt.text = render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt, server_defaults));
+            auto render = [&](bool probe) {
+                return render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt, server_defaults,
+                                                                       preset_images, probe));
+            };
+            prompt.text = render(false);
+            if (!prompt.images.empty()) locate_jinja_images(prompt, render(true));
             const bool opens_think = prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>");
             const bool opens_gemma = prompt.text.ends_with("<|channel>thought\n") || prompt.text.ends_with("<|channel>thought");
             const bool opens_mistral = prompt.text.ends_with("[THINK]\n") || prompt.text.ends_with("[THINK]");
@@ -955,17 +1013,11 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                         reply.content.append(quoted, 1, quoted.size() - 2);
                     } else reply.content += text;
                 };
-                if (result->is_error) append_text("Tool error: ");
-                size_t pos = 0;
-                const std::string_view value = result->content;
-                for (const auto& attachment : result->images) {
-                    append_text(value.substr(pos, attachment.offset - pos));
+                append_tool_result(*result, append_text, [&](const Image& image) {
                     reply.image_offsets.push_back(reply.content.size());
                     reply.content += image_placeholder;
-                    prompt.images.push_back(&attachment.image);
-                    pos = attachment.offset;
-                }
-                append_text(value.substr(pos));
+                    prompt.images.push_back(&image);
+                });
                 reply.content += qwen4 ? "\n" : llama ? "\"" : "\n</tool_response>";
                 if (!llama && !qwen4 && last_was_result) {
                     auto& previous = messages.back();
