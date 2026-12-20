@@ -210,6 +210,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu
+        src/cuda/epilogue/indexed_moe_q8.cu
         src/cuda/epilogue/gated_residual.cu
     )
     set(nvfp4_architectures ${CMAKE_CUDA_ARCHITECTURES})
