@@ -324,11 +324,17 @@ static void test_kv_disk_cache_integrity() {
         std::ofstream(table, std::ios::binary) << "first";
         const auto combined = KvDiskCache::fingerprint_with_sidecar(entry.path, table);
         CHECK(combined != 0 && combined != primary);
+        const auto utf8 = table.u8string();
+        const std::vector<std::string> shards{std::string(utf8.begin(), utf8.end())};
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, {}, shards) == combined);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, table, shards) == combined);
         const auto stamp = std::filesystem::last_write_time(table);
         std::ofstream(table, std::ios::binary) << "other";
         std::filesystem::last_write_time(table, stamp);
         CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, table) != combined);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, {}, shards) != combined);
         std::filesystem::remove(table);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(entry.path, {}, shards) == 0);
     }
     {
         // Use the slow bitwise IEEE reference on the actual serialized bytes.

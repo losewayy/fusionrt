@@ -489,7 +489,7 @@ bool inspect_model_config(const std::string& path, int max_seq_override, HybridM
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     if (ext == ".gguf") {
         GgufFile gf;
-        if (!gf.load(path, err, false)) return false;
+        if (!gf.load_checkpoint(path, err)) return false;
         const std::string arch = gf.get_string("general.architecture", "llama");
         const std::string prefix = arch + ".";
         const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp";

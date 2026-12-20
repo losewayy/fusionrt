@@ -2,6 +2,10 @@
 
 This document tracks the verified compatibility of model architectures, file formats, execution backends, and high-performance paths in FusionRT. It is updated as verification expands and explicitly separates real-checkpoint tests from synthetic math verification.
 
+### Split GGUF weights
+
+Keep all parts together and pass the first file (for example `model-00001-of-00003.gguf`) to `inspect`, `run` or `serve`. FusionRT reads model metadata and the tokenizer from the first file. The tensor index spans all shards, including checkpoints with a metadata-only first file. The loader checks the split numbers, total tensor count and duplicate names before inference. Each tensor uses its own file mapping. CUDA disk prefix reuse also depends on the additional weight files.
+
 ## Verification Tiers
 
 | Tier | Meaning | What It Proves | What It Does **Not** Prove |

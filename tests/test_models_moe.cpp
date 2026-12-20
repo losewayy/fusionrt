@@ -2085,6 +2085,47 @@ void test_review_gguf_validation() {
         model_io::LoadedModelRaw raw;
         if (!model_io::parse_gguf_model_raw(fixture.path, 16, raw, &error)) throw std::runtime_error(error);
     }
+    {
+        Fixture first{"review-00001-of-00002.gguf"}, second{"review-00002-of-00002.gguf"};
+        auto head = meta;
+        head["split.count"] = uint16_t{2};
+        head["split.no"] = uint16_t{0};
+        head["split.tensors.count"] = static_cast<int32_t>(weights.size());
+        auto tail = head;
+        tail["split.no"] = uint16_t{1};
+        tail["general.alignment"] = uint32_t{64};
+        const auto middle = weights.begin() + 5;
+        auto write = [&](const auto& part, const auto& fields, auto begin, auto end) {
+            if (!GgufFile::write_v3(part.path, fields, decltype(weights)(begin, end), &error))
+                throw std::runtime_error(error);
+        };
+        write(first, head, weights.begin(), middle);
+        GgufFile checkpoint;
+        auto reject = [&](const auto& part, const std::string& reason) {
+            if (checkpoint.load_checkpoint(part.path, &error) || !checkpoint.tensors().empty() ||
+                checkpoint.shard_count() || error.find(reason) == std::string::npos)
+                throw std::runtime_error("Expected GGUF rejection for " + reason + ", got " + error);
+        };
+        reject(first, "Cannot load GGUF shard");
+        write(second, head, middle, weights.end());
+        reject(first, "Inconsistent");
+        write(second, tail, middle - 1, weights.end());
+        reject(first, "Duplicate");
+        write(second, tail, middle + 1, weights.end());
+        reject(first, "split.tensors.count");
+        middle->second.data<float>()[0] = 7.f;
+        write(second, tail, middle, weights.end());
+        reject(second, "first GGUF shard");
+        model_io::LoadedModelRaw parsed;
+        if (!checkpoint.load_checkpoint(first.path, &error) || checkpoint.shard_count() != 2 ||
+            checkpoint.shard_path(1) != second.path || checkpoint.tensors().size() != weights.size() ||
+            !model_io::parse_gguf_model_raw(first.path, 16, parsed, &error) ||
+            parsed.gguf_paths != std::vector<std::string>{first.path, second.path})
+            throw std::runtime_error("Split GGUF MoE load failed: " + error);
+        const auto view = checkpoint.view_tensor(middle->first);
+        checkpoint = {};
+        if (view.data<float>()[0] != 7.f) throw std::runtime_error("Lost GGUF shard mapping");
+    }
     weights[7].second = HostTensor({3,8}, DType::F32);
     weights[8].second = HostTensor({5,8}, DType::F32);
     model_io::LoadedModelRaw raw;

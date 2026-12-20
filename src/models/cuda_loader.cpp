@@ -1868,6 +1868,7 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     auto& weights = select_load_arena(ctx, own_weights, resize);
     const bool private_weights = &weights == &gguf_weights_;
     if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
+    gguf_paths_ = std::move(raw.gguf_paths);
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     raw.cfg.moe.global_arena = cfg_.moe.global_arena;

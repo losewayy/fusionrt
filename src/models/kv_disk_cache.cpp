@@ -261,18 +261,29 @@ uint64_t KvDiskCache::fingerprint(const std::filesystem::path& path) {
 }
 
 uint64_t KvDiskCache::fingerprint_with_sidecar(const std::filesystem::path& model,
-                                               const std::filesystem::path& sidecar) {
-    const auto primary = fingerprint(model);
-    if (!primary || sidecar.empty() || model == sidecar) return primary;
+                                               const std::filesystem::path& sidecar,
+                                               std::span<const std::string> extra_shards) {
+    auto hash = fingerprint(model);
+    if (!hash) return 0;
     std::error_code ec;
-    if (std::filesystem::equivalent(model, sidecar, ec)) return primary;
+    // Changes between sampled regions must also invalidate a cached session.
+    const auto append = [&](const std::filesystem::path& path) {
+        const auto digest = fingerprint(path);
+        if (!digest) return false;
+        const auto stamp = std::filesystem::last_write_time(path, ec);
+        if (ec) return false;
+        hash = mix(mix(hash, digest), static_cast<uint64_t>(stamp.time_since_epoch().count()));
+        return true;
+    };
+    bool external = !sidecar.empty() && sidecar != model && !std::filesystem::equivalent(model, sidecar, ec);
     if (ec) return 0;
-    const auto auxiliary = fingerprint(sidecar);
-    if (!auxiliary) return 0;
-    // A large table may change between the two sampled regions.
-    const auto stamp = std::filesystem::last_write_time(sidecar, ec);
-    if (ec) return 0;
-    return mix(mix(primary, auxiliary), static_cast<uint64_t>(stamp.time_since_epoch().count()));
+    for (const auto& name : extra_shards) {
+        const std::filesystem::path part(std::u8string(name.begin(), name.end()));
+        if (!append(part)) return 0;
+        if (part == sidecar) external = false;
+    }
+    if (external && !append(sidecar)) return 0;
+    return hash;
 }
 
 void KvDiskCache::scan() {

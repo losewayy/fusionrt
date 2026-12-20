@@ -141,7 +141,9 @@ HostTensor nvfp4_with_scale(HostTensor tensor, float scale) {
 
 bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out, std::string* err) try {
     GgufFile gf;
-    if (!gf.load(path, err, false)) return false;
+    if (!gf.load_checkpoint(path, err)) return false;
+    out.gguf_paths.clear();
+    for (size_t i = 0; i < gf.shard_count(); ++i) out.gguf_paths.push_back(gf.shard_path(i));
 
     const std::string arch = gf.get_string("general.architecture", "llama");
     const auto spec = std::find_if(std::begin(supported_architectures), std::end(supported_architectures),
@@ -373,11 +375,11 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             q4.ple_layer_multipliers = gf.get_uint64_array(prefix + "ple.layer_multipliers");
             q4.ple_head_offsets = gf.get_uint64_array(prefix + "ple.head_offsets");
             q4.ple_head_vocab_sizes = gf.get_uint64_array(prefix + "ple.head_vocab_sizes");
-            const auto attach_ple_table = [&](const GgufFile& src_gf, const std::string& src_path) -> bool {
+            const auto attach_ple_table = [&](const GgufFile& src_gf) -> bool {
                 const auto* t = src_gf.find_tensor("per_layer_token_embd.weight");
                 if (!t || t->shape.size() != 2 || t->shape[1] != q4.ple_head_dim) return false;
-                q4.ngram_table_path = src_path;
-                q4.ple_table_offset = src_gf.data_offset() + t->offset;
+                q4.ngram_table_path = src_gf.shard_path(t->shard);
+                q4.ple_table_offset = src_gf.data_offset(t->shard) + t->offset;
                 q4.ple_table_rows = static_cast<uint64_t>(t->shape[0]);
                 q4.ple_table_dtype = t->dtype;
                 if (src_gf.find_tensor("per_layer_token_embd.scale")) {
@@ -385,33 +387,17 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 }
                 return true;
             };
-            bool found_ple = attach_ple_table(gf, path);
+            bool found_ple = attach_ple_table(gf);
             if (!found_ple && !q4.ngram_table_path.empty()) {
                 GgufFile shard;
                 if (shard.load(q4.ngram_table_path, nullptr, false))
-                    found_ple = attach_ple_table(shard, q4.ngram_table_path);
-            }
-            if (!found_ple) {
-                const int64_t split_count = gf.get_int("split.count", 1);
-                if (split_count > 1) {
-                    const auto pos_tag = path.rfind("-00001-of-");
-                    if (pos_tag != std::string::npos) {
-                        for (int64_t s = 2; s <= split_count && !found_ple; ++s) {
-                            char buf[16];
-                            std::snprintf(buf, sizeof(buf), "-%05lld-of-", static_cast<long long>(s));
-                            std::string shard_path = path.substr(0, pos_tag) + buf + path.substr(pos_tag + 10);
-                            GgufFile shard;
-                            if (shard.load(shard_path, nullptr, false))
-                                found_ple = attach_ple_table(shard, shard_path);
-                        }
-                    }
-                }
+                    found_ple = attach_ple_table(shard);
             }
             if (!found_ple) {
                 const auto sidecar = discover_ngram_sidecar(path, q4.ngram_table_path);
                 if (!sidecar.empty()) {
                     GgufFile shard;
-                    if (shard.load(sidecar, nullptr, false)) found_ple = attach_ple_table(shard, sidecar);
+                    if (shard.load(sidecar, nullptr, false)) found_ple = attach_ple_table(shard);
                 }
             }
             if (!found_ple) {
@@ -1195,7 +1181,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
 bool attach_gguf_mtp_sidecar(const std::string& path, LoadedModelRaw& out, std::string* err) try {
     auto gf_ptr = std::make_shared<GgufFile>();
     auto& gf = *gf_ptr;
-    if (!gf.load(path, err, false)) return false;
+    if (!gf.load_checkpoint(path, err)) return false;
 
     const std::string arch = gf.get_string("general.architecture", "");
     const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp";

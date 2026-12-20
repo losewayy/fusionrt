@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace fusionrt {
 
@@ -303,22 +304,23 @@ bool GgufFile::load(const std::string& path, std::string* err, bool read_tokeniz
             if (ne.front() % block != 0 || elements / block > file_bytes_ / width)
                 throw std::runtime_error("Invalid GGUF tensor size: " + info.name);
             info.nbytes = static_cast<size_t>(elements / block) * width;
-            tensor_index_[info.name] = tensors_.size();
+            if (!tensor_index_.emplace(info.name, tensors_.size()).second)
+                throw std::runtime_error("Duplicate GGUF tensor: " + info.name);
             tensors_.push_back(std::move(info));
         }
 
         const uint64_t cur = file_bytes_ - ifs.remaining();
         const uint64_t padding = (alignment_ - cur % alignment_) % alignment_;
         if (padding > ifs.remaining()) throw std::runtime_error("Truncated GGUF header padding");
-        data_offset_ = cur + padding;
-        const size_t data_bytes = file_bytes_ - data_offset_;
+        const auto data_offset = cur + padding;
+        const size_t data_bytes = file_bytes_ - data_offset;
         for (const auto& info : tensors_) {
             if (info.offset > data_bytes || info.nbytes > data_bytes - info.offset)
                 throw std::runtime_error("GGUF tensor extends beyond the file: " + info.name);
             // Most GGUF quant blocks contain 16-bit scales even when the host structs are packed.
             const size_t required_align = info.dtype == DType::F32 || info.dtype == DType::I32
                 ? alignof(uint32_t) : (info.dtype == DType::MXFP4 ? 1 : alignof(uint16_t));
-            if ((data_offset_ + info.offset) % required_align != 0)
+            if ((data_offset + info.offset) % required_align != 0)
                 throw std::runtime_error("Misaligned GGUF tensor offset: " + info.name);
         }
         if (std::any_of(tensors_.begin(), tensors_.end(),
@@ -334,13 +336,64 @@ bool GgufFile::load(const std::string& path, std::string* err, bool read_tokeniz
                         " (GGML ID 42 requires group-64 layout, use PQ2_0 for legacy group-128 weights)");
             }
         }
-        mapping_ = std::move(mapping);
+        sources_.push_back({path, std::move(mapping), data_offset});
         return true;
     } catch (const std::exception& e) {
         *this = GgufFile{};
         if (err) *err = e.what();
         return false;
     }
+}
+
+bool GgufFile::load_checkpoint(const std::string& path, std::string* err) try {
+    if (!load(path, err, false)) return false;
+    const auto count = get_int("split.count", metadata_.contains("split.count") ? -1 : 1);
+    if (count < 1 || count > std::numeric_limits<uint16_t>::max())
+        throw std::runtime_error("Invalid GGUF split.count");
+    if (get_int("split.no", count == 1 ? 0 : -1) != 0)
+        throw std::runtime_error("Open the first GGUF shard (-00001-of-...)");
+    if (count == 1) return true;
+
+    // GGUF uses zero-based uint16 metadata and one-based five-digit filenames.
+    const auto digits = [](int64_t value) {
+        auto str = std::to_string(value);
+        return std::string(5 - str.size(), '0') + str;
+    };
+    const auto ext = path.rfind('.');
+    const std::string suffix = "-00001-of-" + digits(count);
+    if (ext == std::string::npos || !std::string_view(path).substr(0, ext).ends_with(suffix) ||
+        path.find_first_of("/\\", ext) != std::string::npos)
+        throw std::runtime_error("Expected first GGUF shard ending in " + suffix + ".gguf");
+    const auto total = get_int("split.tensors.count", -1);
+    if (total < 0) throw std::runtime_error("Invalid GGUF split.tensors.count");
+    for (int64_t n = 1; n < count; ++n) {
+        auto next = path;
+        next.replace(ext - suffix.size() + 1, 5, digits(n + 1));
+        GgufFile part;
+        std::string reason;
+        if (!part.load(next, &reason, false))
+            throw std::runtime_error("Cannot load GGUF shard " + next + ": " + reason);
+        if (part.get_int("split.no", -1) != n || part.get_int("split.count", -1) != count ||
+            part.get_int("split.tensors.count", -1) != total)
+            throw std::runtime_error("Inconsistent GGUF shard metadata: " + next);
+        if (part.file_bytes_ > std::numeric_limits<size_t>::max() - file_bytes_)
+            throw std::runtime_error("GGUF checkpoint size overflow");
+        file_bytes_ += part.file_bytes_;
+        sources_.push_back(std::move(part.sources_.front()));
+        for (auto& info : part.tensors_) {
+            if (!tensor_index_.emplace(info.name, tensors_.size()).second)
+                throw std::runtime_error("Duplicate GGUF tensor: " + info.name);
+            info.shard = sources_.size() - 1;
+            tensors_.push_back(std::move(info));
+        }
+    }
+    if (tensors_.size() != static_cast<uint64_t>(total))
+        throw std::runtime_error("GGUF split.tensors.count does not match checkpoint");
+    return true;
+} catch (const std::exception& e) {
+    *this = GgufFile{};
+    if (err) *err = e.what();
+    return false;
 }
 
 const GgufTensorInfo* GgufFile::find_tensor(const std::string& name) const {
@@ -360,7 +413,9 @@ HostTensor GgufFile::view_tensor(const std::string& name) const {
     if (!info) throw std::runtime_error("GGUF tensor not found: " + name);
     auto desc = Tensor::from_shape(info->shape, info->dtype, Backend::CPU);
     desc.name = name;
-    return HostTensor::mapped(std::move(desc), {mapping_, mapping_.get() + data_offset_ + info->offset}, info->nbytes);
+    const auto& src = sources_.at(info->shard);
+    return HostTensor::mapped(std::move(desc),
+        {src.mapping, src.mapping.get() + src.data_offset + info->offset}, info->nbytes);
 }
 
 std::string GgufFile::get_string(const std::string& key, const std::string& def) const {

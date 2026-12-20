@@ -1029,7 +1029,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (inspect_gguf && !inspect_device) {
         const auto start = std::chrono::steady_clock::now();
         std::string error;
-        if (!header.load(path, &error, false)) throw std::runtime_error(error);
+        if (!header.load_checkpoint(path, &error)) throw std::runtime_error(error);
         if (header.find_tensor("v.patch_embd.weight")) {
             const auto vision = VisionInfo::from_gguf(header);
             std::cout << "model=" << model_filename(path) << " architecture=" << vision.architecture
@@ -1326,7 +1326,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         WeightSummary sizes;
         std::string err;
         if (inspect_gguf) {
-            if (!header.load(path, &err, false)) throw std::runtime_error(err);
+            if (!header.load_checkpoint(path, &err)) throw std::runtime_error(err);
             for (const auto& t : header.tensors()) sizes.add(t.dtype, t.shape, t.nbytes);
         } else {
             SafetensorsCheckpoint sf;

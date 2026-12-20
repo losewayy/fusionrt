@@ -141,6 +141,7 @@ struct LoadedNextNWeights {
 
 struct LoadedModelRaw : LoadedVocabularyWeights, LoadedNextNWeights {
     HybridModelConfig cfg;
+    std::vector<std::string> gguf_paths;
     HostTensor rope_factors;
     GemmaLayerInputWeights<HostTensor> gemma_inputs;
     LoadedQwen4ModelWeights qwen4;

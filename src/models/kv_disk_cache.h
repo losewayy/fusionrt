@@ -8,6 +8,7 @@
 #include <future>
 #include <iosfwd>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace fusionrt {
@@ -44,7 +45,8 @@ public:
     KvDiskCache(std::filesystem::path dir, uint64_t budget, unsigned min_tokens);
     static uint64_t fingerprint(const std::filesystem::path&);
     static uint64_t fingerprint_with_sidecar(const std::filesystem::path& model,
-                                             const std::filesystem::path& sidecar);
+                                             const std::filesystem::path& sidecar,
+                                             std::span<const std::string> extra_shards = {});
     static uint64_t mix(uint64_t hash, uint64_t value) noexcept;
     std::span<const Entry> entries() const noexcept { return entries_; }
     bool enabled() const noexcept { return !directory_.empty() && budget_ != 0; }

@@ -28,11 +28,15 @@ struct GgufTensorInfo {
     DType dtype = DType::F32;
     uint64_t offset = 0;         // relative to tensor_data_start
     size_t nbytes = 0;
+    size_t shard = 0;
 };
 
 class GgufFile {
 public:
     bool load(const std::string& path, std::string* err = nullptr, bool read_tokenizer = true);
+
+    // Load all weight shards from the first GGUF, without decoding tokenizer arrays.
+    bool load_checkpoint(const std::string& path, std::string* err = nullptr);
 
     uint32_t version() const { return version_; }
     uint64_t alignment() const { return alignment_; }
@@ -43,7 +47,9 @@ public:
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
     size_t file_bytes() const { return file_bytes_; }
-    uint64_t data_offset() const { return data_offset_; }
+    uint64_t data_offset(size_t shard = 0) const { return sources_.empty() ? 0 : sources_.at(shard).data_offset; }
+    size_t shard_count() const { return sources_.size(); }
+    const std::string& shard_path(size_t shard) const { return sources_.at(shard).path; }
 
     std::string get_string(const std::string& key, const std::string& def = "") const;
     int64_t get_int(const std::string& key, int64_t def = 0) const;
@@ -62,11 +68,15 @@ public:
                          std::string* err = nullptr);
 
 private:
-    std::shared_ptr<const uint8_t> mapping_;
+    struct Source {
+        std::string path;
+        std::shared_ptr<const uint8_t> mapping;
+        uint64_t data_offset;
+    };
+    std::vector<Source> sources_;
     size_t file_bytes_ = 0;
     uint32_t version_ = 0;
     uint64_t alignment_ = 32;
-    uint64_t data_offset_ = 0;
     std::map<std::string, GgufMetaValue> metadata_;
     std::vector<GgufTensorInfo> tensors_;
     std::map<std::string, size_t> tensor_index_;
