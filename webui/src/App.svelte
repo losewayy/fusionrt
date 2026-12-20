@@ -392,7 +392,7 @@
       pictures[target.id] = []
       history = [target, ...history.filter((item) => item.id !== target.id)]
       save()
-      const { finishReason, ...usage } = await streamReply(ready.model, context, sampling, signal, (content, reasoning) => {
+      const { finishReason, ...usage } = await streamReply(ready, context, sampling, signal, (content, reasoning) => {
         if (!reply) return
         reply.text += content
         if (reasoning) reply.reasoning = (reply.reasoning ?? '') + reasoning

@@ -51,7 +51,7 @@
   const choices = $derived(reasoningChoices(active ? health : undefined))
   const reasoning = $derived(reasoningChoice(sampling, active ? health : undefined))
   const overridden = $derived(sampling.temperature !== undefined || sampling.topP !== undefined ||
-    (sampling.reasoning !== undefined && sampling.reasoning !== 'auto'))
+    reasoning !== 'auto')
 
   const severityLabel = (severity: DiagnoseFinding['severity']) =>
     severity === 'critical' ? t.severityCritical : severity === 'warning' ? t.severityWarning : t.severityInfo

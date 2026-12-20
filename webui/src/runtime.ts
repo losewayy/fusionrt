@@ -33,16 +33,18 @@ export function reasoningChoices(health?: Health): Reasoning[] {
 }
 
 // Conversations may have saved an older API spelling or a setting from
-// another model. Present the same effective choice the server would use.
+// another model. Resolve once against the active model for both UI and wire.
 export function reasoningChoice(sampling: Sampling, health?: Health): Reasoning {
   const value = sampling.reasoning
   const profile = health?.reasoning
   if (!value || value === 'auto' || !profile || profile.mode === 'none') return 'auto'
-  if (value === 'off' || value === 'none') return 'off'
-  if (profile.mode === 'toggle') return 'on'
-  if (value === 'minimal') return 'low'
-  if (profile.efforts.includes(value)) return value
-  return reasoningModes.find((mode) => mode === profile.default_effort) ?? 'auto'
+  const choices = reasoningChoices(health)
+  if (value === 'off' || value === 'none') return choices.includes('off') ? 'off' : 'auto'
+  if (profile.mode === 'toggle') return choices.includes('on') ? 'on' : 'auto'
+  if (value === 'minimal' && choices.includes('low')) return 'low'
+  if (choices.includes(value)) return value
+  if (value === 'xhigh' && choices.includes('high')) return 'high'
+  return choices.find((mode) => mode === profile.default_effort) ?? 'auto'
 }
 
 export function setReasoning(sampling: Sampling, value: string) {

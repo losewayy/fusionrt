@@ -1,5 +1,5 @@
 import type { Message, Picture, TurnUsage } from './history'
-import type { Health, Sampling } from './runtime'
+import { reasoningChoice, type Health, type Sampling } from './runtime.ts'
 
 function wireMessage(message: Message) {
   const content = message.pictures?.length
@@ -39,14 +39,15 @@ async function completion(body: object, signal: AbortSignal) {
   return response
 }
 
-export async function streamReply(model: Health['model'], messages: Message[], sampling: Sampling,
+export async function streamReply(health: Health, messages: Message[], sampling: Sampling,
   signal: AbortSignal, delta: (content: string, reasoning: string) => void,
   onRequest?: (id: number) => void): Promise<StreamResult> {
   const start = performance.now()
+  const reasoning = reasoningChoice(sampling, health)
   const response = await completion({
-    model, messages: messages.map(wireMessage), stream: true, stream_options: { include_usage: true },
+    model: health.model, messages: messages.map(wireMessage), stream: true, stream_options: { include_usage: true },
     temperature: sampling.temperature, top_p: sampling.topP,
-    ...(sampling.reasoning && sampling.reasoning !== 'auto' ? { reasoning_effort: sampling.reasoning } : {}),
+    ...(reasoning !== 'auto' ? { reasoning_effort: reasoning } : {}),
   }, signal)
   if (!response.body) throw new Error('Empty inference stream')
   const requestID = Number(response.headers.get('X-FusionRT-Request-ID'))

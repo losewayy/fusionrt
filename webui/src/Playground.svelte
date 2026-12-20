@@ -57,7 +57,7 @@
   const ttft = $derived(generating ? liveTtft : lastTurn?.firstTokenMs)
   const tokens = $derived(generating ? liveTokens : lastTurn?.completionTokens)
   const overridden = $derived(conversation.sampling.temperature !== undefined || conversation.sampling.topP !== undefined ||
-    (conversation.sampling.reasoning !== undefined && conversation.sampling.reasoning !== 'auto'))
+    reasoning !== 'auto')
 
   $effect(() => {
     const count = conversation.messages.length
