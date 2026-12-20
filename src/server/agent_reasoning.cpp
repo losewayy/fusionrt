@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <stdexcept>
 
 namespace fusionrt::agent {
 namespace {
@@ -53,6 +54,11 @@ Profile profile(const BpeTokenizer& tokenizer) {
     const auto kind = tokenizer.chat_template_kind();
     const auto tmpl = tokenizer.chat_template();
     const auto has = [&](std::string_view value) { return tmpl.find(value) != tmpl.npos; };
+    // Leave the numeric strength mapping in the embedded Jinja template.
+    if (format == ChatFormat::jinja && tokenizer.recipient_template() && has("reasoning_effort_map") &&
+        has("reasoning_effort | default('xhigh'") && has("'low'") && has("'medium'") && has("'high'")) {
+        return {ReasoningTemplate::recipient, "recipient", "xhigh", -1, {}, {}, false};
+    }
     if (format == ChatFormat::turn && kind == ChatTemplateKind::gemma4 &&
         tokenizer.token_id("<|think|>") >= 0 && tokenizer.token_id("<|channel>") >= 0 &&
         tokenizer.token_id("<channel|>") >= 0) {
@@ -118,6 +124,11 @@ Profile profile(const BpeTokenizer& tokenizer) {
 }
 
 std::string_view enabled_effort(const Profile& model, std::string_view requested) {
+    if (model.kind == ReasoningTemplate::recipient) {
+        if (requested == "minimal") return "low";
+        if (requested == "low" || requested == "medium" || requested == "high") return requested;
+        return model.default_effort;
+    }
     if (model.kind == ReasoningTemplate::harmony) {
         if (requested == "low" || requested == "minimal") return "low";
         if (requested == "high" || requested == "xhigh" || requested == "max") return "high";
@@ -347,6 +358,7 @@ JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer) {
     switch (model.kind) {
         case ReasoningTemplate::qwen4: efforts = {"off", "low", "high", "xhigh"}; break;
         case ReasoningTemplate::qwen38: efforts = {"off", "low", "medium", "xhigh"}; break;
+        case ReasoningTemplate::recipient: efforts = {"low", "medium", "high", "xhigh"}; break;
         case ReasoningTemplate::harmony: efforts = {"low", "medium", "high"}; break;
         case ReasoningTemplate::generic: mode = "none"; break;
         default: mode = "toggle"; efforts = {"off", "on"}; break;
@@ -432,6 +444,8 @@ ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer&
         effective = "off";
         source = params.json ? "json" : "forced_tool";
     } else if (mode == ThinkingMode::disabled) {
+        if (model.kind == ReasoningTemplate::recipient)
+            throw std::invalid_argument("This template requires reasoning effort low, medium, high or xhigh");
         effective = "off";
         source = from_server_default ? "server_cli" : (requested == "off" || requested == "none" ? "effort" : "toggle");
     } else if (mode == ThinkingMode::enabled) {
@@ -496,6 +510,7 @@ ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer&
             prompt.open_thought = prompt.thinking_budget > 0 || params.json.has_value();
             if (prompt.open_thought) plan.generation_prefix = "<|channel|>analysis<|message|>";
             break;
+        case ReasoningTemplate::recipient:
         case ReasoningTemplate::generic:
             break;
     }

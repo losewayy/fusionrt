@@ -461,6 +461,35 @@ inline void test_native_reasoning() {
             "{{ '<|start|>assistant to=self<|message|><|eom|><|eot|>' }}", {});
         check(recipient_tok.chat_format() == ChatFormat::jinja,
               "Recipient-addressed templates keep embedded Jinja instead of Harmony");
+        const auto strength = make_tok("custom", "", R"(
+            {%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+            {%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+            {{- 'Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] -}}
+            {{- '<|start|>assistant to=self<|message|><|eom|><|eot|>' -}})", {});
+        const auto caps = reasoning_capabilities(strength);
+        check(caps.at("efforts").dump(0) == R"(["low","medium","high","xhigh"])" &&
+              !std::get<bool>(caps.at("supports_budget").val) && caps.at("default_effort").as_string() == "xhigh" &&
+              reasoning_capabilities(recipient_tok).at("mode").as_string() == "none",
+              "Only recipient templates with a strength map advertise effort control");
+        for (const auto& [value, effort, number] : std::vector<std::array<std::string, 3>>{
+                 {"", "xhigh", "512"}, {"low", "low", "8"}, {"medium", "medium", "32"},
+                 {"high", "high", "256"}, {"xhigh", "xhigh", "512"}, {"minimal", "low", "8"},
+                 {"max", "xhigh", "512"}, {"on", "xhigh", "512"}}) {
+            const auto result = render_prompt(chat(value), strength);
+            check(result.thinking_enabled && !result.open_thought &&
+                  result.reasoning.at("effective_effort").as_string() == effort &&
+                  result.text.starts_with("Reasoning strength: " + number + "<"),
+                  "Recipient effort diagnostics agree with the rendered strength");
+        }
+        ServeBehaviorDefaults strength_default;
+        strength_default.reasoning_effort = "medium";
+        check(render_prompt(chat(), strength, {}, &strength_default).text.starts_with("Reasoning strength: 32<") &&
+              render_prompt(chat("high"), strength, {}, &strength_default).text.starts_with("Reasoning strength: 256<"),
+              "Recipient requests override server effort defaults");
+        bool disabled_rejected = false;
+        try { (void)render_prompt(chat("off"), strength); }
+        catch (const std::invalid_argument&) { disabled_rejected = true; }
+        check(disabled_rejected, "Recipient strength cannot be switched off");
         RecipientFilter recipients(recipient_tok.recipient_template());
         std::string visible;
         for (const auto piece : {" to", "=self", "<|message|>", "private", "<|start|>", "assistant to=user",

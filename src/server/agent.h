@@ -50,7 +50,7 @@ struct Message {
 
 enum class Choice { automatic, none, required, named };
 enum class ThinkingMode { auto_default, disabled, enabled };
-enum class ReasoningTemplate { generic, qwen3, qwen35, qwen38, qwen4, gemma4, deepseek, mistral, glm, harmony };
+enum class ReasoningTemplate { generic, qwen3, qwen35, qwen38, qwen4, gemma4, deepseek, mistral, glm, harmony, recipient };
 
 struct GenerationParams {
     int max_tokens = std::numeric_limits<int>::max();

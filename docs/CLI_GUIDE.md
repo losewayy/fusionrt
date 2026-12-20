@@ -281,7 +281,7 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
 
 - `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
 - 预填充只计新增输入。分批处理时，已完成的层折算为带 **≈** 的进度，完整处理的词元单独计数。生成速度按最近约半秒已确认的词元计算，包含思考，排除未采纳的草稿。完成后显示后端整轮均速。
-- `GET /health` 的 `reasoning` 给出模板、可选档位和默认档。Chat 请求使用 `reasoning_effort`，Responses 用 `reasoning.effort`，Messages 用 `output_config.effort`。Qwen4 可选 `off / low / high / xhigh`，Qwen3.8 可选 `off / low / medium / xhigh`。只支持开关的模型显示开关。显式思考预算另行处理，档位不会规定最低思考长度。可在请求详情中核对实际生效的设置。
+- `GET /health` 的 `reasoning` 给出模板、可选档位和默认档。Chat 请求使用 `reasoning_effort`，Responses 用 `reasoning.effort`，Messages 用 `output_config.effort`。Qwen4 可选 `off / low / high / xhigh`，Qwen3.8 可选 `off / low / medium / xhigh`。Muse Glimmer 1.5 原版模板可选 `low / medium / high / xhigh`，默认 `xhigh`。`minimal` 映射为 `low`，`max` 和 `on` 映射为 `xhigh`。该模板不支持关闭思考或指定思考词元预算。只支持开关的模型显示开关。显式思考预算另行处理，档位不会规定最低思考长度。可在请求详情中核对实际生效的设置。
 - CUDA 服务在主机内存允许时复用上次带图请求中相同位置、尺寸和像素完全一致的图像特征。缓存随编码器休眠或卸载释放。带图请求会自动停用不兼容的草稿解码。
 
 ## 三、常用场景示例

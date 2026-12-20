@@ -661,7 +661,9 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
     else if (server_defaults && server_defaults->enable_thinking.has_value())
         ctx["enable_thinking"] = *server_defaults->enable_thinking;
     else if (prompt.thinking_enabled) ctx["enable_thinking"] = true;
-    if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
+    if (prompt.reasoning_template == ReasoningTemplate::recipient)
+        ctx["reasoning_effort"] = prompt.reasoning.at("effective_effort");
+    else if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
     else if (server_defaults && !server_defaults->reasoning_effort.empty())
         ctx["reasoning_effort"] = server_defaults->reasoning_effort;
     if (req.generation.preserve_thinking.has_value()) {
