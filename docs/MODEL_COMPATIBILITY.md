@@ -111,7 +111,9 @@ Generates deterministic temporary GGUF and Safetensors models from official Hugg
 python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
 ```
 
-The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
+The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
+
+The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
 
 The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. The full suite currently includes 133 tiny, 17 real-dimension and 12 real-layout runs.
 
@@ -150,6 +152,8 @@ python scripts/compare_logits.py --experts 82 81 --mode prefill -- @shared
 ```
 
 Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison or execution error. The first count is the reference for relative L2. The initial slot totals cannot establish which experts migrated during execution. Keep the same profile, graph settings, context capacity and KV dtype across comparisons.
+
+Run both modes on the same input. A one-expert change can miss the problem if the prompt rarely routes to that expert. Include a wider placement change that fits the device and check `different_values` even when `top1_hits` equals `rows`. The HF tolerance checks above do not guarantee bitwise equality across placements.
 
 ### 4. Onboarding a New Architecture
 

@@ -603,13 +603,37 @@ def run_fusionrt_eval_logits(
             return None, None, f"No JSON on stdout: {proc.stdout[:200]}"
         meta = json.loads(json_line)
         logits = read_logits_binary(out_bin)
+        validate_eval_result(meta, logits, token_ids, backend)
         return meta, logits, ""
+    except ValueError as exc:
+        return None, None, str(exc)
     finally:
         out_bin.unlink(missing_ok=True)
 
 
+def validate_eval_result(meta: dict[str, Any], logits: np.ndarray, tokens: list[int], backend: str) -> None:
+    expected = {"mode": "both", "backend": backend, "tokens": tokens,
+                "step_rows": len(tokens), "vocab_size": logits.shape[1]}
+    for key, value in expected.items():
+        if meta.get(key) != value:
+            raise ValueError(f"Unexpected eval-logits {key}: {meta.get(key)!r}, expected {value!r}")
+    if logits.shape[0] != len(tokens):
+        raise ValueError(f"Expected {len(tokens)} step rows, got {logits.shape[0]}")
+    # The CLI only tests a prefix split when there are at least two tokens.
+    for key in ("prefill_vs_step_cos", "kv_reuse_cos"):
+        if key == "kv_reuse_cos" and len(tokens) == 1:
+            continue
+        value = meta.get(key)
+        if type(value) not in (float, int) or not math.isfinite(value):
+            raise ValueError(f"Missing or invalid eval-logits {key}: {value!r}")
+
+
 def compare_logits(ref: np.ndarray, got: np.ndarray) -> dict[str, Any]:
-    assert ref.shape == got.shape, f"Shape mismatch: ref={ref.shape} vs got={got.shape}"
+    if ref.shape != got.shape or ref.ndim != 2 or not ref.size:
+        raise ValueError(f"Invalid logits shapes: ref={ref.shape} vs got={got.shape}")
+    for label, matrix in (("reference", ref), ("candidate", got)):
+        if not np.isfinite(matrix).all():
+            raise ValueError(f"Non-finite {label} logits")
     T, V = ref.shape
     diff = np.abs(ref.astype(np.float64) - got.astype(np.float64))
     max_abs = float(np.max(diff))
@@ -2174,17 +2198,17 @@ def main() -> int:
             # Reference logits: exact FP64 (for tiny) or FP32 + dequantized-weight reference (for quantized)
             try:
                 ref_fp = run_hf_reference(model, tokens, use_fp64=(spec.scale == "tiny"))
+                ref_dq = None
+                if wdt in ("Q8_0", "Q4_0", "F16", "BF16") and "st_saver" not in built:
+                    dq_model = apply_quant_roundtrip_to_model(model, wdt)
+                    ref_dq = run_hf_reference(dq_model, tokens, use_fp64=False)
+                    quant_err = compare_logits(ref_fp, ref_dq)
+                else:
+                    quant_err = None
             except Exception as e:
                 print(f"[REF_ERR]   {spec.name}: {e}")
                 results.append({"case": spec.name, "status": "BUILD_ERR", "error": f"ref: {e}"})
                 continue
-            ref_dq = None
-            if wdt in ("Q8_0", "Q4_0", "F16", "BF16") and "st_saver" not in built:
-                dq_model = apply_quant_roundtrip_to_model(model, wdt)
-                ref_dq = run_hf_reference(dq_model, tokens, use_fp64=False)
-                quant_err = compare_logits(ref_fp, ref_dq)
-            else:
-                quant_err = None
 
             for fmt in spec.formats:
                 if fmt == "gguf":
@@ -2218,19 +2242,25 @@ def main() -> int:
                     cmp_target = ref_dq if (ref_dq is not None and fmt == "gguf") else (
                         ref_dq if (ref_dq is not None and built.get("st_dtype") == torch.bfloat16) else ref_fp
                     )
-                    m_eng = compare_logits(cmp_target, got)
-                    m_fp = compare_logits(ref_fp, got) if cmp_target is not ref_fp else m_eng
+                    try:
+                        m_eng = compare_logits(cmp_target, got)
+                        m_fp = compare_logits(ref_fp, got) if cmp_target is not ref_fp else m_eng
+                    except ValueError as exc:
+                        rec.update(status="FAIL", error=str(exc))
+                        print(f"[FAIL]     {spec.name:18s} {fmt:4s} {be_label:18s} | {exc}")
+                        results.append(rec)
+                        continue
 
                     # Relax tolerance slightly for low-bit KV cache (q8_0 / nvfp4)
                     kl_tol = 0.08 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.max_kl_tol
                     cos_tol = 0.98 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.min_cos_tol
-                    pf_cos = float(meta.get("prefill_vs_step_cos", 1.0))
-                    kv_cos = float(meta.get("kv_reuse_cos", 1.0))
+                    pf_cos = meta["prefill_vs_step_cos"]
+                    kv_cos = meta["kv_reuse_cos"] if len(tokens) >= 2 else None
                     ok = (
                         m_eng["min_cos"] >= cos_tol
                         and m_eng["max_kl"] <= kl_tol
                         and pf_cos >= cos_tol
-                        and kv_cos >= cos_tol
+                        and (kv_cos is None or kv_cos >= cos_tol)
                     )
                     rec.update({
                         "status": "PASS" if ok else "FAIL",
@@ -2247,11 +2277,12 @@ def main() -> int:
                     if quant_err is not None:
                         rec["quant_only_kl"] = quant_err["max_kl"]
                     tag = "PASS" if ok else "FAIL"
+                    kv_text = f"{kv_cos:.5f}" if kv_cos is not None else "n/a"
                     extra_q = f" (fp_kl={m_fp['max_kl']:.2e}, q_kl={quant_err['max_kl']:.2e})" if quant_err else ""
                     print(
                         f"[{tag:4s}]     {spec.name:18s} {fmt:4s} {be_label:18s} | "
                         f"top1={m_eng['top1']} cos={m_eng['min_cos']:.6f} kl={m_eng['max_kl']:.2e} "
-                        f"max={m_eng['max_abs']:.2e} pf={pf_cos:.5f} kv={kv_cos:.5f}{extra_q}"
+                        f"max={m_eng['max_abs']:.2e} pf={pf_cos:.5f} kv={kv_text}{extra_q}"
                     )
                     results.append(rec)
 
