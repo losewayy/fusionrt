@@ -1285,8 +1285,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             break;
         }
     }
-    const bool unit_offset_norms = norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" ||
-                                   norm_arch == "qwen35" || norm_arch == "qwen35moe" || norm_arch == "qwen3_next";
+    const bool qwen_gdn = norm_arch == "qwen35" || norm_arch == "qwen35moe" || norm_arch == "qwen3_next";
+    const bool unit_offset_norms = norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" || qwen_gdn;
     const auto load_st_norm = [&](const std::string& key, int width, bool apply_offset) {
         auto t = width > 0 ? req(key, {width}) : req(key);
         return apply_offset ? unit_offset_norm_host(std::move(t)) : to_f32_host(std::move(t));
@@ -1329,7 +1329,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", 1e-6f));
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
     float default_prf = norm_arch == "mimo_v2_flash" ? (1.0f / 3.0f) : 1.0f;
-    if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim < hd)
+    // HF Qwen3.5 (dense and MoE) and Qwen3-Next default to quarter-head RoPE.
+    if (qwen_gdn) default_prf = 0.25f;
+    if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim <= hd)
         default_prf = static_cast<float>(rdim) / static_cast<float>(hd);
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
