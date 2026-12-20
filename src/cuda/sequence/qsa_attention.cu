@@ -1,5 +1,6 @@
 #include "qsa_attention_impl.cuh"
 #include "qsa_prompt.h"
+#include "../qwen4_prompt_math.h"
 
 namespace fusionrt::cuda_ops {
 

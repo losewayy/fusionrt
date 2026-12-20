@@ -2,7 +2,6 @@
 
 #include <climits>
 #include "qsa_attention.h"
-#include "../qwen4_prefill_policy.h"
 #include "../cuda_common.cuh"
 #include "attention_common.cuh"
 #include "attention_mma.cuh"

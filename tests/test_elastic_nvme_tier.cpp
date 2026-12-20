@@ -8,6 +8,7 @@
 #include "io/packed_weights.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "cuda/sequence/qsa_attention.h"
 #include "fusionrt/cuda_backend.h"
 #endif
 
@@ -37,18 +38,27 @@ using namespace fusionrt;
 static void test_canonical_prompt_scope() {
     using namespace qwen4_prefill;
     CHECK(aligned_checkpoint(17600) && !aligned_checkpoint(17603) && !aligned_checkpoint(0));
-    CHECK(!active && !short_rows(4));
+    const auto check_mode = [](bool prompt) {
+        CHECK(active == prompt && short_rows(4) == prompt);
+#ifdef FUSIONRT_ENABLE_CUDA
+        // Check the same thread-local mode from the separately compiled CUDA launcher.
+        const auto splits = cuda_ops::qsa_sparse_gqa_splits(4, 2, 512, 256, 16);
+        CHECK(prompt ? splits == 1 : splits > 1);
+#endif
+    };
+    check_mode(false);
     {
         const ScopedPromptMath prompt(true);
-        CHECK(active && short_rows(2) && short_rows(4) && short_rows(15));
+        check_mode(true);
+        CHECK(short_rows(2) && short_rows(15));
         CHECK(!short_rows(1) && !short_rows(16));
         {
             const ScopedPromptMath verify(false);
-            CHECK(!active && !short_rows(4));
+            check_mode(false);
         }
-        CHECK(active);
+        check_mode(true);
     }
-    CHECK(!active);
+    check_mode(false);
 }
 
 static void test_nvme_page_store_roundtrip() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/types.h"
+#include "qwen4_prompt_math.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -97,15 +98,6 @@ inline bool enabled() noexcept {
     return value;
 }
 
-inline thread_local bool active = false;
-class ScopedPromptMath {
-    bool old_;
-public:
-    explicit ScopedPromptMath(bool begin) noexcept : old_(active) { active = begin; }
-    ~ScopedPromptMath() { active = old_; }
-    ScopedPromptMath(const ScopedPromptMath&) = delete;
-    ScopedPromptMath& operator=(const ScopedPromptMath&) = delete;
-};
 inline bool short_rows(int rows) noexcept { return active && rows >= 2 && rows < kCheckpointRows; }
 inline bool aligned_checkpoint(int tokens) noexcept { return tokens > 0 && tokens % kCheckpointRows == 0; }
 
