@@ -149,7 +149,9 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
                 slot.tasks[slot.task_count++] = {copy.source, host, offset, len};
             } else if (use_direct) {
                 thread_local DirectMappedReader::ThreadScratch scratch;
-                if (direct_reader_->pack_source_or_fallback(copy.source, host, offset, len, scratch)) {
+                // CPU misses may have already touched the raw weights before promotion.
+                if (direct_reader_->pack_source_or_fallback(
+                        copy.source, host, offset, len, scratch, /*reuse_resident=*/true)) {
                     direct_bytes += len;
                 }
             } else {
