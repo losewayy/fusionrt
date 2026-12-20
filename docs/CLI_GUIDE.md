@@ -136,6 +136,20 @@ fusionrt serve --model ./model.gguf --lazy --idle-sleep 60 --idle-unload 300
 | `sleeping` | true | true | 唤醒已加载的模型 |
 | `ready` | true | false | 使用当前模型 |
 
+#### 健康检查与流式错误
+
+检查 `GET /health` 时，把 HTTP 状态码和 `lifecycle` 一起看。仅凭 `service_ready=false` 重启服务，会打断正常的按需加载流程。
+
+| 观测结果 | 客户端处理 |
+|---|---|
+| HTTP 200，`unloaded` 或 `sleeping` | 可直接提交推理请求。若使用 `--lazy`，一直轮询等待 `ready` 无法触发首次加载。 |
+| HTTP 200，`ready` | 可提交请求。即使 `warmup_state=warming`，服务也可以在后台预热锁页缓存期间推理。 |
+| HTTP 503，`fatal_gpu_error` | 停止向该进程发送推理请求，记录 `fatal_error` 并重启服务。新请求和仍在队列中等待执行的推理请求都会收到 503。 |
+
+推理请求也可能因队列已满收到 503。此时先查 `/health` 确认原因。若 `stalled=true`，可用 `stall_phase`、`stall_detail` 和 `stall_seconds` 定位停滞阶段。停滞告警本身不会终止生成，也不会单独使健康检查返回 503。
+
+SSE 已经开始后，HTTP 状态码无法反映后续推理失败。`/v1/completions` 和 `/v1/chat/completions` 的客户端应检查每个 JSON 数据帧的顶层 `error` 字段，收到错误后即使看到 `[DONE]` 也应将本次请求记为失败。`/v1/responses` 和 `/v1/messages` 的客户端应处理 `event: error`。
+
 #### 跨进程复用文本前缀（CUDA）
 
 为 `serve` 或 `run` 指定 `--kv-cache-dir`，下次启动时指向同一目录。示例使用本机私有目录。

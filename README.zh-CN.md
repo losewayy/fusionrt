@@ -42,6 +42,8 @@ ctest --test-dir build --output-on-failure
 
 CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，首问需等待加载。空闲时可用 `--idle-sleep SEC` 休眠并保留权重，或用 `--idle-unload SEC` 卸载权重。两项默认关闭，都从队列进入空闲时开始计时。查看 `GET /health` 的 `lifecycle` 可区分未加载（`unloaded`）、就绪（`ready`）和休眠（`sleeping`）。
 
+休眠或已卸载时，`GET /health` 返回 HTTP 200 和 `service_ready=false`，仍可发送推理请求。若返回 HTTP 503 且 `lifecycle=fatal_gpu_error`，请记录 `fatal_error` 并重启服务。流式请求即使收到 HTTP 200，也要检查[流内错误](docs/CLI_GUIDE.md#健康检查与流式错误)。Chat 和 Completions 在报错后仍可能发送 `[DONE]`。
+
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 
 裁剪会话历史前，可以将文本或图文请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`。两个接口均返回 `input_tokens`，无需加载模型。缓存用量的核对方法见[生成前计算输入长度](docs/CLI_GUIDE.md#生成前计算输入长度)。

@@ -44,6 +44,8 @@ If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed
 
 CUDA `serve --lazy` defers loading weights until the first inference request passes input validation. That request pays the load cost. To release resources between requests, set `--idle-sleep SEC` to keep weights loaded or `--idle-unload SEC` to unload them. Both timers start when the queue becomes idle and default to off. Check `lifecycle` in `GET /health` for `unloaded`, `ready`, or `sleeping`.
 
+A sleeping or unloaded server returns HTTP 200 with `service_ready=false` and can still accept inference requests. If `GET /health` returns HTTP 503 with `lifecycle=fatal_gpu_error`, record `fatal_error` and restart the server. For streaming requests, check the stream for errors even after HTTP 200. Chat and Completions can send `[DONE]` after an error.
+
 On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes across restarts. Allow idle unload to finish before stopping the server. Resend the full history after restart and check `disk_prefix.hits` and `disk_prefix.restored_tokens` in `GET /health`. In-memory reuse also contributes to the request log’s `cached_tokens`.
 
 To size a text or image request before trimming history, send its body to `POST /v1/messages/count_tokens` or `POST /v1/responses/input_tokens`. Both return `input_tokens` without loading the model. See [input counting](docs/CLI_GUIDE.md#生成前计算输入长度) for cache accounting.
