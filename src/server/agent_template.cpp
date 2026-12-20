@@ -397,12 +397,9 @@ std::optional<JsonValue> parse_gemma4_value(std::string_view& s, int depth = 0) 
         if (!s.empty() && s.front() == '}') { s.remove_prefix(1); return JsonValue(std::move(obj)); }
         while (!s.empty()) {
             skip_space(s);
+            if (s.empty()) return {};
             std::string key;
-            if (s.starts_with(gemma_quote)) {
-                auto kv = parse_gemma4_value(s, depth + 1);
-                if (!kv || !kv->is_string()) return {};
-                key = kv->as_string();
-            } else if (s.front() == '"') {
+            if (s.starts_with(gemma_quote) || s.front() == '"') {
                 auto kv = parse_gemma4_value(s, depth + 1);
                 if (!kv || !kv->is_string()) return {};
                 key = kv->as_string();
@@ -416,8 +413,7 @@ std::optional<JsonValue> parse_gemma4_value(std::string_view& s, int depth = 0) 
             if (s.empty() || s.front() != ':') return {};
             s.remove_prefix(1);
             auto val = parse_gemma4_value(s, depth + 1);
-            if (!val) return {};
-            obj[std::move(key)] = std::move(*val);
+            if (!val || !obj.emplace(std::move(key), std::move(*val)).second) return {};
             skip_space(s);
             if (!s.empty() && s.front() == ',') { s.remove_prefix(1); continue; }
             if (!s.empty() && s.front() == '}') { s.remove_prefix(1); return JsonValue(std::move(obj)); }
@@ -1431,7 +1427,10 @@ void ToolParser::drain(bool final) {
             const auto close_tag = mode_ == Mode::gemma4_call ? gemma_call_close : ds_calls_close;
             const auto found = view.find(close_tag, payload_start_);
             if (found == view.npos && !final) return;
-            const size_t payload_end = found != view.npos ? found : view.size();
+            // DeepSeek can contain individually closed calls before a truncated
+            // group end. Gemma's end marker closes the invocation itself.
+            const size_t payload_end = found != view.npos ? found :
+                (mode_ == Mode::deepseek_call ? view.size() : 0);
             const size_t end = found != view.npos ? found + close_tag.size() : view.size();
             if (found == view.npos) truncated_call_ = true;
             const bool call = payload_end > payload_start_ &&

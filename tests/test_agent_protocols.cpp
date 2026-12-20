@@ -588,6 +588,20 @@ static void test_model_behavior_and_jinja_edge_cases() {
               g4_calls[0].arguments.at("city").as_string() == "Lyon, FR: 69000",
               "Gemma4 named forced-tool parser handles commas/colons inside <|\"> strings");
 
+        const auto reject_gemma = [&](std::string_view tail, bool truncated) {
+            std::string fallback;
+            ToolParser parser(g4_named, g4_named_prompt, [&](auto text) { fallback += text; },
+                              [&](ToolCall) { check(false, "Gemma4 must not publish an unfinished or ambiguous call"); });
+            for (const char c : tail) parser.push(std::string_view(&c, 1));
+            parser.finish();
+            check(parser.truncated_call() == truncated && fallback == tail,
+                  "Gemma4 preserves the generated tail without the forced prefix");
+        };
+        reject_gemma(R"(city:"Lyon"})", true);
+        reject_gemma(R"(city:"Lyon","city":"Paris"}<tool_call|>)", false);
+        reject_gemma(R"(args:{a:1,a:2}}<tool_call|>)", false);
+        reject_gemma("city:1,   <tool_call|>", false);
+
         // DeepSeek-V4: forced tool must NOT inject tool prefix into open <think>\n; disabling thinking enables forced prefix.
         const auto dsv4_tok = make_family_tok("deepseek_v4", "deepseek-v3",
             "{{ '<\xef\xbd\x9c" "User\xef\xbd\x9c><\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>' }}",
