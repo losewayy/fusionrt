@@ -278,11 +278,15 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
     const int draft_context = draft ? draft->weights_.config().dense.max_seq_len : 0;
     const bool reuse = !keep_state && options.reuse_prefix && options.inputs_embeds.empty();
+    // Recurrent and NextN models need more than KV pages to resume a prompt.
+    const bool cache_output = reuse && sessions_.page_table().vk_buffer && !sessions_.gdn_count() &&
+                              !native_mtp && max_new_tokens > 0;
+    VulkanPromptOutput output;
     const bool started = !cancel();
     int cached = 0;
     if (started) {
         if (keep_state) sessions_.discard_slot_tokens();
-        else cached = sessions_.begin_slot(ctx, tokens, reuse);
+        else cached = sessions_.begin_slot(ctx, tokens, reuse, cache_output ? &output : nullptr, greedy);
         sessions_.start_turn(ctx, weights_, start_pos == 0 && !cached, !keep_state && !cached);
         // NextN catch-up restarts at token zero even when the trunk resumes.
         if (cached && native_mtp) sessions_.reset_gdn_from(ctx, trunk_gdn_count());
@@ -302,6 +306,12 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         ? options.prefix_anchor_tokens : 0;
     auto logits = prefill_vulkan(ctx, std::span(tokens).subspan(cached), start_pos + cached,
                                  options, prefilled, max_new_tokens > 0, greedy_id, checkpoint_at, anchor);
+    if (cached == prompt_len) {
+        selected_id = output.greedy_id;
+        logits = output.logits;
+    } else if (cache_output && cached + prefilled == prompt_len) {
+        output = {prompt_len, selected_id, logits};
+    }
     const auto tp1 = Clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -602,7 +612,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     }
     if (keep_state && gen_count && pos < start_pos + static_cast<int>(tokens.size())) decode(tokens.back(), false);
     cancelled = cancelled || cancel();
-    if (started && reuse && !cancelled) sessions_.save_slot(ctx, std::span(tokens).first(pos));
+    if (started && reuse && !cancelled) sessions_.save_slot(ctx, std::span(tokens).first(pos), std::move(output));
     const auto td1 = Clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 

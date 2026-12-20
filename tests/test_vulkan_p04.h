@@ -102,6 +102,24 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     };
     check(b, cold_b, hybrid ? page : page + 5);
     check(a, cold_a, hybrid ? page : page + 8);
+    if (!hybrid) {
+        const int length = static_cast<int>(a.size());
+        check(a, cold_a, length);
+        // A saved greedy ID cannot serve a sampled request. Once unmasked
+        // logits are saved, a different seed must sample that row afresh.
+        reuse.sampling.temperature = .8f;
+        reuse.sampling.top_k = 8;
+        reuse.sampling.seed = 17;
+        auto fresh = reuse;
+        fresh.reuse_prefix = false;
+        fresh.on_prefill = {};
+        check(a, dense.generate_vulkan(vk, a, generated, nullptr, false, 0, -1, fresh), length - 1);
+        fresh.sampling.seed = reuse.sampling.seed = 53;
+        check(a, dense.generate_vulkan(vk, a, generated, nullptr, false, 0, -1, fresh), length);
+        auto changed = a;
+        changed.back() = (changed.back() + 1) % cfg.vocab_size;
+        check(changed, dense.generate_vulkan(vk, changed, generated, nullptr, false, 0, -1, fresh), length - 1);
+    }
     if (hybrid) {
         auto branch = a;
         auto& first = branch[reuse.prefix_anchor_tokens];

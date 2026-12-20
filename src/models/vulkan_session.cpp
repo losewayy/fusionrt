@@ -97,17 +97,21 @@ void VulkanSessionManager::copy_slot_gdn(VkContext& ctx, std::span<const VulkanG
     if (!batch.ops.empty()) ctx.dispatch_batched(batch.ops, false);
 }
 
-int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> prompt, bool reuse) {
+int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> prompt, bool reuse,
+                                     VulkanPromptOutput* output, bool greedy) {
     if (!page_table_.vk_buffer) return 0;
     if (prompt.empty()) throw std::invalid_argument("Empty Vulkan prefix");
     size_t source = slots_.size(), matched = 0, shared = 0;
     for (size_t i = 0; reuse && i < slots_.size(); ++i) {
         const auto& saved = slots_[i].tokens;
         const auto common = static_cast<size_t>(std::mismatch(saved.begin(), saved.end(), prompt.begin(), prompt.end()).first - saved.begin());
-        // Re-run at least the last prompt row to produce fresh logits. For a
-        // recurrent trunk only an exact checkpoint boundary is reusable.
+        // Replaying the final row as a single-token decode can change the
+        // attention reduction and even the sampled continuation.
+        const auto& prediction = slots_[i].output;
+        const bool exact = output && common == prompt.size() && static_cast<size_t>(prediction.tokens) == common &&
+                           (greedy ? prediction.greedy_id >= 0 : !prediction.logits.empty());
         const auto checkpoint = static_cast<size_t>(slots_[i].prefix_tokens);
-        auto usable = gdn_states_.empty() ? std::min(common, prompt.size() - 1) :
+        auto usable = gdn_states_.empty() ? (exact ? common : std::min(common, prompt.size() - 1)) :
             common == saved.size() && common < prompt.size() ? common :
             checkpoint <= common && checkpoint < prompt.size() ? checkpoint : 0;
         const auto anchor = static_cast<size_t>(slots_[i].anchor_tokens);
@@ -141,10 +145,14 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
         }
     }
     const bool exact_state = shared && shared == slots_[source].tokens.size();
+    if (output && shared == prompt.size()) {
+        if (target == source) *output = std::move(next.output);
+        else *output = slots_[source].output;
+    }
     active_ = target;
-    next.anchor_tokens = shared && slots_[source].anchor_tokens <= shared ? slots_[source].anchor_tokens : 0;
-    next.tokens.clear();
-    next.prefix_tokens = 0;
+    const int anchor = shared && slots_[source].anchor_tokens <= shared ? slots_[source].anchor_tokens : 0;
+    next.clear_history();
+    next.anchor_tokens = anchor;
     table_dirty_ = true;
     if (shared) {
         const auto& previous = slots_[source];
@@ -154,12 +162,13 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
     return static_cast<int>(shared);
 }
 
-void VulkanSessionManager::save_slot(VkContext& ctx, std::span<const int32_t> tokens) {
+void VulkanSessionManager::save_slot(VkContext& ctx, std::span<const int32_t> tokens, VulkanPromptOutput output) {
     if (!page_table_.vk_buffer) return;
     auto& slot = slots_[active_];
     trim_slot(slot, (tokens.size() + page_tokens - 1) / page_tokens);
     copy_slot_gdn(ctx, slot.gdn, false);
     slot.tokens.assign(tokens.begin(), tokens.end());
+    slot.output = std::move(output);
     slot.recently_used = ++access_clock_;
 }
 
@@ -172,8 +181,7 @@ void VulkanSessionManager::checkpoint_slot(VkContext& ctx, int tokens) {
 
 void VulkanSessionManager::discard_slot_tokens() {
     if (slots_.empty()) return;
-    slots_[active_].tokens.clear();
-    slots_[active_].prefix_tokens = 0;
+    slots_[active_].clear_history();
 }
 
 void VulkanSessionManager::prepare_pages(VkContext& ctx, int first, int end) {
@@ -188,8 +196,7 @@ void VulkanSessionManager::prepare_pages(VkContext& ctx, int first, int end) {
         }
         if (victim == slots_.size()) throw std::logic_error("Vulkan KV page pool exhausted by active slot");
         trim_slot(slots_[victim], 0);
-        slots_[victim].tokens.clear();
-        slots_[victim].prefix_tokens = 0;
+        slots_[victim].clear_history();
     };
     while (slot.pages.size() < needed) {
         while (free_pages_.empty()) evict();
@@ -344,8 +351,7 @@ void VulkanSessionManager::restore_gdn_checkpoint(VkContext& ctx, std::span<cons
 void VulkanSessionManager::clear_pages() {
     for (auto& slot : slots_) {
         trim_slot(slot, 0);
-        slot.tokens.clear();
-        slot.prefix_tokens = 0;
+        slot.clear_history();
     }
     table_dirty_ = true;
 }

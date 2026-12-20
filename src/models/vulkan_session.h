@@ -22,6 +22,14 @@ struct VulkanGdnCheckpoint {
     Tensor conv, ssm;
 };
 
+// The last prompt row is separate from the generated continuation. Retain
+// either the device argmax or unmasked scores, never a stochastic draw.
+struct VulkanPromptOutput {
+    int tokens = 0;
+    int32_t greedy_id = -1;
+    std::vector<float> logits;
+};
+
 class VulkanSessionManager {
 public:
     VulkanSessionManager() = default;
@@ -34,8 +42,9 @@ public:
     VulkanCacheInfo cache_info() const;
     void configure_slots(int count);
     void allocate_page_table(VkContext&, int context, const Tensor& extra_cache);
-    int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse);
-    void save_slot(VkContext&, std::span<const int32_t> tokens);
+    int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse,
+                   VulkanPromptOutput* output = nullptr, bool greedy = false);
+    void save_slot(VkContext&, std::span<const int32_t> tokens, VulkanPromptOutput output = {});
     void checkpoint_anchor(VkContext&, int tokens);
     void checkpoint_slot(VkContext&, int tokens);
     void discard_slot_tokens();
@@ -65,11 +74,17 @@ private:
     void copy_gdn_state(VkContext&, size_t first, size_t end, bool restore) const;
     struct Slot {
         std::vector<int32_t> tokens;
+        VulkanPromptOutput output;
         std::vector<uint32_t> pages;
         std::vector<VulkanGdnCheckpoint> gdn, prefix_gdn;
         int prefix_tokens = 0;
         int anchor_tokens = 0;
         uint64_t recently_used = 0;
+        void clear_history() {
+            tokens.clear();
+            output = {};
+            prefix_tokens = anchor_tokens = 0;
+        }
     };
     void trim_slot(Slot&, size_t pages);
     void clear_pages();
