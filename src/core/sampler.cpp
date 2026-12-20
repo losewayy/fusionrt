@@ -33,9 +33,13 @@ static constexpr auto better = [](const Sampler::Distribution::value_type& a, co
     return a.first != b.first ? a.first > b.first : a.second < b.second;
 };
 
-// Monotone buckets partition the work only. Keep the original double scores
-// and sort ties by id so that both softmax reductions run in their original order.
-static void sort_full_vocabulary(Sampler::Distribution& candidates) {
+static double relative_weight(double score, double best, double temperature) {
+    return score == best ? 1.0 : std::exp((score - best) / temperature);
+}
+
+// Return true for a certified nucleus, false for fully sorted scores that
+// still need the ordered softmax below.
+static bool prepare_full_vocabulary(Sampler::Distribution& candidates, const SamplingParams& params) {
     const size_t n = candidates.size();
     // Aim for log2(n) entries per bucket, using O(n / log n) offsets.
     const size_t buckets = n / std::bit_width(n);
@@ -43,7 +47,7 @@ static void sort_full_vocabulary(Sampler::Distribution& candidates) {
     const double high = first->first, low = last->first;
     if (buckets < 2 || high == low || !std::isfinite(high)) {
         std::sort(candidates.begin(), candidates.end(), better);
-        return;
+        return false;
     }
     const double scale = static_cast<double>(buckets - 1) / (high - low);
     const auto bucket = [&](double score) { return static_cast<size_t>((high - score) * scale); };
@@ -52,12 +56,45 @@ static void sort_full_vocabulary(Sampler::Distribution& candidates) {
     std::exclusive_scan(ends.begin(), ends.end(), ends.begin(), size_t{0});
     Sampler::Distribution sorted(n);
     for (const auto& entry : candidates) sorted[ends[bucket(entry.first)]++] = entry;
+    // For n nonnegative weights each summation has relative error at most
+    // gamma_n = n*u/(1-n*u), u = epsilon/2. Allow both orders and the
+    // cutoff multiplication. The maximum contributes 1, so subnormal
+    // rounding cannot exhaust this margin. Keep raw scores for fallback.
+    double lower = 0, upper = 0;
+    bool certify = params.top_p < 1;
+    if (certify) {
+        double mass = 0;
+        for (const auto& entry : sorted)
+            mass += relative_weight(entry.first, high, params.temperature);
+        const double cutoff = mass * params.top_p;
+        const double margin = mass * (4 * std::numeric_limits<double>::epsilon() * n);
+        lower = cutoff - margin;
+        upper = cutoff + margin;
+    }
     size_t start = 0;
+    double retained = 0;
     for (size_t end : ends) {
         std::sort(sorted.begin() + start, sorted.begin() + end, better);
+        for (size_t i = start; certify && i < end; ++i) {
+            const auto [score, id] = sorted[i];
+            const double weight = relative_weight(score, high, params.temperature);
+            if (weight < params.min_p) {
+                candidates.resize(i);
+                return true;
+            }
+            candidates[i] = {weight, id};
+            retained += weight;
+            if (retained >= upper) {
+                candidates.resize(i + 1);
+                return true;
+            }
+            // An ambiguous comparison requires the original ordered sum.
+            if (retained >= lower) certify = false;
+        }
         start = end;
     }
     candidates.swap(sorted);
+    return false;
 }
 
 static Sampler::Distribution finalize_candidates(Sampler::Distribution candidates,
@@ -65,10 +102,12 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
     if (candidates.empty()) throw std::invalid_argument("Sampling found no selectable logits");
     size_t k = params.temperature <= 0 ? 1 : candidates.size();
     if (params.top_k > 0) k = std::min(k, static_cast<size_t>(params.top_k));
-    // Full-vocabulary sampling needs a total ordering. Avoid building and
-    // draining a heap of the entire vocabulary for every sampled row.
-    if (params.top_k == 0 && k > 1) sort_full_vocabulary(candidates);
-    else if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
+    if (params.top_k == 0 && k > 1) {
+        if (prepare_full_vocabulary(candidates, params)) {
+            draw_required = true;
+            return candidates;
+        }
+    } else if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
     else std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), better);
     if (k == 1) return {{1.0, candidates.front().second}};
     draw_required = true;
@@ -76,7 +115,7 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
     double mass = 0.0;
     for (size_t i = 0; i < k; ++i) {
         auto& score = candidates[i].first;
-        score = score == best ? 1.0 : std::exp((score - best) / params.temperature);
+        score = relative_weight(score, best, params.temperature);
         mass += score;
     }
 

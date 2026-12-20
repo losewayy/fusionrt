@@ -492,7 +492,7 @@ void test_http_response_pipe_budget() {
         p.repeat_penalty = 1.13f;
         p.presence_penalty = .5f;
         p.prompt_tokens = 2;
-        for (int trial = 0; trial < 6; ++trial) {
+        for (int trial = 0; trial < 30; ++trial) {
             for (auto& score : scores) score = (static_cast<int>(gen() % 1024) - 512) / 64.f;
             scores[0] = -0.f;
             scores[1] = 0.f;
@@ -504,6 +504,18 @@ void test_http_response_pipe_budget() {
             p.top_k = 0;
             p.top_p = trial == 1 ? .95f : 1.f;
             p.min_p = trial == 2 ? .05f : 0.f;
+            if (trial >= 6) {
+                p.top_p = .95f;
+                p.temperature = trial % 2 ? .3f : 1.25f;
+                p.min_p = trial % 3 ? 0.f : .05f;
+            }
+            if (trial >= 6 && trial <= 8) {
+                // The first cumulative weight is exactly the top-p cutoff.
+                // Both adjacent float cutoffs are checked below as well.
+                std::fill(scores.begin(), scores.end(), -1e6f);
+                scores[0] = scores[1] = 1.f;
+                p.top_p = trial == 6 ? .5f : std::nextafter(.5f, trial == 7 ? 0.f : 1.f);
+            }
             auto reference = p;
             reference.top_k = vocab;
             require(Sampler::distribution(scores.data(), vocab, history, p) ==
