@@ -167,7 +167,17 @@ Use a long enough prompt to activate the CUDA shared double window. For example,
 python scripts/compare_logits.py --prefill-cpu-share -- --model $model --token-ids $ids --moe-global-arena --moe-dynamic-cache --no-moe-fprof
 ```
 
-This runs prefill twice with automatic placement. The reference disables CPU sharing via `FUSIONRT_PREFILL_CPU_SHARE=0`. The candidate clears that variable in the child process to request the default policy. The comparison requires matching placement and window sizes, one shared window plan per run and a positive planned CPU share only in the candidate. If those conditions fail, the script exits with code 2. The `planned_cpu_share` field describes the initial plan. The scheduler may change the share or send no routes to the CPU on some layers.
+This runs prefill twice with automatic placement. The reference disables CPU sharing via `FUSIONRT_PREFILL_CPU_SHARE=0`. The candidate clears that variable in the child process to request the default policy. The comparison requires matching initial placement, window sizes and window call counts. Each run must report one plan and one completed shared prefill phase. Only the candidate must plan CPU sharing and actually execute CPU routes. Missing evidence, inconsistent counters or an unused CPU plan produce exit code 2.
+
+`planned_cpu_share` records the initial policy. The `shared_prefill` array contains the reference and candidate execution counters in that order. The same counters appear in the server log under `MoE shared prefill completed`.
+
+| Counter | Scope within the shared phase |
+| --- | --- |
+| `window_calls` | Retired layer windows. Multiple chunks can visit the same layer more than once. |
+| `cpu_calls` | Window calls in which the CPU computed at least one cold route. |
+| `cpu_routes` | Token and expert pairs actually processed by the CPU, including repeated uses of an expert. |
+
+The counters exclude decode and work outside the shared window. Equal counts do not establish that the same experts ran on the same devices.
 
 Check `different_values` and `max_abs` across the final vocabulary row. A difference establishes sensitivity to the execution path. Determining which result is more accurate requires an independent reference. Run the comparison tool's CPU-only tests with `python -m unittest discover -s tests -p test_compare_logits.py`.
 

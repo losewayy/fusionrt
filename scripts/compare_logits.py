@@ -78,7 +78,17 @@ def window_plan(log, automatic):
     plan = {key: int(fields[key]) for key in ("layers", "borrowed_slots", "borrowed_bytes")}
     if "donor_pools" in fields:
         plan["donor_pools"] = int(fields["donor_pools"])
-    return plan, share
+    completed = [line for line in log.splitlines() if line.startswith("MoE shared prefill completed: ")]
+    if len(completed) != 1:
+        raise ValueError("Expected one completed shared prefill report")
+    counts = dict(item.split("=", 1) for item in completed[0].split() if "=" in item)
+    work = {key: int(counts[key]) for key in ("window_calls", "cpu_calls", "cpu_routes")}
+    calls, cpu, routes = work["window_calls"], work["cpu_calls"], work["cpu_routes"]
+    if calls <= 0 or not 0 <= cpu <= calls or routes < cpu or (cpu == 0 and routes != 0):
+        raise ValueError("Inconsistent shared prefill counters")
+    if automatic != (cpu > 0):
+        raise ValueError("Expected CPU execution only in the automatic prefill run")
+    return plan, share, work
 
 
 @dataclass
@@ -89,6 +99,7 @@ class Run:
     layout: str
     window: dict | None
     share: float | None
+    work: dict | None
 
 
 def run(exe, args, mode, count, output, automatic=False):
@@ -115,7 +126,7 @@ def run(exe, args, mode, count, output, automatic=False):
     # Dense layers in mixed architectures report zero slots.
     if count is not None and (layout != "explicit" or count not in sizes or set(sizes) - {0, count}):
         raise ValueError(f"Requested {count} experts per layer, got {sizes}")
-    window, share = window_plan(proc.stderr, automatic) if count is None else (None, None)
+    window, share, work = window_plan(proc.stderr, automatic) if count is None else (None, None, None)
     meta = json.loads(proc.stdout)
     logits = read_logits_binary(output)
     if not isinstance(meta["tokens"], list) or not meta["tokens"]:
@@ -123,7 +134,7 @@ def run(exe, args, mode, count, output, automatic=False):
     rows = len(meta["tokens"]) if mode == "step" else 1
     if meta["mode"] != mode or logits.shape != (rows, meta["vocab_size"]):
         raise ValueError("Inconsistent eval-logits output")
-    return Run(meta, logits, sizes, layout, window, share)
+    return Run(meta, logits, sizes, layout, window, share, work)
 
 
 def main():
@@ -157,7 +168,9 @@ def main():
                 raise ValueError("Both runs resolved to the same resident count")
             result = compare(a.logits, b.logits)
             if opts.prefill_cpu_share:
-                result.update(window=a.window, planned_cpu_share=[a.share, b.share])
+                if a.work["window_calls"] != b.work["window_calls"]:
+                    raise ValueError("Shared window call count changed between runs")
+                result.update(window=a.window, planned_cpu_share=[a.share, b.share], shared_prefill=[a.work, b.work])
             print(json.dumps(dict(mode=mode, experts=opts.experts, resident=resident,
                                   kv_dtype=a.meta["kv_dtype"], graph=a.meta["graph"], **result)))
             return int(result["different_values"] != 0)

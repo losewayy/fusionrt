@@ -935,6 +935,9 @@ void CudaSharedExpertPrefill::finish() {
     FUSIONRT_CUDA_CHECK(upload);
     FUSIONRT_CUDA_CHECK(compute);
     if (failure_) std::rethrow_exception(failure_);
+    if (started_)
+        std::fprintf(stderr, "MoE shared prefill completed: window_calls=%zu cpu_calls=%zu cpu_routes=%zu\n",
+                     consumed_, cpu_calls_, cpu_routes_);
 }
 
 CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {

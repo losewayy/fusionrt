@@ -1739,6 +1739,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 cpu_prepared_w.get(), nullptr, offloaded_span, l2_ptr, mapped);
             hybrid_cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu_t0).count();
             if (cold > 0) {
+                shared_prefill->record_cpu_routes(static_cast<size_t>(cold));
                 auto cpu_dev = cuda_scratch(ctx, {M, H});
                 FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cpu_dev.ptr(), hybrid_host_out, cpu_dev.nbytes(),
                                                     cudaMemcpyHostToDevice, stream));

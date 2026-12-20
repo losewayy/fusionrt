@@ -34,6 +34,11 @@ public:
     int prepare_selected(const CudaSparseMoELayer&, cudaStream_t, std::span<const uint8_t> selected);
     std::span<const int32_t> host_locations(const CudaSparseMoELayer&) const;
     bool hybrid_cpu_share() const { return hybrid_cpu_share_; }
+    // Called by the dispatch thread after a successful nonempty CPU projection.
+    void record_cpu_routes(size_t routes) {
+        ++cpu_calls_;
+        cpu_routes_ += routes;
+    }
     double next_hybrid_share(size_t layer_index) const;
     void observe_hybrid_layer(size_t layer_index, int cpu_experts, int gpu_experts,
                               double cpu_ms, double total_ms);
@@ -120,6 +125,8 @@ private:
     bool stopping_ = false;
     bool started_ = false;
     bool drained_ = false;
+    size_t cpu_calls_ = 0;
+    size_t cpu_routes_ = 0;
     bool hybrid_cpu_share_ = false;
     double hybrid_share_ = 0.0;
     double ab_gpu_ms_ = 0.0;

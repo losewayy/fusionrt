@@ -14,7 +14,8 @@ from scripts import compare_logits
 
 
 class PlacementTest(unittest.TestCase):
-    def run_pair(self, slots="2,1", share=" hybrid_cpu_share=0.5", window="2", value=0.0, fixed=False):
+    def run_pair(self, slots="2,1", share=" hybrid_cpu_share=0.5", window="2", value=0.0, fixed=False,
+                 reference=(2, 0, 0), candidate=(2, 1, 3)):
         calls = []
 
         def evaluate(cmd, env, **kwargs):
@@ -27,6 +28,9 @@ class PlacementTest(unittest.TestCase):
             if not fixed and (window or not second):
                 log += (f"MoE readonly prefill: shared double window layers=2 borrowed_slots={window if second else 2}"
                         f" borrowed_bytes=128{share if second else ''}\n")
+                counts_work = candidate if second else reference
+                if counts_work:
+                    log += "MoE shared prefill completed: window_calls=%d cpu_calls=%d cpu_routes=%d\n" % counts_work
             meta = dict(tokens=[1, 0], model_arch="x", backend="cuda", weight_dtype="q4",
                         kv_dtype="fp16", graph=True, fused=True, mode="prefill", vocab_size=2)
             Path(cmd[-1]).write_bytes(struct.pack("<4sii2f", b"FRLG", 1, 2, 1., value if second else 0.))
@@ -46,6 +50,8 @@ class PlacementTest(unittest.TestCase):
         rc, result = self.run_pair(value=0.25)
         self.assertEqual(rc, 1)
         self.assertEqual(result["planned_cpu_share"], [None, 0.5])
+        self.assertEqual(result["shared_prefill"], [dict(window_calls=2, cpu_calls=0, cpu_routes=0),
+                                                     dict(window_calls=2, cpu_calls=1, cpu_routes=3)])
         self.assertEqual(result["top1_hits"], 1)
         self.assertEqual(result["different_values"], 1)
         self.assertEqual(result["max_abs"], 0.25)
@@ -53,6 +59,14 @@ class PlacementTest(unittest.TestCase):
     def test_missing_or_inconsistent_plans(self):
         for changes in (dict(slots="1,2"), dict(window="3"), dict(window=""), dict(share=""),
                         dict(share=" hybrid_cpu_share=nan"), dict(share=" hybrid_cpu_share=0")):
+            with self.subTest(**changes), self.assertRaises(SystemExit) as failure:
+                self.run_pair(**changes)
+            self.assertEqual(failure.exception.code, 2)
+
+    def test_require_actual_cpu_work_and_equal_window_calls(self):
+        for changes in (dict(reference=None), dict(candidate=None), dict(reference=(2, 1, 1)),
+                        dict(candidate=(2, 0, 0)), dict(candidate=(2, 0, 1)), dict(candidate=(2, 2, 1)),
+                        dict(candidate=(2, 3, 3)), dict(candidate=(4, 1, 3)), dict(reference=(2, 0, -1))):
             with self.subTest(**changes), self.assertRaises(SystemExit) as failure:
                 self.run_pair(**changes)
             self.assertEqual(failure.exception.code, 2)
