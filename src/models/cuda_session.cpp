@@ -1634,19 +1634,22 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             if (rank(candidate) > rank(best)) best = std::move(candidate);
         }
     };
-    for (size_t i = 0; i < cuda_slots_.size(); ++i) {
-        const auto& slot = cuda_slots_[i];
-        if (!slot) continue;
-        evaluate_candidate(i, false, slot->cached_tokens, slot->cached_images, slot->cached_fused, slot->last_used,
-                           slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, *slot);
-    }
-    for (size_t i = 0; i < archived_slots_.size(); ++i) {
-        const auto& archived = archived_slots_[i];
-        const auto& base = *cuda_slots_[0];
-        evaluate_candidate(i, true, archived.cached_tokens, archived.cached_images,
-                           archived.cached_fused, archived.last_used, archived.pages, archived.checkpoints,
-                           archived.mtp_kv_valid_len, base);
-    }
+    const auto select_memory = [&] {
+        for (size_t i = 0; i < cuda_slots_.size(); ++i) {
+            const auto& slot = cuda_slots_[i];
+            if (!slot) continue;
+            evaluate_candidate(i, false, slot->cached_tokens, slot->cached_images, slot->cached_fused, slot->last_used,
+                               slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, *slot);
+        }
+        for (size_t i = 0; i < archived_slots_.size(); ++i) {
+            const auto& archived = archived_slots_[i];
+            const auto& base = *cuda_slots_[0];
+            evaluate_candidate(i, true, archived.cached_tokens, archived.cached_images,
+                               archived.cached_fused, archived.last_used, archived.pages, archived.checkpoints,
+                               archived.mtp_kv_valid_len, base);
+        }
+    };
+    select_memory();
 
     bool imported_prefix = false;
     if (kv_disk_cache_ && model_disk_identity_ && images.empty() && length > best.prefix) {
@@ -1702,7 +1705,12 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 cuda_kv_pool_.truncate(destination.pages, 0);
                 clear_cuda_history();
                 spill_orphaned_archive_pages(ctx);
+                // The live destination is gone and archiving can move or evict
+                // donors. Rebuild the fallback from the surviving tables.
+                const bool had_prefix = best.prefix > 0;
                 best = {};
+                if (had_prefix) select_memory();
+                if (best.prefix >= disk_common) break;
                 prepared = true;
             }
             ++disk_prefix_.attempts;
@@ -1720,15 +1728,19 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 kv_disk_cache_->forget(disk_hit.path);
                 continue;
             }
+            auto fallback = std::exchange(best, Match{});
             const auto index = archived_slots_.size();
             restored->cached_fused = use_fused;
             evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
                 use_fused, restored->last_used, restored->pages, restored->checkpoints,
                 restored->mtp_kv_valid_len, destination);
-            if (best.prefix) {
+            if (best.prefix > fallback.prefix) {
                 archived_slots_.push_back(std::move(*restored));
                 imported_prefix = true;
-            } else cuda_kv_pool_.truncate(restored->pages, 0);
+            } else {
+                cuda_kv_pool_.truncate(restored->pages, 0);
+                best = std::move(fallback);
+            }
             break;
         }
     }

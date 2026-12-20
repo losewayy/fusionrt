@@ -1268,6 +1268,36 @@ void test_cuda_session_slots() {
             check_prefix(minimum - 1, true, 0);
             check_prefix(minimum, false, 0);
             check_prefix(minimum, true, minimum);
+            const auto corrupt_snapshots = [](const auto& directory) {
+                for (const auto& item : std::filesystem::directory_iterator(directory)) {
+                    if (item.path().extension() != ".frtkv") continue;
+                    std::fstream corrupt(item.path(), std::ios::binary | std::ios::in | std::ios::out);
+                    corrupt.seekg(-5, std::ios::end);
+                    char b = 0;
+                    corrupt.get(b);
+                    corrupt.seekp(-5, std::ios::end);
+                    corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
+                }
+            };
+            // A corrupt longer disk match must not hide a live prefix in a paused slot.
+            corrupt_snapshots(dense_dir);
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(dense);
+                model.set_num_slots(2);
+                model.configure_kv_disk_cache(dense_dir, 64 * mib, minimum);
+                model.init_synthetic(ctx, seed);
+                const std::vector<int32_t> prefix(a.begin(), a.begin() + minimum - 1);
+                turn(model, prefix, 1);
+                turn(model, short_turn, 1);
+                const auto result = turn(model, a, 2, &cached);
+                const auto stats = model.cuda_cache_memory().disk_prefix;
+                if (cached != static_cast<int>(prefix.size()) || stats.attempts != 1 || stats.hits || stats.restored_tokens)
+                    throw std::runtime_error("Bad disk match hid live KV: cached=" + std::to_string(cached) +
+                                             " attempts=" + std::to_string(stats.attempts));
+                if (result != turn(model, a, 2, nullptr, false))
+                    throw std::runtime_error("Live fallback after disk failure changed generation");
+            }
             std::filesystem::remove_all(dense_dir);
             // The saved answer extends beyond the prompt checkpoint. Raising
             // the restore minimum must also exclude that shorter checkpoint.
@@ -1308,17 +1338,6 @@ void test_cuda_session_slots() {
             const auto alternate = dtype == DType::F16 ? DType::F32 : DType::F16;
             replay(archive_cfg, seed, alternate);
             if (cached) throw std::runtime_error("Disk cache accepted changed KV dtype");
-            const auto corrupt_snapshots = [](const auto& directory) {
-                for (const auto& item : std::filesystem::directory_iterator(directory)) {
-                    if (item.path().extension() != ".frtkv") continue;
-                    std::fstream corrupt(item.path(), std::ios::binary | std::ios::in | std::ios::out);
-                    corrupt.seekg(-5, std::ios::end);
-                    char b = 0;
-                    corrupt.get(b);
-                    corrupt.seekp(-5, std::ios::end);
-                    corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
-                }
-            };
             // A bad exact match must not hide the valid shorter recurrent checkpoint.
             const auto mixed = root / "mixed";
             {
