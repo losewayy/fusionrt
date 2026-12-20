@@ -55,8 +55,9 @@ bool gemv_batched_q8_1_indexed(const void* x, const void* w, DType dtype, const 
 // Small packed-weight projection with explicit Q8_1 activation precision.
 // Returns false for unsupported types or shapes, without writing the output.
 bool supports_packed_gemv_q8_1(DType dtype);
+// Set decode_order for rows that must reproduce single-token IQ accumulation.
 bool packed_gemv_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
-                      cudaStream_t stream, GemvGeometry geometry = {});
+                      cudaStream_t stream, GemvGeometry geometry = {}, bool decode_order = false);
 
 bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
                           int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry);

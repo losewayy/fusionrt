@@ -71,7 +71,7 @@ __global__ void k_packed_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_
 
 template<DType Type>
 void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, int N, int K,
-            cudaStream_t stream, GemvGeometry geometry) {
+            cudaStream_t stream, GemvGeometry geometry, bool decode_order) {
     const int warps = geometry.warps == 8 ? 8 : 4;
     if constexpr (iq_basis::supported<Type>) {
         if (M >= 1 && M <= 8) {
@@ -80,7 +80,9 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
             // On low-bpw IQ formats (IQ2_*), Tensor Core MMA overtakes SIMT DP4A
             // at M>=3; on higher-bpw IQ3_*, SIMT stays bandwidth-bound up to M=5.
             constexpr int kMmaMinM = (Type == DType::IQ3_S || Type == DType::IQ3_XXS) ? 6 : 3;
-            if (M < kMmaMinM) {
+            // MMA groups products differently. Even a few ulps can change the
+            // next Q8_1 block and eventually the token selected during verification.
+            if (decode_order || M < kMmaMinM) {
                 const int blocks = 1 + (N - 1) / warps;
                 auto run_iq = [&]<int Batch>() {
                     if (aligned2)
@@ -94,7 +96,8 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
                 else if (M == 2) run_iq.template operator()<2>();
                 else if (M == 3) run_iq.template operator()<3>();
                 else if (M == 4) run_iq.template operator()<4>();
-                else run_iq.template operator()<5>();
+                else if (M == 5) run_iq.template operator()<5>();
+                else run_iq.template operator()<8>();
                 return;
             }
             const int blocks = (N + 15) / 16;
@@ -150,11 +153,11 @@ bool supports_packed_gemv_q8_1(DType type) {
 }
 
 bool packed_gemv_q8_1(const void* x, const void* w, DType type, float* y,
-                      int M, int N, int K, cudaStream_t stream, GemvGeometry geometry) {
+                      int M, int N, int K, cudaStream_t stream, GemvGeometry geometry, bool decode_order) {
     if (!x || !w || !y || reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) != 0 ||
         M <= 0 || M > 8 || N <= 0 || K <= 0 || K % dtype_block_size(type)) return false;
     auto launch = [&]<DType F> {
-        launch_packed_gemv<F>(static_cast<const BlockQ8_1*>(x), static_cast<const uint8_t*>(w), y, M, N, K, stream, geometry);
+        launch_packed_gemv<F>(static_cast<const BlockQ8_1*>(x), static_cast<const uint8_t*>(w), y, M, N, K, stream, geometry, decode_order);
         return true;
     };
     switch (type) {

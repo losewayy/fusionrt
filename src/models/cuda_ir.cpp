@@ -373,7 +373,7 @@ void execute_ir_graph_cuda(
                 if (allow_shared_q8) {
                     bufs[node.out] = ctx.scratch_arena().alloc_tensor({rows, node.input_cols}, DType::Q8_1);
                     non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
-                    const auto quantize = decode_math ? cuda_ops::quantize_decode_rows_q8_1 : cuda_ops::quantize_x_q8_1;
+                    const auto quantize = (verify || decode_math) ? cuda_ops::quantize_decode_rows_q8_1 : cuda_ops::quantize_x_q8_1;
                     quantize(a, b, weight, res, bufs[node.out].ptr(), rows, node.input_cols, node.norm_eps, ctx.stream());
                 } else {
                     float* out = get_out_buf(node.out, node.output_cols, rows).template ptr<float>();

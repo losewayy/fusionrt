@@ -897,23 +897,28 @@ static void test_iq_decode_dispatch(CudaContext& ctx) {
         dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, true, &verify1);
         if (verify1.execution != CudaLinearExecution::Dp4a)
             throw std::runtime_error("IQ verify M=1 must use DP4A path");
-        const int Mv = 4;
-        const auto a4 = ctx.upload(rand_f32({Mv, K}, rng), false);
-        const auto y4 = arena.alloc_tensor({Mv, N}, DType::F32);
-        const auto y1 = arena.alloc_tensor({1, N}, DType::F32);
-        CudaLinearObservation verify4;
-        dispatch_linear(ctx, a4.ptr<float>(), w, y4.ptr<float>(), Mv, N, K, true, true, &verify4);
-        if (verify4.execution != CudaLinearExecution::Dp4a || !verify4.batched)
-            throw std::runtime_error("IQ verify M=4 must use batched DP4A path");
-        const auto y4_host = ctx.download(y4);
-        for (int r = 0; r < Mv; ++r) {
-            dispatch_linear(ctx, a4.ptr<float>() + static_cast<size_t>(r) * K, w, y1.ptr<float>(),
-                            1, N, K, true, false, nullptr);
-            const auto y1_host = ctx.download(y1);
-            const auto* got = reinterpret_cast<const float*>(y4_host.storage.data()) + static_cast<size_t>(r) * N;
-            const auto* ref = reinterpret_cast<const float*>(y1_host.storage.data());
-            require_codec_close(f.type, "IQ verify M=4 vs decode M=1",
-                                {got, static_cast<size_t>(N)}, {ref, static_cast<size_t>(N)});
+        for (int rows : {3, 4, 6, 8}) {
+            auto batch = arena.scoped_rewind();
+            const auto x = ctx.upload(rand_f32({rows, K}, rng), false);
+            const auto y = arena.alloc_tensor({rows, N}, DType::F32);
+            const auto expected = arena.alloc_tensor({rows, N}, DType::F32);
+            for (bool normalized : {false, true}) {
+                auto project = [&](int offset, int count, float* output, bool verify, CudaLinearObservation* obs) {
+                    const float* input = x.ptr<float>() + offset * K;
+                    if (normalized)
+                        dispatch_rmsnorm_linear(ctx, input, norm, w, output, count, N, K, eps, true, verify, obs);
+                    else
+                        dispatch_linear(ctx, input, w, output, count, N, K, true, verify, obs);
+                };
+                CudaLinearObservation obs;
+                project(0, rows, y.ptr<float>(), true, &obs);
+                for (int r = 0; r < rows; ++r)
+                    project(r, 1, expected.ptr<float>() + r * N, false, nullptr);
+                if (obs.execution != CudaLinearExecution::Dp4a || !obs.batched ||
+                    ctx.download(y).storage != ctx.download(expected).storage)
+                    throw std::runtime_error(std::string(dtype_name(f.type)) + " verify M=" +
+                        std::to_string(rows) + (normalized ? " normalized" : " plain") + " differs from decode");
+            }
         }
     }
     std::cout << "  [PASS] IQ2_S/IQ3_S Q8_1 decode & batched verify parity (plain, normalized and residual)\n";
@@ -1643,7 +1648,7 @@ void test_quant_and_io() {
         BpeTokenizer gtok;
         if (!gtok.load_from_gguf(ggf)) throw std::runtime_error("GPT2 tokenizer load failed");
         auto gids = gtok.encode("<|im_start|>hello o<|im_end|>", true);
-        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,臓o=5,<|im_end|>=8
+        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,鑷搊=5,<|im_end|>=8
         std::vector<int32_t> expect_gids = {7, 0, 1, 6, 3, 5, 8};
         if (gids != expect_gids) {
             throw std::runtime_error("GPT2 byte BPE encode mismatch");

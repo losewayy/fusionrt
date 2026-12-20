@@ -306,7 +306,7 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
         if (cuda_ops::supports_packed_gemv_q8_1(w.dtype) && K > 0 && K % dtype_block_size(w.dtype) == 0 &&
             M >= 1 && M <= 8) {
             if (const auto geom = select_packed_q8_1_geometry(ctx, w.dtype, M, K, false)) {
-                if (cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom)) {
+                if (cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom, true)) {
                     CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
                     if (observed) observed->batched = M > 1;
                     return;
@@ -349,7 +349,6 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
 bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K,
                                   std::span<const SharedLinearTarget> targets,
                                   bool use_fused, bool verify) {
-    (void)verify;
     if (targets.empty() || !x || M < 1 || M > 8 || !use_fused || K <= 0 || K % 32 != 0) return false;
     if (M >= 2 && K % 64 == 0 && targets.size() <= 8) {
         bool all_nvfp4 = true;
@@ -388,7 +387,7 @@ bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K
     for (const auto& t : targets) {
         const int N = static_cast<int>(t.w->shape[0]);
         if (const auto geom = select_packed_q8_1_geometry(ctx, t.w->dtype, M, K, true)) {
-            if (!cuda_ops::packed_gemv_q8_1(q8, t.w->ptr(), t.w->dtype, t.y, M, N, K, ctx.stream(), *geom)) {
+            if (!cuda_ops::packed_gemv_q8_1(q8, t.w->ptr(), t.w->dtype, t.y, M, N, K, ctx.stream(), *geom, verify)) {
                 return false;
             }
         } else {
@@ -607,7 +606,6 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
                                     float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
                                     CudaLinearObservation* observed, const float* residual = nullptr,
                                     float* residual_out = nullptr) {
-    (void)verify;
     if (!use_fused || w.hadamard_block || N <= 0) return false;
     const auto geom = select_packed_q8_1_geometry(ctx, w.dtype, M, K, true);
     if (!geom) return false;
@@ -619,8 +617,9 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
-    cuda_ops::quantize_x_q8_1(x, residual, norm, residual_out, q8, M, K, eps, ctx.stream());
-    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom);
+    const auto quantize = verify ? cuda_ops::quantize_decode_rows_q8_1 : cuda_ops::quantize_x_q8_1;
+    quantize(x, residual, norm, residual_out, q8, M, K, eps, ctx.stream());
+    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom, verify);
     if (launched) {
         CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
         if (observed) observed->batched = M > 1;
