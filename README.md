@@ -38,6 +38,8 @@ OpenAI / Anthropic compatible server (NVFP4 KV on Blackwell, auto pinned L2 expe
 ./build/fusionrt serve --model /path/to/model-dir-or.gguf --kv-dtype nvfp4 --max-seq 262144
 ```
 
+For Qwen4-35B-A3B, [use a matching DFlash 2 draft with either split GGUF or NVFP4 Safetensors](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2). The GGUF row in the four-engine benchmark used autoregressive decoding.
+
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for speculative decoding (`--dflash2`, `--spec-mtp`, `--mtp-model`), vision (`--mmproj`), placement, and server options. On supported CUDA models, native MTP and DFlash 2 also work after image inputs.
 
 If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed alongside the binary, `/dashboard` serves a live request view on the same port. `GET /health` reports warmup progress, memory placement, and reasoning controls; `GET /v1/telemetry/stream` streams active request metrics.

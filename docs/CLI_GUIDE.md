@@ -29,6 +29,19 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 
 每次自动启用硬件画像或伴生 `mmproj` 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
 
+### Qwen4-35B-A3B 在 Blackwell 上使用 DFlash 2
+
+CUDA 下，`UD-Q4_K_M` 分片 GGUF 和 NVFP4 Safetensors 都可以直接使用匹配的 DFlash 2 草稿目录。把示例路径换成本地路径，按权重格式选一条命令。下面的上下文长度和 KV 格式已在 RTX 5070 Ti Laptop 12 GB 上验证。
+
+```sh
+fusionrt serve --model /models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --kv-dtype nvfp4 --max-seq 262144 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2
+fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 262144 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2
+```
+
+* 如果原来的启动命令带有 `--spec-ngram 7`，请用 `--dflash2 目录` 替换它。没有草稿权重时仍可单独使用 N-gram。
+* 在 `/health` 中确认 `speculative_mode` 为 `dflash2`。再检查单次请求的 `fusionrt_diagnostics.speculative_active`、`spec_proposed` 和 `spec_accepted`，确认实际验证和接受情况。
+* 对比首次请求和预热后表现时，记录 `warmup_state`。启用懒加载时，`/v1/telemetry/stream` 会在模型加载、休眠和卸载时发布 `lifecycle`，即使期间没有请求完成。仪表盘据此刷新内存状态。
+
 ---
 
 ## 二、全参数速查表
