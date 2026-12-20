@@ -498,6 +498,11 @@ void unified_cost_planner_tests() {
                 "Pinned L2 floor must track OS comfort watermark when ram_reserve_mib is 0");
         require(compute_pin_l2_floor_bytes(8192, 4 * gib) == 8 * gib,
                 "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
+        require(pin_l2_budget_bytes(8 * gib, 4 * gib, 0) == 0 &&
+                pin_l2_budget_bytes(8 * gib, 4 * gib, gib) == gib &&
+                pin_l2_budget_bytes(5 * gib, 4 * gib, 2 * gib) == gib &&
+                pin_l2_budget_bytes(0, 4 * gib, gib) == 0,
+                "Pinned L2 must respect a zero shared cap and recheck current host headroom");
         require(fits_prefetched_window(5 * gib, 4 * gib, gib) &&
                 !fits_prefetched_window(5 * gib, 4 * gib, gib + 1) &&
                 !fits_prefetched_window(0, 4 * gib, gib) &&

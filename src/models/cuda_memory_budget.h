@@ -260,7 +260,8 @@ inline std::optional<fit_offload::WddmMemory> query_wddm_nonlocal_memory(int dev
     const auto queried = adapter->QueryVideoMemoryInfo(std::countr_zero(props.luidDeviceNodeMask),
         DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &memory);
     adapter->Release();
-    if (SUCCEEDED(queried) && memory.Budget)
+    // A successful query with a zero budget leaves no room for pinned experts.
+    if (SUCCEEDED(queried))
         return fit_offload::WddmMemory{static_cast<size_t>(memory.Budget),
                                        static_cast<size_t>(memory.CurrentUsage)};
 #else

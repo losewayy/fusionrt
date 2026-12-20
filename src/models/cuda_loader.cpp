@@ -1385,13 +1385,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // On Windows WDDM, cudaHostAlloc consumes DXGI NON_LOCAL (shared GPU)
             // memory; reserve headroom for host KV archival, checkpoints, and staging
             // so pinning L2 experts cannot exhaust WDDM commit on long-context turns.
-            size_t wddm_nonlocal_cap = 0;
             if (const auto nl = query_wddm_nonlocal_memory(ctx.info().device_id)) {
                 const size_t nl_free = nl->budget > nl->usage ? (nl->budget - nl->usage) : 0;
                 // Reserve ~20% (min 2.5 GiB) of WDDM non-local pinned budget for host KV
                 // archival, checkpoints, NVMe staging, and runtime pinned buffers.
                 const size_t reserve = std::max(size_t{2560} << 20, nl->budget / 5);
-                wddm_nonlocal_cap = nl_free > reserve ? (nl_free - reserve) : 0;
+                const size_t wddm_nonlocal_cap = nl_free > reserve ? (nl_free - reserve) : 0;
                 total_budget = std::min(total_budget, wddm_nonlocal_cap);
                 std::clog << "MoE WDDM non-local pinned budget: budget_mib=" << (nl->budget >> 20)
                           << " used_mib=" << (nl->usage >> 20)
@@ -1414,12 +1413,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             }
             for (size_t bi = 0; bi < built_pools.size(); ++bi) {
                 if (demands[bi] == 0) continue;
-                size_t cap = wddm_nonlocal_cap;
+                size_t cap = total_budget;
                 if (built_pools.size() > 1 && total_demand > 0) {
                     const double share = static_cast<double>(demands[bi]) / static_cast<double>(total_demand);
                     cap = std::min(demands[bi], static_cast<size_t>(static_cast<double>(total_budget) * share));
                 }
-                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.pin_l2_gib, cfg_out.moe.ram_reserve_mib, cap);
+                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.ram_reserve_mib, cap);
             }
         }
         *out_pools = std::move(built_pools);

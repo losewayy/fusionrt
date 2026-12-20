@@ -59,6 +59,12 @@ inline size_t compute_pin_l2_floor_bytes(int ram_reserve_mib,
     return std::max(os_watermark_bytes, reserve);
 }
 
+// The loader has already split the global budget. A pool may shrink its
+// share if host memory has fallen since planning, but cannot expand it.
+inline size_t pin_l2_budget_bytes(size_t available, size_t floor, size_t cap) noexcept {
+    return available > floor ? std::min(available - floor, cap) : 0;
+}
+
 // A prefetched window may fault its full payload into the working set.
 inline bool fits_prefetched_window(size_t available, size_t floor, size_t window) noexcept {
     return available > floor && window <= available - floor;
@@ -117,28 +123,20 @@ public:
                size_t unit_gate,
                size_t unit_up,
                size_t unit_down,
-               int pin_l2_gib,
                int ram_reserve_mib,
                std::vector<std::shared_ptr<const ExpertStore>> stores,
                std::vector<PinL2Candidate> candidates,
-               size_t shared_budget_cap_bytes = 0) {
+               size_t shared_budget_cap_bytes) {
         release();
         const size_t unit = unit_gate + unit_up + unit_down;
-        if (pin_l2_gib == 0 || num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
+        if (num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
 
         // Release clean read-only mmap weight-upload pages back to standby so
         // available RAM reflects real headroom rather than just-uploaded L1 pages.
         (void)elastic_host::reclaim_if_pressured(/*force=*/true);
         const size_t avail = query_host_available_memory_bytes();
         floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
-        size_t budget = (avail > floor_bytes_) ? (avail - floor_bytes_) : 0;
-        if (pin_l2_gib > 0) {
-            const size_t cap = static_cast<size_t>(pin_l2_gib) << 30;
-            budget = std::min(budget, cap);
-        }
-        if (shared_budget_cap_bytes > 0) {
-            budget = std::min(budget, shared_budget_cap_bytes);
-        }
+        const size_t budget = pin_l2_budget_bytes(avail, floor_bytes_, shared_budget_cap_bytes);
         if (budget < unit) {
             std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
                       << " floor_mib=" << (floor_bytes_ >> 20) << ")\n";
