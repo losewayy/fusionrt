@@ -288,6 +288,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     std::mt19937_64 draft_rng(options.sampling.seed ^ UINT64_C(0x9e3779b97f4a7c15));
     auto grammar = json ? json->initial_state() : JsonGrammarState{};
     bool in_thought = options.open_thought && options.think_close_id >= 0 && (json || options.thinking_budget > 0);
+    // A structured reply can start with unconstrained reasoning. Recheck
+    // after every emitted token, including inside a single verify batch.
+    const auto unconstrained_topk = [&] { return gpu_topk || (json_gpu_topk && in_thought); };
     int thinking_tokens = 0;
     const auto should_force_think_close = [&] {
         return in_thought && options.thinking_budget > 0 && thinking_tokens >= options.thinking_budget;
@@ -450,7 +453,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 need_set_token = !greedy;
                 if (greedy) {
                     next_tok = executor_->download_argmax(ctx);
-                } else if (gpu_topk) {
+                } else if (unconstrained_topk()) {
                     next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr(), tokens);
                 } else if (json_gpu_topk &&
                            executor_->try_sample_json_topk_gpu(ctx, options.sampling, rng, *json, grammar,
@@ -1051,9 +1054,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     next_tok = options.think_close_id;
                 } else if (greedy) {
                     next_tok = row_ids[i];
-                } else if (gpu_topk) {
+                } else if (unconstrained_topk()) {
                     if (!stochastic) {
-                        next_tok = verify_topk_ids[i];
+                        next_tok = verify_topk_ids[static_cast<size_t>(i) * verify_k];
                     } else {
                         const auto scores = std::span<const float>(verify_topk_vals).subspan(
                             static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
