@@ -578,9 +578,12 @@ AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_
     parse_thinking_controls(obj, protocol, req.generation);
     if (!field(obj, "model").is_null()) (void)identifier(obj, "model");
     if (protocol == Protocol::responses) {
-        if (!field(obj, "previous_response_id").is_null()) {
-            throw std::invalid_argument("previous_response_id is unavailable; resend the full input history");
+        for (const auto* key : {"previous_response_id", "conversation"}) {
+            if (!field(obj, key).is_null())
+                throw std::invalid_argument(std::string(key) + " is unavailable; resend the full input history");
         }
+        if (!field(obj, "prompt").is_null())
+            throw std::invalid_argument("Hosted prompt templates are unavailable. Send expanded instructions and input.");
         const auto instructions = optional_string(obj, "instructions");
         if (!instructions.empty()) req.messages.push_back({Role::system, {instructions}});
         responses_input(req, field(obj, "input"), budget);

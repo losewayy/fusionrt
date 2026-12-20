@@ -894,6 +894,25 @@ void test_idle_lifecycle() {
         check(raw.starts_with("HTTP/1.1 200"), "Expected prompt count without loading: " + raw);
         return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object();
     };
+    // The local cache can reuse supplied tokens, but cannot resolve hosted context.
+    for (const auto route : {"/v1/responses/input_tokens", "/v1/responses"}) {
+        for (const auto& [key, value] : JsonObject{
+                 {"conversation", "conv_1"}, {"previous_response_id", "resp_1"},
+                 {"prompt", JsonObject{{"id", "pmpt_1"}}}}) {
+            const auto body = JsonValue(JsonObject{{key, value}, {"input", "continue"}, {"stream", true}}).dump(0);
+            const auto raw = http_call("POST", route, body);
+            check(raw.starts_with("HTTP/1.1 400") && raw.find(key) != std::string::npos && load_count == 0,
+                  "Unresolved Responses context was silently discarded: " + raw);
+        }
+    }
+    check(http_call("POST", "/v1/responses",
+                    R"({"conversation":{"id":"conv_1"},"input":"continue"})").starts_with("HTTP/1.1 400") &&
+              load_count == 0, "Object-form conversation must also fail before loading");
+    const auto null_context = count("/v1/responses/input_tokens",
+        R"({"conversation":null,"previous_response_id":null,"prompt":null,"input":"continue"})");
+    check(null_context.at("input_tokens").as_int() ==
+              count("/v1/responses/input_tokens", R"({"input":"continue"})").at("input_tokens").as_int(),
+          "Null context references must preserve stateless input");
     const std::string long_input(cfg.dense.max_seq_len + 1, 'x');
     const auto counted = count("/v1/responses/input_tokens", R"({"input":")" + long_input + R"("})");
     check(counted.at("object").as_string() == "response.input_tokens" &&
