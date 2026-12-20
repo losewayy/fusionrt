@@ -1129,8 +1129,8 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
     backend.health = [&] {
         const bool loaded = model.cuda_is_loaded();
         const int active_tokens = loaded ? model.cuda_max_active_tokens() : model.config().dense.max_seq_len;
-        auto health = http::health_body(model_name, model.config(), model.num_slots(), active_tokens,
-                                        loaded ? model.cuda_cache_memory() : ModelMemory{});
+        const auto mem = loaded ? model.cuda_cache_memory() : ModelMemory{};
+        auto health = http::health_body(model_name, model.config(), model.num_slots(), active_tokens, mem);
         health["loaded"] = loaded;
         health["sleeping"] = loaded && model.cuda_is_sleeping();
         if (loaded) health["graph_enabled"] = graph.value_or(model.recommended_cuda_graph());
@@ -1158,7 +1158,9 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         health["full_gpu_expert_layers"] = full_gpu;
         health["gpu_resident_experts"] = resident;
         health["borrowed_expert_slabs"] = slabs;
-        const auto mem = loaded ? model.cuda_cache_memory() : ModelMemory{};
+        health["kv_vram_budget_bytes"] = static_cast<int64_t>(mem.kv_vram_budget_bytes);
+        health["kv_page_ins"] = static_cast<int64_t>(mem.kv_page_ins);
+        health["kv_page_outs"] = static_cast<int64_t>(mem.kv_page_outs);
         health["nvme_kv_bytes"] = static_cast<int64_t>(mem.nvme_kv_bytes);
         health["nvme_kv_pages"] = mem.nvme_kv_pages;
         health["nvme_kv_budget_bytes"] = static_cast<int64_t>(mem.nvme_kv_budget_bytes);

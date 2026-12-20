@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KvMetrics from './KvMetrics.svelte'
   import PlacementSummary from './PlacementSummary.svelte'
   import ResidencyMap from './ResidencyMap.svelte'
   import type { Copy } from './i18n'
@@ -54,9 +55,7 @@
         </div>
       {/if}
       <dl class="metric-list">
-        <div><dt>{t.kvMemory}</dt><dd>{sizeLabel(health.kv_bytes)}</dd></div>
-        <div><dt>{t.reservedKV}</dt><dd>{sizeLabel(health.kv_reserved_bytes)}</dd></div>
-        <div><dt>{t.hostMemory}</dt><dd>{sizeLabel(health.host_kv_bytes)}</dd></div>
+        <KvMetrics {t} {health} />
         {#if placement?.storage_read_256k_gbps}
           <div><dt>{t.storageRead}</dt><dd>{bandwidthLabel(placement.storage_read_256k_gbps)}</dd></div>
         {/if}

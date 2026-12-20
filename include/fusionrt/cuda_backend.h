@@ -471,6 +471,9 @@ public:
     void set_kv_host_budget_bytes(size_t bytes);
     void set_kv_nvme_budget_bytes(size_t bytes);
     void set_kv_nvme_dir(std::filesystem::path);
+    // Physical pages transferred across the VRAM boundary since pool initialization.
+    size_t page_ins() const { return page_ins_; }
+    size_t page_outs() const { return page_outs_; }
     size_t vram_budget_bytes() const { return vram_budget_bytes_; }
     size_t host_budget_bytes() const { return host_budget_bytes_; }
     size_t nvme_budget_bytes() const { return nvme_budget_bytes_; }
@@ -521,7 +524,7 @@ private:
     struct SpillPage { int device_id; std::vector<SlotPage> owners; bool keep_active = false; };
     std::vector<SpillPage> select_spill_pages(std::span<Table* const> paused, int count,
         const Table& active, int first, int requested, size_t host_free) const;
-    static void publish_spilled_page(const SpillPage& page, int host_id);
+    void publish_spilled_page(const SpillPage& page, int host_id);
     void spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage> victims);
     void exchange_spilled_pages(CudaContext& ctx, Table& table, int requested, std::span<const SpillPage> victims);
     void restore_page_batch(CudaContext& ctx, Table& table, std::vector<std::pair<int, int>>& batch);
@@ -537,6 +540,8 @@ private:
     int pages_ = 0;
     int free_ = -1;
     size_t vram_budget_bytes_ = 0;
+    size_t page_ins_ = 0;
+    size_t page_outs_ = 0;
     size_t host_budget_bytes_ = 0;
     size_t nvme_budget_bytes_ = 0;
     std::vector<HostPage> host_;

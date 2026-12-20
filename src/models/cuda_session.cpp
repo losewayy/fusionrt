@@ -1468,6 +1468,9 @@ ModelMemory CudaSessionManager::cache_memory() const {
     result.kv_pages = cuda_kv_pool_.pages();
     result.kv_bytes = cuda_kv_pool_.bytes();
     result.kv_reserved_bytes = cuda_kv_pool_.reserved_bytes();
+    result.kv_vram_budget_bytes = cuda_kv_pool_.vram_budget_bytes();
+    result.kv_page_ins = cuda_kv_pool_.page_ins();
+    result.kv_page_outs = cuda_kv_pool_.page_outs();
     result.host_kv_bytes = cuda_kv_pool_.host_bytes();
     result.host_kv_pages = cuda_kv_pool_.host_pages();
     result.nvme_kv_bytes = cuda_kv_pool_.nvme_bytes();

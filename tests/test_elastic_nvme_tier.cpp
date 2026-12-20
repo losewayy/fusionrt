@@ -575,6 +575,7 @@ static void test_cuda_kv_pool_selective_sparse_restore() {
     CHECK(pool.spilled_pages(tab, 4 * kKvPageTokens) == 2);
     // Restoring already-resident pages is a no-op.
     CHECK(pool.restore_selected_pages(ctx, tab, subset1, layers) == 0);
+    CHECK(pool.page_ins() == 2 && pool.page_outs() == 4);
 
     FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs.data(), d_pt, 4 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
     std::vector<uint8_t> got(page_bytes);
@@ -586,6 +587,7 @@ static void test_cuda_kv_pool_selective_sparse_restore() {
     // Restore the remaining 2 pages (1 from RAM, 2 from NVMe) and verify bit-exactness.
     const std::array<int, 2> subset2{1, 2};
     CHECK(pool.restore_selected_pages(ctx, tab, subset2, layers) == 2);
+    CHECK(pool.page_ins() == 4 && pool.page_outs() == 4);
     CHECK(pool.pages() == 4 && pool.spilled_pages(tab, 4 * kKvPageTokens) == 0);
     FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs.data(), d_pt, 4 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
     for (int p : {1, 2}) {

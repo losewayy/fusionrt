@@ -1324,6 +1324,9 @@ void test_tiered_cuda_kv() {
         model.prefill_cached_cuda(ctx, a);
         model.prefill_cached_cuda(ctx, b, true, &prefilled);
         const auto paused = model.cuda_cache_memory();
+        if (paused.kv_page_ins || paused.kv_page_outs != (budget ? 2u : 0u) ||
+            (budget && paused.kv_vram_budget_bytes != budget))
+            throw std::runtime_error("Tiered KV must count each evicted physical page once");
         if (prefilled != 300 - kKvPageTokens ||
             (budget && (paused.kv_pages != 3 || paused.kv_reserved_bytes != budget ||
                         paused.host_kv_pages != 2 || paused.host_kv_bytes != 2 * page_bytes)) ||
@@ -1332,6 +1335,8 @@ void test_tiered_cuda_kv() {
         }
         model.prefill_cached_cuda(ctx, resumed_prompt, true, &prefilled);
         const auto active = model.cuda_cache_memory();
+        if (active.kv_page_ins != (budget ? 2u : 0u) || active.kv_page_outs != (budget ? 4u : 0u))
+            throw std::runtime_error("Tiered KV must count both directions of a full-tier exchange");
         if (prefilled != 1 || (budget && (active.kv_reserved_bytes > budget || active.host_kv_pages != 2))) {
             throw std::runtime_error("Tiered KV must restore the prefix and prefill only the new token");
         }

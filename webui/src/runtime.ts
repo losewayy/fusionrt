@@ -90,6 +90,10 @@ export type Health = {
   kv_dtype_requested?: string
   kv_bytes?: number
   kv_reserved_bytes?: number
+  kv_vram_budget_bytes?: number
+  kv_page_ins?: number
+  kv_page_outs?: number
+  nvme_kv_bytes?: number
   host_kv_bytes?: number
   scheduler_slots?: number
   speculative_mode?: string

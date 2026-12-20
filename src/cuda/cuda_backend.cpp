@@ -311,6 +311,7 @@ std::vector<CudaKvPool::SpillPage> CudaKvPool::select_spill_pages(std::span<Tabl
 }
 
 void CudaKvPool::publish_spilled_page(const SpillPage& page, int host_id) {
+    ++page_outs_;
     for (const auto& [table, index] : page.owners) {
         table->pages_[index] = -host_id - 1;
         table->published_ = std::min(table->published_, index);
@@ -488,6 +489,7 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
         host_[host_id].refs = victim.owners.size();
         publish_spilled_page(victim, host_id);
     }
+    page_ins_ += incoming.size();
     table.spilled_ -= static_cast<int>(incoming.size());
     table.published_ = std::min(table.published_, incoming.front());
 }
@@ -679,6 +681,7 @@ void CudaKvPool::restore_page_batch(CudaContext& ctx, Table& table, std::vector<
         drop(table.pages_[index]);
         table.pages_[index] = id;
     }
+    page_ins_ += batch.size();
     table.spilled_ -= static_cast<int>(batch.size());
     table.published_ = std::min(table.published_, first_changed);
 }
@@ -990,6 +993,7 @@ void CudaKvPool::rebuild_free_list() {
 }
 
 void CudaKvPool::release() {
+    page_ins_ = page_outs_ = 0;
     slabs_.clear();
     physical_.clear();
     pages_ = 0;

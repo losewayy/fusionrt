@@ -349,6 +349,9 @@ struct ModelMemory {
     size_t host_weight_bytes = 0;
     size_t weight_stream_window_bytes = 0;
     PrefixRestoreStats disk_prefix;
+    size_t kv_vram_budget_bytes = 0;
+    size_t kv_page_ins = 0;
+    size_t kv_page_outs = 0;
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA
