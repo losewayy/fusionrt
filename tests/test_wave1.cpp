@@ -785,6 +785,24 @@ void test_wave1_inputs() {
         require(packed[0] == 0 && packed[1] == 0 && packed[2] == 0 && packed[3] == 127,
                 "CPU activation quantizer must zero non-finite values before scaling");
 
+    // 127 / peak is finite at 2^-121 and overflows at 2^-123.
+    for (float peak : {0x1p-121f, 0x1p-123f}) {
+        activation.fill(0.f);
+        activation[0] = peak;
+        activation[15] = -peak / 2;
+        activation[16] = std::numeric_limits<float>::infinity();
+        activation[255] = -peak;
+        cpu_moe_quantize_q8(activation.data(), &large, 256);
+        require(large.scale == peak / 127.f, "Q8_K changed the activation scale");
+        for (int i = 0; i < 256; ++i) {
+            const int expected = i == 0 ? 127 : i == 15 ? -64 : i == 255 ? -127 : 0;
+            require(large.values[i] == expected, "Q8_K lost a finite activation at a tiny peak");
+        }
+        for (int i = 0; i < 16; ++i)
+            require(large.sums[i] == (i == 0 ? 63 : i == 15 ? -127 : 0),
+                    "Q8_K stored a wrong 16-value activation sum");
+    }
+
     TestFile tokenizer_json{"wave1-tokenizer.json"};
     BpeTokenizer tokenizer;
     tokenizer.init_byte_fallback();

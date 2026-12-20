@@ -863,6 +863,11 @@ CpuMoeQ8Rows cpu_moe_repacked_q8_rows(DType type, [[maybe_unused]] CpuMoeRepackI
     return nullptr;
 }
 
+static int8_t quantize_activation(float x, float peak, float inv) {
+    const float q = std::isfinite(inv) ? x * inv : (x / peak) * 127.0f;
+    return static_cast<int8_t>(std::clamp(std::nearbyint(q), -127.0f, 127.0f));
+}
+
 static void quantize_q8_small(const float* input, CpuQ8Small* output, int cols, bool match_q8_1) {
 #ifdef FUSIONRT_CPU_MOE_AVX2
     if (use_avx2()) {
@@ -878,9 +883,7 @@ static void quantize_q8_small(const float* input, CpuQ8Small* output, int cols, 
         const float inv = max > 0.0f ? 127.0f / max : 0.0f;
         int sum = 0;
         for (int j = 0; j < 32; ++j) {
-            const float x = finite_activation(input[i + j]);
-            const float q = std::isfinite(inv) ? x * inv : (x / max) * 127.0f;
-            block.values[j] = static_cast<int8_t>(std::clamp(std::nearbyint(q), -127.0f, 127.0f));
+            block.values[j] = quantize_activation(finite_activation(input[i + j]), max, inv);
             sum += block.values[j];
         }
         block.sum = static_cast<int16_t>(sum);
@@ -907,7 +910,7 @@ void cpu_moe_quantize_q8(const float* input, CpuQ8K* output, int cols) {
         for (int sub = 0; sub < 16; ++sub) {
             int sum = 0;
             for (int j = sub * 16; j < (sub + 1) * 16; ++j) {
-                block.values[j] = static_cast<int8_t>(std::nearbyint(finite_activation(input[i + j]) * inv));
+                block.values[j] = quantize_activation(finite_activation(input[i + j]), max, inv);
                 sum += block.values[j];
             }
             block.sums[sub] = static_cast<int16_t>(sum);

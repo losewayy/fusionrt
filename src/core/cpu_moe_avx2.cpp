@@ -491,6 +491,15 @@ CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype) {
     return nullptr;
 }
 
+#ifdef __AVX2__
+// A tiny finite peak can overflow its reciprocal even though x / peak is bounded.
+static inline __m256i quantize_activation(__m256 x, float peak, float inv) {
+    const auto scaled = std::isfinite(inv) ? _mm256_mul_ps(x, _mm256_set1_ps(inv)) :
+        _mm256_mul_ps(_mm256_div_ps(x, _mm256_set1_ps(peak)), _mm256_set1_ps(127.0f));
+    return _mm256_cvtps_epi32(scaled);
+}
+#endif
+
 void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols) {
 #ifdef __AVX2__
     const auto sign_clear = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -511,11 +520,11 @@ void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols) {
         peak = _mm_max_ss(peak, _mm_shuffle_ps(peak, peak, _MM_SHUFFLE(0, 0, 0, 1)));
         const float max = _mm_cvtss_f32(peak);
         block.scale = max / 127.0f;
-        const auto inv = _mm256_set1_ps(max > 0 ? 127.0f / max : 0.0f);
+        const float inv = max > 0 ? 127.0f / max : 0.0f;
         for (int sub = 0; sub < 16; ++sub) {
             const float* x = input + i + sub * 16;
-            const auto a = _mm256_cvtps_epi32(_mm256_mul_ps(finite_load(x), inv));
-            const auto b = _mm256_cvtps_epi32(_mm256_mul_ps(finite_load(x + 8), inv));
+            const auto a = quantize_activation(finite_load(x), max, inv);
+            const auto b = quantize_activation(finite_load(x + 8), max, inv);
             const auto lo = _mm_packs_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
             const auto hi = _mm_packs_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
             const auto packed = _mm_packs_epi16(lo, hi);
@@ -549,12 +558,7 @@ void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int 
         const float max = _mm_cvtss_f32(peak);
         const float inv = max > 0.f ? 127.0f / max : 0.f;
         block.scale = match_q8_1 ? max * (1.0f / 127.0f) : max / 127.0f;
-        // A tiny finite peak can overflow its reciprocal even though x / peak is bounded.
-        const auto q = [&](auto x) {
-            const auto scaled = std::isfinite(inv) ? _mm256_mul_ps(x, _mm256_set1_ps(inv)) :
-                _mm256_mul_ps(_mm256_div_ps(x, _mm256_set1_ps(max)), _mm256_set1_ps(127.0f));
-            return _mm256_cvtps_epi32(scaled);
-        };
+        const auto q = [&](auto x) { return quantize_activation(x, max, inv); };
         const auto packed = _mm256_packs_epi16(_mm256_packs_epi32(q(a), q(b)), _mm256_packs_epi32(q(c), q(d)));
         const auto ordered = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
         const auto values = _mm256_max_epi8(ordered, _mm256_set1_epi8(-127));
