@@ -46,6 +46,8 @@ On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes
 
 For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
 
+Check `fusionrt_diagnostics` on the response or the stream event carrying `finish_reason`. A positive `spec_proposed` confirms the draft actually proposed tokens. With `--draft-model`, compare `draft_cached_tokens` and `draft_prefilled_tokens` to see how much prompt work the draft repeated. Vulkan can reuse the target prefix while the external draft still processes the entire prompt. See [request diagnostics](docs/CLI_GUIDE.md#请求级前缀复用) for the timing and DFlash 2 fields.
+
 Clover preview GGUF uses autoregressive decoding by default. Add `--block-diffusion` to CUDA `run` or `serve` for block decoding. The CLI reports `diffusion_preview_ms`, `diffusion_sampling_ms` and `diffusion_replay_ms` separately. Keep the decoding mode and sampling settings fixed when comparing timings.
 
 ## Benchmarks

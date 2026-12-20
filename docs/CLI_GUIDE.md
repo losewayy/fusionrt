@@ -91,8 +91,6 @@ fusionrt serve --model /path/to/model.gguf --max-seq 65536 --kv-dtype nvfp4 --kv
 
 CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_prefix`。其中 `enabled` 表示当前模型是否启用持久化，`attempts` 统计匹配后实际尝试导入的次数，`hits` 和 `restored_tokens` 分别累计成功恢复的次数和复用的前缀长度。内存命中和未匹配的请求不增加计数。导入失败时只增加 `attempts`。计数随缓存重新配置而重置，模型未加载时显示关闭和零值。`nvme_kv_bytes` 仅统计临时换出的 KV 页。
 
-使用 DFlash 2 时，主模型恢复的前缀长度和草稿可见的历史长度可能不同。查看响应中的 `fusionrt_diagnostics` 或遥测流的 `recent` 记录。预填结束时，`draft_window_tokens` 是草稿实际可见的历史词元数，`draft_window_expected_tokens` 取提示长度与草稿滑动窗口大小的较小值。重启后，草稿可能只看到重新预填的尾段。后续解码会逐步补充历史。未使用草稿窗口时省略这两个字段。
-
 * 默认关闭。启用后，`--kv-cache-gb` 设定磁盘预算（默认 16 GiB，传 0 关闭），`--kv-cache-min-tokens` 设定最短缓存前缀（默认 4096）。
 * 复用取决于权重指纹、运行参数、实际 token 前缀与可用检查点。GGUF 的外部 PLE 表也参与识别。镜像校验失败时回退到重新计算。包含图片的会话不写出。投机草稿的工作窗口可能需要重新积累。
 * 快照含输入 token 和模型状态。只使用可信、访问受限的本地目录。更换同路径权重后建议清空对应缓存，文件指纹仅抽样读取。不要把快照放进仓库或与其他用户共享。
@@ -100,6 +98,14 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 #### 请求级前缀复用
 
 `/v1/completions` 的 `usage.prompt_tokens_details.cached_tokens` 表示本次请求的复用量，已包含在 `prompt_tokens` 中。流式请求同时设置 `"stream":true` 和 `"stream_options":{"include_usage":true}`，在结束原因之后、`[DONE]` 之前读取 `choices: []` 的用量事件。默认流不发送该事件。
+
+投机解码时，查看响应顶层的 `fusionrt_diagnostics`。流式请求在带有 `finish_reason` 的事件中读取它，后面的用量事件不重复发送。主模型命中前缀后，草稿仍可能重算整个提示。
+
+| 要确认的问题 | 读取方式 |
+|---|---|
+| 草稿实际提出了多少候选？ | 查看 `spec_proposed`。大于 0 时才可用 `spec_accepted / spec_proposed` 计算接受率。短请求即使显示 `speculative_active: true`，也可能没有提案。 |
+| 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀。Vulkan 在首个输出后预填完整草稿提示，剩余输出空间不足两个词元时跳过这一步。 |
+| DFlash 2 能看到多少历史？ | 预填结束时，`draft_window_tokens` 表示实际可见的词元数，`draft_window_expected_tokens` 取提示长度与滑动窗口大小的较小值。重启后草稿可能只看到重新预填的尾段，后续解码会逐步补充历史。遥测流的 `recent` 也记录这两个字段，未使用草稿窗口时省略。 |
 
 Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非投机聊天可在系统提示内已有的预填批次边界保存一个共享检查点，短系统提示可能没有这样的边界。投机回滚会覆盖共享检查点。各槽仍保留自己的检查点，相同文本在 CUDA 和 Vulkan 上的复用量可能不同。
 
