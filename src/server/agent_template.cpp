@@ -656,12 +656,14 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
     ctx["add_generation_prompt"] = true;
     ctx["bos_token"] = special_token_text(tokenizer, tokenizer.bos_id());
     ctx["eos_token"] = special_token_text(tokenizer, tokenizer.eos_id());
-    if (req.generation.thinking_mode == ThinkingMode::disabled) ctx["enable_thinking"] = false;
+    if (prompt.reasoning_template == ReasoningTemplate::qwen4) ctx["enable_thinking"] = prompt.thinking_enabled;
+    else if (req.generation.thinking_mode == ThinkingMode::disabled) ctx["enable_thinking"] = false;
     else if (req.generation.thinking_mode == ThinkingMode::enabled) ctx["enable_thinking"] = true;
     else if (server_defaults && server_defaults->enable_thinking.has_value())
         ctx["enable_thinking"] = *server_defaults->enable_thinking;
     else if (prompt.thinking_enabled) ctx["enable_thinking"] = true;
-    if (prompt.reasoning_template == ReasoningTemplate::recipient)
+    if (prompt.reasoning_template == ReasoningTemplate::recipient ||
+        prompt.reasoning_template == ReasoningTemplate::qwen4)
         ctx["reasoning_effort"] = prompt.reasoning.at("effective_effort");
     else if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
     else if (server_defaults && !server_defaults->reasoning_effort.empty())

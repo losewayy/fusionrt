@@ -93,7 +93,10 @@ Profile profile(const BpeTokenizer& tokenizer) {
         }
         return {};
     }
-    if (format != ChatFormat::chatml) return {};
+    const bool embedded_qwen4 = format == ChatFormat::jinja && kind == ChatTemplateKind::qwen4 &&
+        tokenizer.chat_template_source() != ChatTemplateSource::cli_file && has("Reasoning effort is set to ") &&
+        has("reasoning_effort") && has("enable_thinking");
+    if (format != ChatFormat::chatml && !embedded_qwen4) return {};
     const auto close_id = tokenizer.token_id("</think>");
     if (kind == ChatTemplateKind::qwen4 && tokenizer.token_id("<think>") >= 0 && close_id >= 0)
         return {ReasoningTemplate::qwen4, "qwen4", "high", close_id};

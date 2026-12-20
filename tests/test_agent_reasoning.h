@@ -44,6 +44,25 @@ inline void test_native_reasoning() {
         if (!effort.empty()) body["reasoning_effort"] = effort;
         return parse_request(body, Protocol::chat);
     };
+    {
+        auto embedded = reasoning_tokenizer("qwen4",
+            "Reasoning effort is set to {{ reasoning_effort }}. <think>{% if not enable_thinking %}</think>{% endif %}");
+        std::string error;
+        check(embedded.set_chat_template_override("jinja", false, &error), "Select embedded Qwen4 template");
+        auto req = chat("max");
+        req.generation.thinking_budget = 33;
+        const auto active = render_prompt(req, embedded);
+        check(active.text == "Reasoning effort is set to xhigh. <think>" && active.open_thought &&
+              active.thinking_budget == 33 && active.think_close_id == embedded.token_id("</think>") &&
+              active.reasoning.at("effective_effort").as_string() == "xhigh", "Embedded effort and budget");
+        req.generation.json.emplace();
+        const auto json = render_prompt(req, embedded);
+        check(json.text == "Reasoning effort is set to off. <think></think>" && !json.open_thought &&
+              json.thinking_budget == 0 && !json.thinking_enabled, "Embedded JSON overrides effort");
+        auto custom = reasoning_tokenizer("qwen4", "{{ reasoning_effort }}");
+        check(custom.set_chat_template_override("jinja", false, &error) &&
+              render_prompt(chat("max"), custom).text == "max", "Unrecognized templates retain raw arguments");
+    }
     const auto qwen4 = reasoning_tokenizer("qwen4", "<|im_start|>assistant\n<think>");
     {
         const auto off = render_prompt(chat("off"), qwen4);
