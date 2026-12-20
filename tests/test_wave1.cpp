@@ -87,6 +87,22 @@ void test_hf_qwen_tokenizer() {
                 ids_are(overlapping, "aaa", {"aa", "a"}),
                 "BPE must rescore adjacent pairs and discard stale overlapping merges");
     }
+    {
+        // Raw markers split the input before NFC, even inside a longer normalized token.
+        auto chat = hf_fixture({"x", "<t>", "<turn>", "x<t>", "\xc3\xa9", "\xc3\xb3"}, {}, byte_level,
+            JsonArray{added_token(1, "<t>", true), added_token(2, "<turn>", true),
+                      added_token(3, "x<t>"), added_token(4, "\xc3\xa9"), added_token(5, "\xc3\xb3")});
+        chat["normalizer"] = JsonObject{{"type", "NFC"}};
+        const auto tokenizer = fixture.load(chat);
+        std::string history;
+        std::vector<int32_t> expected;
+        for (int turn = 0; turn < 160; ++turn) {
+            history += "x<t>e\xcc\x81<turn>o\xcc\x81";
+            expected.insert(expected.end(), {0, 1, 4, 2, 5});
+        }
+        require(tokenizer.encode(history, false) == expected,
+                "Repeated raw and NFC markers sharing leading bytes must preserve phase and order");
+    }
     const auto regex = regex_split(
         R"rx((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
     auto word = added_token(9, "cat");

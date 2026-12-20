@@ -1630,6 +1630,29 @@ void test_quant_and_io() {
     auto ids = tok.encode("hello", true);
     if (ids.empty() || ids[0] != 1) throw std::runtime_error("Tokenizer BOS check failed");
     {
+        const auto path = (tmp_dir / "fusionrt_spm_scores.gguf").string();
+        const std::map<std::string, GgufMetaValue> spm{
+            {"tokenizer.ggml.model", std::string("llama")},
+            {"tokenizer.ggml.add_space_prefix", false},
+            {"tokenizer.ggml.tokens", std::vector<std::string>{
+                "<unk>", "<bos>", "<eos>", "a", "b", "c", "aa", "ab", "bc", "aab", "ca"}},
+            {"tokenizer.ggml.scores", std::vector<float>{0, 0, 0, -9, -9, -9, -3, -2, -1, -4, 0}},
+            {"tokenizer.ggml.token_type", std::vector<int32_t>{2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 5}}
+        };
+        GgufFile file;
+        BpeTokenizer tokenizer;
+        if (!GgufFile::write_v3(path, spm, {{"test.weight", src}}, &err) ||
+            !file.load(path, &err) || !tokenizer.load_from_gguf(file)) throw std::runtime_error(err);
+        file = {};
+        std::filesystem::remove(path);
+        // bc beats ab, tied aa pairs merge leftmost, and a + ab must be reconsidered.
+        if (tokenizer.encode("abc", false) != std::vector<int32_t>{3, 8} ||
+            tokenizer.encode("aaa", false) != std::vector<int32_t>{6, 3} ||
+            tokenizer.encode("aab", false) != std::vector<int32_t>{9} ||
+            tokenizer.encode("ca", false) != std::vector<int32_t>{5, 3})
+            throw std::runtime_error("SentencePiece score order, overlap or unused token regression");
+    }
+    {
         const auto path = (tmp_dir / "fusionrt_gemma4_vocab.gguf").string();
         const std::string space = "\xe2\x96\x81";
         const std::map<std::string, GgufMetaValue> gemma{
