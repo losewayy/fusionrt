@@ -506,8 +506,10 @@ Image decode_image(Bytes bytes) {
         return pnm(bytes);
 #ifdef _WIN32
     if (auto wic = decode_wic(bytes)) return std::move(*wic);
+    invalid("Unsupported image format (expected PNG, BMP, PPM, PGM or an installed WIC codec such as JPEG)");
+#else
+    invalid("Unsupported image format (expected non-interlaced 8-bit PNG, uncompressed BMP, PPM or PGM)");
 #endif
-    invalid("Unsupported image format (expected PNG, JPEG, WebP, BMP, PPM or PGM)");
 }
 
 Image decode_image_base64(std::string_view payload) {

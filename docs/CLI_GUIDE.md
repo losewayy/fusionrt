@@ -97,7 +97,7 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
 | `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
-| `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
+| `--image PATH` | 空 | 传入图片路径（可重复） | 各平台支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM。Windows 还可用 WIC 解码 JPEG、TIFF 等格式，具体取决于已安装的编解码器 |
 | `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 或外置 FastMTP 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批；可选 `--mtp-draft-head auto\|native\|q4`、`--mtp-draft-q2` |
 | `--draft-tokens N\|auto` | `run`、`serve` 和 `bench-real` 中，MTP 默认 `auto`，DFlash 2 默认上限 `7`，独立草稿模型默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
 | `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重（协同 ShadowSAM 后缀匹配） | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
@@ -107,6 +107,8 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
 
 Clover 预览版默认使用自回归解码。CUDA `run` 或 `serve` 加 `--block-diffusion` 后，模型先补全整块，再按顺序输出。请为最后一块留足上下文。此模式要求 FP32 GDN 状态，不复用请求前缀，不支持 JSON 语法约束和显式思考预算。可在 `GET /health` 确认 `block_diffusion`。使用 `run` 时，`diffusion_rounds` 是预览次数，`diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms` 已计入 `decode_ms`，无需重复相加。
+
+Windows 的 WIC 解码路径会按 JPEG 和 TIFF 的 EXIF 方向标记旋转或镜像图像。CUDA 服务在主机内存允许时保留最近一次带图请求的视觉特征。调整附件顺序或删掉一张图片后，同一编码器下尺寸和 RGB 完全相同的图片仍可复用特征。文本 KV 则要求前缀顺序一致，`cached_tokens` 不反映视觉编码是否省略。
 
 CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。`serve` 可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。`run --image` 不支持 DFlash 2。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在带图请求中仍会停用。
 
