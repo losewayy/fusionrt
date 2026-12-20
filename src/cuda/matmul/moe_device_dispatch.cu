@@ -383,14 +383,16 @@ __global__ void k_moe_async_merge_out(int layer,
                 const float4 sv = s4[idx0];
                 v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
             }
-            if (add_residual) {
-                const float4 prev = out4[idx0];
-                v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
-            }
+            // Load early, but combine both expert sums before adding the
+            // residual, just like the vector loop and scalar fallback.
+            const float4 prev = add_residual ? out4[idx0] : make_float4(0.f, 0.f, 0.f, 0.f);
             pdl_wait();
             if (d_layer_miss[layer] > 0) {
                 const float4 cv = c4[idx0];
                 v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+            }
+            if (add_residual) {
+                v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
             }
             out4[idx0] = v;
             return;

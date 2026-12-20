@@ -9,6 +9,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_moe_pool.h"
+#include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/models/expert_store.h"
 #include <chrono>
 #endif
@@ -1251,7 +1252,35 @@ static void test_cuda_decode_upload_during_capture(CudaContext& ctx) {
         throw std::runtime_error("Decode DMA or graph replay lost its write");
 }
 
+static void test_moe_residual_order(CudaContext& ctx) {
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    HostTensor ids({2}, DType::I32), slots({2}, DType::I32), weights({2}, DType::F32);
+    ids.data<int32_t>()[0] = slots.data<int32_t>()[0] = 0;
+    ids.data<int32_t>()[1] = 1;
+    slots.data<int32_t>()[1] = -1;
+    std::fill_n(weights.data<float>(), 2, 0.5f);
+    const auto routes = ctx.upload(ids, false), map = ctx.upload(slots, false), scores = ctx.upload(weights, false);
+    // Two half-ULP contributions survive together but round away separately at 1.
+    constexpr float half_ulp = 0x1p-24f;
+    for (int width : {4, 5}) { // float4 fast path and scalar fallback
+        cuda_ops::MoeAsyncRingState ring;
+        if (!ring.init(1, width, 2, ctx.stream())) throw std::runtime_error("MoE test ring allocation failed");
+        HostTensor hot({width}, DType::F32);
+        std::fill_n(hot.data<float>(), width, half_ulp);
+        auto gpu = ctx.upload(hot, false), residual = ctx.upload(make_ones_f32({width}), false);
+        ring.launch_dispatch(0, 2, map.ptr<int32_t>(), routes.ptr<int32_t>(), scores.ptr<float>(),
+                             gpu.ptr<float>(), 1, 2, ctx.stream());
+        ctx.synchronize();
+        std::fill_n(ring.host_cpu_out(0), width, half_ulp);
+        ring.launch_merge_out(0, gpu.ptr<float>(), residual.ptr<float>(), width, true, true, ctx.stream());
+        const auto result = ctx.download(residual);
+        if (std::count(result.data<float>(), result.data<float>() + width, 1.f + 2 * half_ulp) != width)
+            throw std::runtime_error("MoE residual rounded before cold experts were merged");
+    }
+}
+
 void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
+    test_moe_residual_order(ctx);
     test_cuda_decode_upload_during_capture(ctx);
     test_wave_d_gqa_bias(ctx);
     std::cout << "[5/7] Testing CUDA Graph full-decode parity & Sparse MoE CPU-offload parity...\n";
