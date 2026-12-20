@@ -322,6 +322,13 @@ struct InputEmbedding {
     std::span<const Tensor> deepstack{};
 };
 
+struct PrefixRestoreStats {
+    bool enabled = false;
+    uint64_t attempts = 0;
+    uint64_t hits = 0;
+    uint64_t restored_tokens = 0;
+};
+
 struct ModelMemory {
     size_t static_scratch_bytes = 0;
     size_t kv_bytes = 0;
@@ -339,6 +346,7 @@ struct ModelMemory {
     std::map<DType, size_t> weight_bytes;
     size_t host_weight_bytes = 0;
     size_t weight_stream_window_bytes = 0;
+    PrefixRestoreStats disk_prefix;
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA

@@ -1132,16 +1132,23 @@ void test_cuda_session_slots() {
                 if (reference != turn(model, again, 2, nullptr, false))
                     throw std::runtime_error("NVMe recurrent checkpoint changed greedy tokens");
             }
-            const auto replay = [&](const HybridModelConfig& config, uint64_t new_seed, DType dtype) {
+            const auto replay = [&](const HybridModelConfig& config, uint64_t new_seed, DType dtype,
+                                    bool expect_import = false) {
                 auto weights = ctx.weight_arena().scoped_rewind();
                 ctx.set_kv_dtype(dtype);
                 FusionModel model(config);
                 model.configure_kv_disk_cache(persistent, 64 * mib, 1024);
                 model.init_synthetic(ctx, new_seed);
-                return turn(model, again, 2, &cached);
+                auto tokens = turn(model, again, 2, &cached);
+                const auto stats = model.cuda_cache_memory().disk_prefix;
+                if (!stats.enabled || stats.attempts != static_cast<uint64_t>(expect_import) ||
+                    stats.hits != static_cast<uint64_t>(cached > 0) ||
+                    stats.restored_tokens != static_cast<uint64_t>(cached))
+                    throw std::runtime_error("Persistent prefix restore counters disagree with replay");
+                return tokens;
             };
             const auto dtype = DType::F32;
-            const auto resumed = replay(archive_cfg, seed, dtype);
+            const auto resumed = replay(archive_cfg, seed, dtype, true);
             if (cached != expected || resumed != reference)
                 throw std::runtime_error("Restarted disk-cache tokens differ from cold generation");
             auto modified = archive_cfg;
@@ -1162,7 +1169,7 @@ void test_cuda_session_slots() {
                 corrupt.seekp(-5, std::ios::end);
                 corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
             }
-            const auto fallback = replay(archive_cfg, seed, dtype);
+            const auto fallback = replay(archive_cfg, seed, dtype, true);
             if (cached || fallback != reference) throw std::runtime_error("Corrupted disk cache did not recompute");
             // Verify NVFP4 KV + GDN recurrent snapshot round-trips bit-exactly via persistent disk cache.
             {

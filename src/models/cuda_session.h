@@ -281,6 +281,7 @@ private:
     std::optional<size_t> nvme_kv_override_;
     std::unique_ptr<NvmeBlobStore> nvme_blobs_;
     std::unique_ptr<KvDiskCache> kv_disk_cache_;
+    PrefixRestoreStats disk_prefix_;
     uint64_t model_disk_identity_ = 0;
     size_t host_checkpoint_budget_bytes_ = size_t{2} << 30;
     size_t host_pinned_budget_bytes_ = std::numeric_limits<size_t>::max();

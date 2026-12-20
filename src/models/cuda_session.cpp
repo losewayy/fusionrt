@@ -1461,6 +1461,7 @@ ModelMemory CudaSessionManager::cache_memory() const {
     result.nvme_kv_pages = cuda_kv_pool_.nvme_pages();
     result.nvme_kv_budget_bytes = cuda_kv_pool_.nvme_budget_bytes();
     result.archived_slots = archived_slots_.size();
+    result.disk_prefix = disk_prefix_;
     std::unordered_set<const GdnSnapshot*> counted;
     auto account_checkpoints = [&](const std::vector<GdnCheckpoint>& checkpoints) {
         for (const auto& checkpoint : checkpoints) {
@@ -1617,6 +1618,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                            archived.mtp_kv_valid_len, base);
     }
 
+    bool imported_prefix = false;
     if (kv_disk_cache_ && model_disk_identity_ && images.empty() && length > best.prefix) {
         kv_disk_cache_->update_index_after_write(false);
         const auto key = disk_key(use_fused);
@@ -1656,14 +1658,17 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             clear_cuda_history();
             spill_orphaned_archive_pages(ctx);
             best = {};
+            ++disk_prefix_.attempts;
             if (auto restored = load_disk_archive(ctx, destination, *disk_hit, disk_common)) {
                 const auto index = archived_slots_.size();
                 restored->cached_fused = use_fused;
                 evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
                     use_fused, restored->last_used, restored->pages, restored->checkpoints,
                     restored->mtp_kv_valid_len, destination);
-                if (best.prefix) archived_slots_.push_back(std::move(*restored));
-                else cuda_kv_pool_.truncate(restored->pages, 0);
+                if (best.prefix) {
+                    archived_slots_.push_back(std::move(*restored));
+                    imported_prefix = true;
+                } else cuda_kv_pool_.truncate(restored->pages, 0);
             } else {
                 kv_disk_cache_->forget(disk_hit->path);
             }
@@ -1818,6 +1823,11 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         zero_cuda_gdn(ctx);
     }
     rebuild_prefix_history(slot, std::span(prompt).first(prefix), images);
+    // A matching file can still fail page or checkpoint validation.
+    if (imported_prefix && prefix > 0) {
+        ++disk_prefix_.hits;
+        disk_prefix_.restored_tokens += prefix;
+    }
     return {prefix, needs_checkpoint(slot) || mtp_hidden != nullptr};
 }
 

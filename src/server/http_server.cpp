@@ -1109,18 +1109,16 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         health["full_gpu_expert_layers"] = full_gpu;
         health["gpu_resident_experts"] = resident;
         health["borrowed_expert_slabs"] = slabs;
-        if (loaded) {
-            const auto mem = model.cuda_cache_memory();
-            health["nvme_kv_bytes"] = static_cast<int64_t>(mem.nvme_kv_bytes);
-            health["nvme_kv_pages"] = mem.nvme_kv_pages;
-            health["nvme_kv_budget_bytes"] = static_cast<int64_t>(mem.nvme_kv_budget_bytes);
-            health["archived_slots"] = static_cast<int64_t>(mem.archived_slots);
-        } else {
-            health["nvme_kv_bytes"] = static_cast<int64_t>(0);
-            health["nvme_kv_pages"] = 0;
-            health["nvme_kv_budget_bytes"] = static_cast<int64_t>(0);
-            health["archived_slots"] = 0;
-        }
+        const auto mem = loaded ? model.cuda_cache_memory() : ModelMemory{};
+        health["nvme_kv_bytes"] = static_cast<int64_t>(mem.nvme_kv_bytes);
+        health["nvme_kv_pages"] = mem.nvme_kv_pages;
+        health["nvme_kv_budget_bytes"] = static_cast<int64_t>(mem.nvme_kv_budget_bytes);
+        health["archived_slots"] = static_cast<int64_t>(mem.archived_slots);
+        health["disk_prefix"] = JsonObject{
+            {"enabled", mem.disk_prefix.enabled},
+            {"attempts", static_cast<int64_t>(mem.disk_prefix.attempts)},
+            {"hits", static_cast<int64_t>(mem.disk_prefix.hits)},
+            {"restored_tokens", static_cast<int64_t>(mem.disk_prefix.restored_tokens)}};
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;
     };

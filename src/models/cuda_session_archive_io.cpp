@@ -64,11 +64,13 @@ bool CudaSessionManager::demote_archive_snapshot() {
 void CudaSessionManager::configure_kv_disk_cache(std::filesystem::path directory, uint64_t budget, unsigned min_tokens) {
     if (directory.empty() || !budget) {
         kv_disk_cache_.reset();
+        disk_prefix_ = {};
         return;
     }
     auto cache = std::make_unique<KvDiskCache>(std::move(directory), budget, min_tokens);
     cache->scan();
     kv_disk_cache_ = std::move(cache);
+    disk_prefix_ = {true};
 }
 
 void CudaSessionManager::identify_kv_model(const std::filesystem::path& file) {
