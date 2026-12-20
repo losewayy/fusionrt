@@ -85,6 +85,8 @@ fusionrt serve --model /path/to/model.gguf --max-seq 65536 --kv-dtype nvfp4 --kv
 
 CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_prefix`。其中 `enabled` 表示当前模型是否启用持久化，`attempts` 统计匹配后实际尝试导入的次数，`hits` 和 `restored_tokens` 分别累计成功恢复的次数和复用的前缀长度。内存命中和未匹配的请求不增加计数。导入失败时只增加 `attempts`。计数随缓存重新配置而重置，模型未加载时显示关闭和零值。`nvme_kv_bytes` 仅统计临时换出的 KV 页。
 
+使用 DFlash 2 时，主模型恢复的前缀长度和草稿可见的历史长度可能不同。查看响应中的 `fusionrt_diagnostics` 或遥测流的 `recent` 记录。预填结束时，`draft_window_tokens` 是草稿实际可见的历史词元数，`draft_window_expected_tokens` 取提示长度与草稿滑动窗口大小的较小值。重启后，草稿可能只看到重新预填的尾段。后续解码会逐步补充历史。未使用草稿窗口时省略这两个字段。
+
 * 默认关闭。启用后，`--kv-cache-gb` 设定磁盘预算（默认 16 GiB，传 0 关闭），`--kv-cache-min-tokens` 设定最短缓存前缀（默认 4096）。
 * 复用取决于权重指纹、运行参数、实际 token 前缀与可用检查点。GGUF 的外部 PLE 表也参与识别。镜像校验失败时回退到重新计算。包含图片的会话不写出。投机草稿的工作窗口可能需要重新积累。
 * 快照含输入 token 和模型状态。只使用可信、访问受限的本地目录。更换同路径权重后建议清空对应缓存，文件指纹仅抽样读取。不要把快照放进仓库或与其他用户共享。

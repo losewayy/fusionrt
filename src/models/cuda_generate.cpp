@@ -363,7 +363,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     auto tp1 = std::chrono::high_resolution_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
     // Measure VRAM/PCIe/CPU routing hit rates over decode/verify only.
-    if (stats) route_counters.counters.reset();
+    if (stats) {
+        route_counters.counters.reset();
+        // Decode commits advance the ring. Snapshot prompt coverage before the first step.
+        stats->draft_window_tokens = speculative && provider ? provider->visible_window_tokens() : 0;
+        stats->draft_window_expected_tokens = speculative && provider ? std::min(prompt_len, provider->window_size()) : 0;
+    }
 
     int pos = start_pos + prompt_len;
     if (native_mtp && speculative && sessions_->mtp_kv_valid_len() != pos)

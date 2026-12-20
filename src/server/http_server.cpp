@@ -251,6 +251,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
                         image && speculation.enabled() && !speculation.supports_images() ? "vision" : "disabled"}};
+    http::append_draft_window(data, stats);
     if (!result.aborted_reason.empty()) {
         data["aborted_reason"] = result.aborted_reason;
     }

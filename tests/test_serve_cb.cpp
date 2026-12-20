@@ -258,6 +258,14 @@ void test_telemetry() {
           decoding.at("spec_accepted").as_int() == 1 && std::get<bool>(decoding.at("cuda_graph").val) &&
           decoding.at("gpu_resident_experts").as_int() == 9,
           "Live telemetry counted unverified tokens, dropped acceleration state, or kept stale expert residency");
+    JsonObject draft_info;
+    append_draft_window(draft_info, stats);
+    check(draft_info.empty(), "Do not report a draft window for other speculation modes");
+    stats.draft_window_tokens = 0;
+    stats.draft_window_expected_tokens = 120;
+    append_draft_window(draft_info, stats);
+    check(draft_info.at("draft_window_tokens").as_int() == 0, "An empty window differs from no draft");
+    stats.draft_window_tokens = 50;
     stats.prompt_tokens = 150;
     stats.prefilled_tokens = 50;
     stats.generated_tokens = 2;
@@ -272,6 +280,9 @@ void test_telemetry() {
     check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
           ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 9 &&
           !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
+    check(ended.at("draft_window_tokens").as_int() == 50 &&
+          ended.at("draft_window_expected_tokens").as_int() == 120,
+          "Draft coverage must remain independent of the target prefix hit");
     auto interrupted = counters.enqueue();
     interrupted->prefilled(80, 60, 12);
     interrupted->finish("cancelled");

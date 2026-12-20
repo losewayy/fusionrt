@@ -274,6 +274,8 @@ struct GenerationStats {
     int decode_windows = 0;
     int sam_verify_graph_steps = 0;
     int speculative_verifications = 0;
+    // Conditioning rows available at the end of prefill, before any proposals.
+    int draft_window_tokens = 0, draft_window_expected_tokens = 0;
 };
 
 struct MoeTraceWork {

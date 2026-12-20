@@ -11,6 +11,8 @@
 
 namespace fusionrt::http {
 
+void append_draft_window(JsonObject& out, const GenerationStats& stats);
+
 // Per-server, content-free accounting. The inference thread publishes only
 // counters. JSON encoding, event delivery and slow clients stay on IO threads.
 class Telemetry {

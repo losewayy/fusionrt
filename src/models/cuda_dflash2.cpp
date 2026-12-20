@@ -128,6 +128,7 @@ public:
     void prepare_shortlist_cache(CudaContext& ctx);
     int proposal_capacity() const override { return g().width - 1; }
     int window_size() const override { return g().window; }
+    int visible_window_tokens() const override { return std::clamp(frontier_ - ring_start_, 0, g().window); }
     bool rewind_to(std::span<const int32_t> prefix_tokens, std::span<const CudaPrefixImage> images) override;
     void skip_prefill(int position, int rows, std::span<const int32_t> tokens = {}) override;
     DraftObservation observe(CudaContext&, int position, int rows) override;
@@ -887,7 +888,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
 
     // Fallback for non-128 head_dim or selector_top_k > 32.
     const int rows = g().width, kv = kv_width();
-    const int visible = std::max(0, std::min(position - ring_start_, g().window));
+    const int visible = visible_window_tokens();
     const int first = position - visible;
     std::vector<int32_t> ids(rows, g().mask_id);
     ids[0] = anchor;

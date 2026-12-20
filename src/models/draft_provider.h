@@ -40,6 +40,7 @@ public:
     virtual ~DraftProvider() = default;
     virtual int proposal_capacity() const = 0;
     virtual int window_size() const { return 0; }
+    virtual int visible_window_tokens() const = 0;
     // Align draft frontier with a cached target prefix; returns true if exact
     // sliding-window conditioning KV was preserved, false if soft-reanchored.
     virtual bool rewind_to(std::span<const int32_t> prefix_tokens,

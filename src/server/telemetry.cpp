@@ -15,6 +15,12 @@ double ms(Clock::duration duration) {
 }
 }
 
+void append_draft_window(JsonObject& out, const GenerationStats& stats) {
+    if (stats.draft_window_expected_tokens <= 0) return;
+    out["draft_window_tokens"] = stats.draft_window_tokens;
+    out["draft_window_expected_tokens"] = stats.draft_window_expected_tokens;
+}
+
 std::unique_ptr<Telemetry::Turn> Telemetry::enqueue() {
     std::lock_guard lock(mutex_);
     auto row = active_.emplace(active_.end());
@@ -182,6 +188,7 @@ JsonObject Telemetry::Row::json(Time now) const {
         out["speculative_active"] = s.speculative_active;
         out["spec_proposed"] = s.spec_proposed;
         out["spec_accepted"] = s.spec_accepted;
+        append_draft_window(out, s);
         out["cuda_graph"] = s.used_cuda_graph;
         if (s.total_expert_routes) {
             out["total_expert_routes"] = s.total_expert_routes;
