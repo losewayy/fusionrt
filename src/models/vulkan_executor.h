@@ -37,7 +37,7 @@ private:
     int64_t q4k_int8_input_words(const VkContext&, int rows) const;
     std::vector<float> prefill_vulkan(VkContext&, std::span<const int32_t>, int start_pos,
                                       const GenerationOptions&, int& prefilled, bool compute_logits,
-                                      std::span<int32_t> greedy_id = {}, int checkpoint_at = 0);
+                                      std::span<int32_t> greedy_id = {}, int checkpoint_at = 0, int anchor = 0);
 
     enum class ForwardMode { Trunk, Verify, Draft, ChainedDraft };
     std::vector<float> forward_impl(VkContext&, std::span<const int32_t>, int start_pos,

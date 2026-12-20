@@ -107,9 +107,11 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
         // Re-run at least the last prompt row to produce fresh logits. For a
         // recurrent trunk only an exact checkpoint boundary is reusable.
         const auto checkpoint = static_cast<size_t>(slots_[i].prefix_tokens);
-        const auto usable = gdn_states_.empty() ? std::min(common, prompt.size() - 1) :
+        auto usable = gdn_states_.empty() ? std::min(common, prompt.size() - 1) :
             common == saved.size() && common < prompt.size() ? common :
             checkpoint <= common && checkpoint < prompt.size() ? checkpoint : 0;
+        const auto anchor = static_cast<size_t>(slots_[i].anchor_tokens);
+        if (anchor <= common && anchor < prompt.size()) usable = std::max(usable, anchor);
         if (usable > shared || (usable && usable == shared && slots_[i].recently_used > slots_[source].recently_used)) {
             source = i;
             shared = usable;
@@ -140,12 +142,14 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
     }
     const bool exact_state = shared && shared == slots_[source].tokens.size();
     active_ = target;
+    next.anchor_tokens = shared && slots_[source].anchor_tokens <= shared ? slots_[source].anchor_tokens : 0;
     next.tokens.clear();
     next.prefix_tokens = 0;
     table_dirty_ = true;
     if (shared) {
         const auto& previous = slots_[source];
-        copy_slot_gdn(ctx, exact_state ? previous.gdn : previous.prefix_gdn, true);
+        if (next.anchor_tokens == shared) restore_gdn_state(ctx, 0, gdn_states_.size());
+        else copy_slot_gdn(ctx, exact_state ? previous.gdn : previous.prefix_gdn, true);
     }
     return static_cast<int>(shared);
 }
@@ -280,7 +284,15 @@ void VulkanSessionManager::copy_gdn_state(VkContext& ctx, size_t first, size_t e
     if (!batch.ops.empty()) ctx.dispatch_batched(batch.ops, false);
 }
 
-void VulkanSessionManager::snapshot_gdn_state(VkContext& ctx, size_t first, size_t end) const {
+void VulkanSessionManager::checkpoint_anchor(VkContext& ctx, int tokens) {
+    snapshot_gdn_state(ctx, 0, gdn_states_.size());
+    slots_[active_].anchor_tokens = tokens;
+}
+
+void VulkanSessionManager::snapshot_gdn_state(VkContext& ctx, size_t first, size_t end) {
+    // Non-speculative turns can borrow the rollback buffers for one shared
+    // prefix. Any write (even a partial speculative snapshot) replaces it.
+    for (auto& slot : slots_) slot.anchor_tokens = 0;
     copy_gdn_state(ctx, first, end, false);
 }
 

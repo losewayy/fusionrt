@@ -84,10 +84,13 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     auto b = a;
     b[page + 5] = (b[page + 5] + 1) % cfg.vocab_size;
     constexpr int generated = 5;
+    const int batch = vk.prefill_batch();
+    if (hybrid) vk.set_prefill_batch(page / 2);
     const auto cold_a = dense.generate_vulkan(vk, a, generated);
     const auto cold_b = dense.generate_vulkan(vk, b, generated);
     GenerationOptions reuse;
     reuse.reuse_prefix = true;
+    if (hybrid) reuse.prefix_anchor_tokens = page / 2;
     paged.generate_vulkan(vk, a, 0, nullptr, false, 0, -1, reuse);
     const auto check = [&](const auto& prompt, const auto& cold, int expected_cached) {
         GenerationStats stats;
@@ -99,6 +102,16 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     };
     check(b, cold_b, hybrid ? page : page + 5);
     check(a, cold_a, hybrid ? page : page + 8);
+    if (hybrid) {
+        auto branch = a;
+        auto& first = branch[reuse.prefix_anchor_tokens];
+        first = (first + 1) % cfg.vocab_size;
+        check(branch, dense.generate_vulkan(vk, branch, generated), reuse.prefix_anchor_tokens);
+        check(a, cold_a, page);
+        branch.front() = (branch.front() + 1) % cfg.vocab_size;
+        check(branch, dense.generate_vulkan(vk, branch, generated), 0);
+    }
+    vk.set_prefill_batch(batch);
     vk.set_kv_dtype(std::nullopt);
 }
 

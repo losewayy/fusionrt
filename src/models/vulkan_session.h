@@ -36,6 +36,7 @@ public:
     void allocate_page_table(VkContext&, int context, const Tensor& extra_cache);
     int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse);
     void save_slot(VkContext&, std::span<const int32_t> tokens);
+    void checkpoint_anchor(VkContext&, int tokens);
     void checkpoint_slot(VkContext&, int tokens);
     void discard_slot_tokens();
     void prepare_pages(VkContext&, int first, int end);
@@ -47,7 +48,7 @@ public:
     void reset_kv_and_state_vulkan(VkContext&);
     void reset_gdn_from(VkContext&, size_t first) const;
     void start_turn(VkContext&, const VulkanModelWeights&, bool fresh_prompt, bool full_reset);
-    void snapshot_gdn_state(VkContext&, size_t first, size_t end) const;
+    void snapshot_gdn_state(VkContext&, size_t first, size_t end);
     void restore_gdn_state(VkContext&, size_t first, size_t end) const;
     VkDeviceSize gdn_checkpoint_bytes(const VkContext&, size_t layers, int prefixes) const;
     std::vector<VulkanGdnCheckpoint> allocate_gdn_checkpoints(VkContext&, size_t layers, int prefixes) const;
@@ -67,6 +68,7 @@ private:
         std::vector<uint32_t> pages;
         std::vector<VulkanGdnCheckpoint> gdn, prefix_gdn;
         int prefix_tokens = 0;
+        int anchor_tokens = 0;
         uint64_t recently_used = 0;
     };
     void trim_slot(Slot&, size_t pages);

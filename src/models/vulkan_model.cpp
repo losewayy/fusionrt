@@ -158,7 +158,7 @@ int32_t selectable_id(int32_t id) {
 
 std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
                                                  const GenerationOptions& options, int& prefilled, bool compute_logits,
-                                                 std::span<int32_t> greedy_id, int checkpoint_at) {
+                                                 std::span<int32_t> greedy_id, int checkpoint_at, int anchor) {
     const auto& cfg = weights_.config();
     const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
@@ -192,6 +192,9 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
 
     std::vector<float> logits;
     if (options.on_prefill_progress) options.on_prefill_progress(start_pos, 0, 0);
+    // Capture only at an existing batch boundary. Splitting a short prompt
+    // for an exact system prefix can cost more than recomputing it.
+    if (anchor > start_pos) anchor = start_pos + (anchor - start_pos) / capacity * capacity;
     if (checkpoint_at > 0 && checkpoint_at == start_pos) sessions_.checkpoint_slot(ctx, checkpoint_at);
     while (prefilled < static_cast<int>(tokens.size()) && !cancel()) {
         int rows = std::min(capacity, static_cast<int>(tokens.size()) - prefilled);
@@ -208,6 +211,7 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
                               predict ? greedy_id : std::span<int32_t>{});
         prefilled += rows;
         if (options.on_prefill_progress) options.on_prefill_progress(start_pos, prefilled, 0);
+        if (anchor != checkpoint_at && start_pos + prefilled == anchor) sessions_.checkpoint_anchor(ctx, anchor);
         if (checkpoint_at > 0 && start_pos + prefilled == checkpoint_at)
             sessions_.checkpoint_slot(ctx, checkpoint_at);
     }
@@ -297,8 +301,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int boundary = (prompt_len - 1) / VulkanSessionManager::page_tokens * VulkanSessionManager::page_tokens;
         checkpoint_at = std::max(cached, boundary ? boundary : prompt_len - 1);
     }
+    const int anchor = checkpoint_at && !speculative && options.prefix_anchor_tokens < prompt_len
+        ? options.prefix_anchor_tokens : 0;
     auto logits = prefill_vulkan(ctx, std::span(tokens).subspan(cached), start_pos + cached,
-                                 options, prefilled, max_new_tokens > 0, greedy_id, checkpoint_at);
+                                 options, prefilled, max_new_tokens > 0, greedy_id, checkpoint_at, anchor);
     const auto tp1 = Clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
