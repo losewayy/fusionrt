@@ -60,6 +60,7 @@ public:
                 const auto& slots = assignments[i].slot_assignment;
                 if (slots.empty()) continue;
                 const auto& store = layer.expert_store;
+                if (!store->has_encoded_planes()) return;
                 leases_.push_back(store);
                 if (slots.size() > static_cast<size_t>(pool.E)) return;
                 cold_count_ += static_cast<size_t>(pool.E) - slots.size();

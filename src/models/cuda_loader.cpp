@@ -978,10 +978,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     }
 
     resident_upload::ResidentUpload uploads;
-    if (built_pools.size() == 1 && readonly_cache && !stage.capacity())
-        uploads.start(ctx, raw, *built_pools.front(), pool_assign, ranked_experts);
+    if (readonly_cache && !stage.capacity())
+        uploads.start(ctx, raw, built_pools, pool_assign, ranked_experts);
     resident_upload::MappedLoad mapped_load;
-    if (uploads.queued())
+    if (uploads.queued() && built_pools.size() == 1)
         mapped_load.start(raw, *built_pools.front(), pool_assign, ranked_experts,
                           !gather_tok_embeddings && !offload_tok_embeddings);
 
@@ -1270,7 +1270,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         uploads.finish();
         auto& pool = *built_pools.front();
         mapped_load.finish(pool, static_cast<size_t>(std::max(0, cfg_out.moe.ram_reserve_mib)) << 20);
-        std::clog << "MoE parallel upload: gpu_slots=" << pool.l1_slots
+        int slots = 0;
+        for (const auto& bank : built_pools) slots += bank->l1_slots;
+        std::clog << "MoE parallel upload: gpu_slots=" << slots
                   << " host_copy_begin=" << pool.host_copy_begin << '\n';
     }
     if (cfg_out.qwen4exp.enabled() && cfg_out.qwen4exp.has_ple()) {

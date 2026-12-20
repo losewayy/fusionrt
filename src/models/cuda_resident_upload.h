@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <future>
+#include <map>
 #include <stdexcept>
 #include <system_error>
 
@@ -30,29 +31,36 @@ struct ResidentPlan {
     std::vector<ExpertUpload> copies;
 };
 
-inline ResidentPlan plan_resident_upload(const model_io::LoadedModelRaw& raw, const CudaMoePool& pool,
+inline ResidentPlan plan_resident_upload(model_io::LoadedModelRaw& raw,
+                                         std::span<const std::shared_ptr<CudaMoePool>> pools,
                                          std::span<const PoolAssign> assignments,
                                          const std::vector<std::vector<int32_t>>& ranks) {
-    if (assignments.size() != raw.layers.size()) return {};
-    if (pool.disjoint_l2 || pool.layers.size() < 2 || pool.l1_slots <= 0) return {};
-    const auto count = static_cast<size_t>(pool.l1_slots);
-    const std::array banks{&pool.gpu_gate_up_w, &pool.gpu_up_w, &pool.gpu_down_w};
-    const std::array units{pool.unit_gate, pool.unit_up, pool.unit_down};
-    for (size_t p = 0; p < banks.size(); ++p) {
-        if (units[p] && (!banks[p]->data || banks[p]->nbytes() / count < units[p])) return {};
-    }
-
+    if (assignments.size() != raw.layers.size() || pools.empty()) return {};
     ResidentPlan plan;
-    std::vector<bool> assigned(count);
+    std::map<const CudaMoePool*, std::vector<bool>> slots;
+    for (const auto& pool : pools) {
+        if (pool->disjoint_l2 || pool->layers.size() < 2 || pool->l1_slots <= 0 ||
+            pool->readonly_cache != pools.front()->readonly_cache) return {};
+        slots[pool.get()].resize(static_cast<size_t>(pool->l1_slots));
+    }
     for (size_t i = 0; i < assignments.size(); ++i) {
-        const auto& layer = raw.layers[i];
+        auto& layer = raw.layers[i];
         if (layer.router_w.bytes().empty()) continue;
         const auto& pa = assignments[i];
-        const auto& store = layer.expert_store;
-        if (pa.pool.get() != &pool || pa.pool_layer < 0 || pa.slot_assignment.empty() ||
-            !store || store->mapped_layout() != MappedWeightLayout::ModelOptNvfp4) return {};
+        const auto it = slots.find(pa.pool.get());
+        if (it == slots.end() || pa.pool_layer < 0 || pa.slot_assignment.empty()) return {};
+        auto& assigned = it->second;
+        const auto count = assigned.size();
+        const auto& pool = *pa.pool;
+        const std::array banks{&pool.gpu_gate_up_w, &pool.gpu_up_w, &pool.gpu_down_w};
+        const std::array units{pool.unit_gate, pool.unit_up, pool.unit_down};
+        auto& store = layer.expert_store;
+        if (!store) store = ExpertStore::from_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
+        if (!store || (store->has_encoded_planes() && store->mapped_layout() != MappedWeightLayout::ModelOptNvfp4))
+            return {};
         for (size_t p = 0; p < banks.size(); ++p)
-            if (store->expert_bytes(p) != units[p]) return {};
+            if (store->expert_bytes(p) != units[p] ||
+                (units[p] && (!banks[p]->data || banks[p]->nbytes() / count < units[p]))) return {};
         plan.sources.push_back(store);
         for (size_t s = 0; s < pa.slot_assignment.size(); ++s) {
             const int id = ranks.empty() || ranks.at(i).empty() ? static_cast<int>(s) : ranks.at(i).at(s);
@@ -67,7 +75,8 @@ inline ResidentPlan plan_resident_upload(const model_io::LoadedModelRaw& raw, co
             }
         }
     }
-    if (std::find(assigned.begin(), assigned.end(), false) != assigned.end()) return {};
+    for (const auto& [pool, assigned] : slots)
+        if (std::find(assigned.begin(), assigned.end(), false) != assigned.end()) return {};
     // Read neighboring projections together, preserving the original rank-to-slot map.
     std::sort(plan.copies.begin(), plan.copies.end(), [](const ExpertUpload& a, const ExpertUpload& b) {
         return reinterpret_cast<uintptr_t>(a.source.values) < reinterpret_cast<uintptr_t>(b.source.values);
@@ -93,13 +102,14 @@ public:
     ResidentUpload(const ResidentUpload&) = delete;
     ResidentUpload& operator=(const ResidentUpload&) = delete;
 
-    void start(CudaContext& ctx, const model_io::LoadedModelRaw& raw, const CudaMoePool& pool,
+    void start(CudaContext& ctx, model_io::LoadedModelRaw& raw,
+               std::span<const std::shared_ptr<CudaMoePool>> pools,
                std::span<const PoolAssign> assignments, const std::vector<std::vector<int32_t>>& ranks) {
-        if (!pool.readonly_cache || ctx.cost_hardware().pcie_h2d_gbps <= 0.0) return;
+        if (pools.empty() || !pools.front()->readonly_cache || ctx.cost_hardware().pcie_h2d_gbps <= 0.0) return;
         ResidentPlan plan;
         std::unique_ptr<CpuWorkers> team;
         try {
-            plan = plan_resident_upload(raw, pool, assignments, ranks);
+            plan = plan_resident_upload(raw, pools, assignments, ranks);
             if (plan.copies.empty()) return;
             const int workers = ctx.cpu_workers().count();
             if (workers < 2) return;
@@ -121,7 +131,7 @@ public:
         stream.reset(handle);
         try {
             completion = std::async(std::launch::async,
-                [device = ctx.driver_context(), cache = pool.readonly_cache, handle,
+                [device = ctx.driver_context(), cache = pools.front()->readonly_cache, handle,
                  plan = std::move(plan), team = std::move(team)] {
                     const CudaDeviceGuard guard(device);
                     try {

@@ -9,6 +9,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_moe_pool.h"
+#include "../src/models/cuda_resident_upload.h"
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/models/expert_store.h"
 #include <chrono>
@@ -1212,6 +1213,44 @@ static void test_wave_d_gqa_bias(CudaContext& ctx) {
               << max_relative << '\n';
 }
 
+static void test_resident_upload_plan(CudaContext& ctx) {
+    const auto rewind = ctx.scratch_arena().scoped_rewind();
+    model_io::LoadedModelRaw raw;
+    raw.layers.resize(4);
+    std::array pools{std::make_shared<CudaMoePool>(), std::make_shared<CudaMoePool>()};
+    std::vector<resident_upload::PoolAssign> assignments(raw.layers.size());
+    for (auto& pool : pools) {
+        pool->layers.resize(2);
+        pool->l1_slots = 2;
+        pool->unit_gate = pool->unit_down = sizeof(float);
+        pool->gpu_gate_up_w = ctx.scratch_arena().alloc_tensor({2}, DType::F32);
+        pool->gpu_down_w = ctx.scratch_arena().alloc_tensor({2}, DType::F32);
+    }
+    for (int i = 0; i < 4; ++i) {
+        auto& layer = raw.layers[i];
+        layer.router_w = HostTensor({2, 1}, DType::F32);
+        HostTensor weights({2, 1, 1}, DType::F32);
+        layer.expert_store = std::make_shared<ExpertStore>(weights, HostTensor{}, weights);
+        assignments[i].pool = pools[i % 2];
+        assignments[i].pool_layer = i / 2;
+        assignments[i].slot_assignment = {1 - i / 2};
+    }
+    const std::vector<std::vector<int32_t>> ranks(4, {1, 0});
+    const auto plan = resident_upload::plan_resident_upload(raw, pools, assignments, ranks);
+    if (plan.copies.size() != 8) throw std::runtime_error("Resident upload lost a pool or projection");
+    for (int i = 0; i < 4; ++i) {
+        const auto& pool = *assignments[i].pool;
+        const auto* destination = pool.gpu_down_w.ptr<uint8_t>() + (1 - i / 2) * sizeof(float);
+        const auto* source = raw.layers[i].expert_store->expert(2, 1).values;
+        if (std::ranges::none_of(plan.copies, [&](const auto& copy) {
+                return copy.destination == destination && copy.source.values == source;
+            })) throw std::runtime_error("Resident upload changed the rank-to-slot map");
+    }
+    assignments.back().slot_assignment.clear();
+    if (!resident_upload::plan_resident_upload(raw, pools, assignments, ranks).copies.empty())
+        throw std::runtime_error("Incomplete resident plan must fall back for all pools");
+}
+
 static void test_cuda_decode_upload_during_capture(CudaContext& ctx) {
     using Clock = std::chrono::steady_clock;
     const auto device = ctx.activate();
@@ -1313,6 +1352,7 @@ static void test_moe_residual_order(CudaContext& ctx) {
 
 void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
     test_moe_residual_order(ctx);
+    test_resident_upload_plan(ctx);
     test_cuda_decode_upload_during_capture(ctx);
     test_wave_d_gqa_bias(ctx);
     std::cout << "[5/7] Testing CUDA Graph full-decode parity & Sparse MoE CPU-offload parity...\n";
