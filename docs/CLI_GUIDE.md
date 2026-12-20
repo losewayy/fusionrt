@@ -236,6 +236,8 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 
 `/v1/completions` 的 `usage.prompt_tokens_details.cached_tokens` 表示本次请求的复用量，已包含在 `prompt_tokens` 中。流式请求同时设置 `"stream":true` 和 `"stream_options":{"include_usage":true}`，在结束原因之后、`[DONE]` 之前读取 `choices: []` 的用量事件。默认流不发送该事件。
 
+`/health` 的 `graph_enabled` 表示服务配置。查看响应里的 `fusionrt_diagnostics.cuda_graph`，可确认主模型在本次生成中是否至少使用过一次 CUDA Graph。部分层或部分步骤使用图也会返回 `true`。只生成首个 token、使用其他后端或图捕获失败都可能返回 `false`。要确认捕获失败的原因，请查看服务日志。
+
 投机解码时，查看响应顶层的 `fusionrt_diagnostics`。流式请求在带有 `finish_reason` 的事件中读取它，后面的用量事件不重复发送。主模型命中前缀后，草稿仍可能重算整个提示。
 
 | 要确认的问题 | 读取方式 |

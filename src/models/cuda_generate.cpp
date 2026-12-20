@@ -387,7 +387,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     auto decode = [&](bool first_step) {
         const bool replayed = executor_->decode(ctx, *request, pos++, use_graph, greedy, first_step,
                                                 nullptr, true, &wrote_history);
-        used_cuda_graph = replayed;
+        used_cuda_graph |= replayed;
     };
     auto emit = [&](int32_t token) {
         if (cancelled()) return false;

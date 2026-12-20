@@ -99,7 +99,7 @@ void Telemetry::Turn::token(const GenerationStats& live, int resident) {
         r.phase = "decode";
     }
     if (resident >= 0) r.resident = resident;
-    r.graph = live.used_cuda_graph;
+    r.graph |= live.used_cuda_graph;
     r.proposed = live.spec_proposed;
     r.accepted = live.spec_accepted;
     ++r.generated;
@@ -111,6 +111,7 @@ void Telemetry::Turn::token(const GenerationStats& live, int resident) {
 
 void Telemetry::Turn::result(const GenerationStats& stats, int reasoning_tokens) {
     std::lock_guard lock(owner_.mutex_);
+    row_->graph |= stats.used_cuda_graph;
     row_->stats = std::make_shared<const GenerationStats>(stats);
     row_->reasoning_tokens = reasoning_tokens;
 }
@@ -199,7 +200,7 @@ JsonObject Telemetry::Row::json(Time now) const {
         out["spec_proposed"] = s.spec_proposed;
         out["spec_accepted"] = s.spec_accepted;
         append_draft_window(out, s);
-        out["cuda_graph"] = s.used_cuda_graph;
+        out["cuda_graph"] = graph;
         if (s.total_expert_routes) {
             out["total_expert_routes"] = s.total_expert_routes;
             out["vram_hit_routes"] = s.vram_hit_routes;

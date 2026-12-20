@@ -663,6 +663,7 @@ void test_thinking_and_prefix_anchor() {
                 if (!opts.on_token(id)) return;
             }
         };
+        stats.used_cuda_graph = captured.size() == 6;  // Only the continuation replays a graph.
         if (opts.open_thought) {
             emit_seq(think_tokens);
             if (captured.size() == 5) {
@@ -758,6 +759,8 @@ void test_thinking_and_prefix_anchor() {
               "/v1/telemetry exposes effective per-request sampling and source");
         const auto off_json = JsonValue::parse(chat_off.substr(chat_off.find("\r\n\r\n") + 4)).as_object();
         const auto& diag = off_json.at("fusionrt_diagnostics").as_object();
+        check(diag.contains("cuda_graph") && !std::get<bool>(diag.at("cuda_graph").val),
+              "Eager requests must report graph use independently of speculation");
         check(diag.contains("sampling") && diag.contains("template") &&
               diag.at("template").as_object().at("format").as_string() == "chatml",
               "fusionrt_diagnostics exposes effective sampling and template");
@@ -782,11 +785,15 @@ void test_thinking_and_prefix_anchor() {
         } else {
             check(chunk.at("usage").is_null(), "Text SSE content and finish usage must be null");
             saw_finish = !choices.front().as_object().at("finish_reason").is_null();
+            if (saw_finish) check(!std::get<bool>(chunk.at("fusionrt_diagnostics").as_object().at("cuda_graph").val),
+                                  "Text SSE terminal event must report actual graph use");
         }
     }
     check(saw_usage && plain_stream.find("[DONE]") != std::string::npos, "Missing final text usage or DONE");
     {
         const auto cr_json = JsonValue::parse(close_retry.substr(close_retry.find("\r\n\r\n") + 4)).as_object();
+        check(std::get<bool>(cr_json.at("fusionrt_diagnostics").as_object().at("cuda_graph").val),
+              "Reasoning retry must preserve graph use across both passes");
         const auto& cr_msg = cr_json.at("choices").as_array().front().as_object().at("message").as_object();
         check(cr_msg.at("reasoning_content").as_string() == "step1step2" && cr_msg.at("content").as_string() == "final",
               "reasoning_close_retry did not recover final answer after unclosed <think> EOS");

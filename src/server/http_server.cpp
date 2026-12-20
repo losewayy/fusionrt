@@ -256,10 +256,8 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     if (!result.aborted_reason.empty()) {
         data["aborted_reason"] = result.aborted_reason;
     }
-    if (stats.diffusion_blocks > 0) {
-        data["diffusion_rounds"] = stats.diffusion_rounds;
-        data["cuda_graph"] = stats.used_cuda_graph;
-    }
+    data["cuda_graph"] = stats.used_cuda_graph;
+    if (stats.diffusion_blocks > 0) data["diffusion_rounds"] = stats.diffusion_rounds;
     if (speculation.draft && !image) {
         data["draft_cached_tokens"] = stats.draft_cached_tokens;
         data["draft_prefilled_tokens"] = stats.draft_prefilled_tokens;
@@ -567,6 +565,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
             if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
             completion.stats.generated_tokens += 1 + retry_comp.stats.generated_tokens;
             completion.stats.decode_ms += retry_comp.stats.decode_ms;
+            completion.stats.used_cuda_graph |= retry_comp.stats.used_cuda_graph;
             completion.stats.spec_proposed += retry_comp.stats.spec_proposed;
             completion.stats.spec_accepted += retry_comp.stats.spec_accepted;
             completion.reasoning_tokens += retry_comp.reasoning_tokens;
