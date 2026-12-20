@@ -729,6 +729,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const auto& obj = parsed.as_object();
         // Validate the request before waking a sleeping or unloaded model.
         // The available context and speculation policy can change on load.
+        // Loading and prompt encoding can each outlive the client. Check again
+        // after each synchronous stage before starting the next one.
         const auto activate = [&] {
             if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
             return std::pair{backend.active_max_context ? backend.active_max_context() : backend.max_context,
@@ -744,12 +746,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
             if (cancelled.load(std::memory_order_relaxed)) co_return;
             const auto [context, active_spec] = activate();
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
             turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
                            rendered.reasoning, sampling_json);
             if (!rendered.images.empty()) turn.vision();
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
             else prompt = backend.encode_vision(rendered.text, rendered.images, rendered.image_offsets, context);
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
             int system_prefix_tokens = 0;
             if (rendered.system_prefix_chars > 0 && rendered.system_prefix_chars <= rendered.text.size() &&
                 (rendered.images.empty() || (!rendered.image_offsets.empty() &&
@@ -778,6 +782,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                                                                      &backend.behavior);
             if (cancelled.load(std::memory_order_relaxed)) co_return;
             const auto [context, active_spec] = activate();
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
             turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
                            {}, sampling_res.to_json(params.sampling));
             if (!preset_images.empty()) turn.vision();
@@ -795,6 +800,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 prompt = backend.encode_vision(marked + text.as_string(), images, offsets, context);
             }
             parsed = JsonValue{};
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
                                  turn, prompt.inputs_embeds, active_spec, cancelled, fatal_gpu_fault, &watchdog);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;

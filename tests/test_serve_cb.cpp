@@ -6,6 +6,7 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -36,7 +37,8 @@ struct Script {
 
 class Fixture {
 public:
-    Fixture(int slots, std::map<std::string, Script> scripts, bool legacy = false, bool fused = false)
+    Fixture(int slots, std::map<std::string, Script> scripts, bool legacy = false, bool fused = false,
+            std::function<void(ServeBackend&)> configure = {})
         : scripts_(std::move(scripts)) {
         tokenizer_.init_byte_fallback();
         cfg_.dense.max_seq_len = 1024; // Byte tokenizer includes the full tool template.
@@ -125,6 +127,7 @@ public:
             stats.cancelled = opts.cancel->load();
         };
         else backend_.begin = std::move(begin);
+        if (configure) configure(backend_);
         auto ready = listening_.get_future();
         outcome_ = exit_.get_future();
         server_ = std::jthread([this](std::stop_token stop) {
@@ -515,6 +518,52 @@ void test_grammar_stop() {
           choice.at("message").as_object().at("content").as_string() == R"({"v":1})", "Wrong constrained JSON output");
     fixture.precedes("retire:STOP-B", "retire:JSON-A");
     fixture.finish(2);
+}
+
+void test_disconnect_during_preparation() {
+    enum class Stage { text_load, image_load, vision };
+    for (const auto stage : {Stage::text_load, Stage::image_load, Stage::vision}) {
+        std::promise<void> entered, resume;
+        auto release = resume.get_future();
+        const auto pause = [&] {
+            entered.set_value();
+            check(release.wait_for(6s) == std::future_status::ready, "Preparation barrier timed out");
+        };
+        int loads = 0, encodes = 0;
+        BpeTokenizer tok;
+        tok.init_byte_fallback();
+        Fixture fixture(1, {{"ABANDON", {"no"}}, {"RETRY", {"ok"}}}, false, false, [&](ServeBackend& backend) {
+            backend.ensure_loaded = [&] {
+                if (++loads == 1 && stage != Stage::vision) pause();
+                return loads == 1;
+            };
+            backend.encode_vision = [&](auto&&...) {
+                ++encodes;
+                if (stage == Stage::vision) pause();
+                ServePrompt prompt;
+                prompt.tokens = tok.encode("ABANDON", false);
+                return prompt;
+            };
+        });
+        auto client = stage == Stage::text_load ? fixture.send_request(text_route, text_body("ABANDON", false)) :
+            fixture.send_request("/v1/messages",
+                R"({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64",)"
+                R"("media_type":"image/x-portable-pixmap","data":"UDYKMSAxCjI1NQoAAAA="}},{"type":"text","text":"ABANDON"}]}]})");
+        check(entered.get_future().wait_for(3s) == std::future_status::ready, "Preparation never started");
+        // Wait for the HTTP worker to observe EOF and cancel the pipe before resuming inference.
+#ifdef _WIN32
+        shutdown(client.get(), SD_SEND);
+#else
+        shutdown(client.get(), SHUT_WR);
+#endif
+        check(read(client).empty(), "Disconnected request received a response");
+        resume.set_value();
+        auto retry = fixture.send_request(text_route, text_body("RETRY", false));
+        check(read(retry).find(R"("text":"ok")") != std::string::npos, "Retry failed after disconnect");
+        fixture.finish(1);
+        check(encodes == (stage == Stage::vision ? 1 : 0), "Cancelled load still launched vision encoding");
+        fixture.absent("prepare:ABANDON");
+    }
 }
 
 void test_capacity_wait() {
@@ -1015,6 +1064,7 @@ int main() {
         test_required_tool_stop();
         test_interleaving();
         test_grammar_stop();
+        test_disconnect_during_preparation();
         test_capacity_wait();
         test_fused_row_cap();
         test_legacy();
