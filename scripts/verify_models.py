@@ -26,6 +26,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+if __package__:
+    from .compare_logits import read_logits_binary
+else:
+    from compare_logits import read_logits_binary
+
 import numpy as np
 import torch
 from safetensors.torch import save_file as save_safetensors
@@ -556,17 +561,6 @@ def apply_quant_roundtrip_to_model(model: torch.nn.Module, weight_dtype: str) ->
 # ---------------------------------------------------------------------------
 # FusionRT runner & numeric comparison metrics
 # ---------------------------------------------------------------------------
-
-def read_logits_binary(path: Path) -> np.ndarray:
-    data = path.read_bytes()
-    if len(data) < 12 or data[:4] != b"FRLG":
-        raise RuntimeError(f"Invalid FRLG binary header in {path}")
-    rows, vocab = struct.unpack("<ii", data[4:12])
-    arr = np.frombuffer(data, dtype=np.float32, offset=12)
-    if arr.size != rows * vocab:
-        raise RuntimeError(f"Logits size mismatch: expected {rows}x{vocab}, got {arr.size}")
-    return arr.reshape(rows, vocab).copy()
-
 
 def run_fusionrt_eval_logits(
     exe: Path,
