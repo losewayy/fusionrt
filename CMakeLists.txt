@@ -741,6 +741,7 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_models_moe.cpp
         tests/test_model_state.cpp
         tests/test_block_diffusion.cpp
+        tests/test_agent_protocols.cpp
         tests/test_spec_and_protocols.cpp
         tests/test_sam_draft.cpp
         tests/test_wave1.cpp
