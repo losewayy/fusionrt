@@ -1,5 +1,6 @@
 #include <climits>
 #include "qsa_attention.h"
+#include "fusionrt/cuda/check.h"
 #include "../cuda_common.cuh"
 #include "attention_common.cuh"
 #include "attention_mma.cuh"

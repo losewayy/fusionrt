@@ -2,7 +2,12 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
-#include "fusionrt/cuda_context.h"
+#include "fusionrt/cuda/kv_view.h"
+
+namespace fusionrt {
+struct CostHardware;
+class CudaContext;
+}
 
 namespace fusionrt::cuda_ops {
 

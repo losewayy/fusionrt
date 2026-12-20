@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flash_attention.h"
+#include "fusionrt/cost_model.h"
 #include "attention_mma.cuh"
 #include "flash_attention_decode.cuh"
 

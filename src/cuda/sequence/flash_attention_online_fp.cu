@@ -1,5 +1,6 @@
 #include "flash_attention_impl.cuh"
 #include "flash_attention_online.cuh"
+#include "fusionrt/cuda_context.h"
 
 namespace fusionrt::cuda_ops {
 

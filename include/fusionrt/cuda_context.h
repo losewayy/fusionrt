@@ -2,6 +2,8 @@
 
 #include "fusionrt/arena_mark.h"
 #include "fusionrt/cost_model.h"
+#include "fusionrt/cuda/check.h"
+#include "fusionrt/cuda/kv_view.h"
 #include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/device_profile.h"
 #include "fusionrt/tensor.h"
@@ -395,30 +397,8 @@ private:
 #endif
 };
 
-inline constexpr int kKvPageTokens = 128;
-
-struct CudaKvView {
-    uint8_t** pages = nullptr;
-    size_t plane_bytes = 0;   // Key plane size and byte offset of the value plane.
-    int elements = 0;         // Elements in one plane before quantization.
-    int max_pages = 0;
-    DType dtype = DType::F32;
-    bool latent = false;
-
-    size_t page_bytes() const {
-        if (latent) return plane_bytes;
-        return plane_bytes + (dtype == DType::K8V4 ? row_nbytes(kv_value_dtype(dtype), elements) : plane_bytes);
-    }
-};
-
 CudaKvView make_cuda_kv_view(CudaArena& arena, DType dtype, int max_tokens, int kv_heads, int head_dim,
                              bool latent = false);
-
-void check_cuda(cudaError_t err, const char* expr, const char* file, int line);
-void check_cu(CUresult err, const char* expr, const char* file, int line);
-
-#define FUSIONRT_CUDA_CHECK(expr) ::fusionrt::check_cuda((expr), #expr, __FILE__, __LINE__)
-#define FUSIONRT_CU_CHECK(expr) ::fusionrt::check_cu((expr), #expr, __FILE__, __LINE__)
 
 class CudaTimingEvent {
 public:
