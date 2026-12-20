@@ -1139,28 +1139,21 @@ bool ToolParser::emit_call(std::string_view raw) {
     };
     ToolCall call;
     const auto find_tool = [&](std::string_view name) -> const ToolDef* {
-        if (request_.choice == Choice::named) {
-            if (name == request_.tool_name) {
-                const auto it = std::find_if(request_.tools.begin(), request_.tools.end(),
-                                             [&](const ToolDef& tool) { return tool.name == name; });
-                return it == request_.tools.end() ? nullptr : &*it;
-            }
-        } else {
-            const auto it = std::find_if(request_.tools.begin(), request_.tools.end(),
-                                         [&](const ToolDef& tool) { return tool.name == name; });
-            if (it != request_.tools.end()) return &*it;
-        }
-        // Unambiguous alias recovery strictly among declared tools (e.g. MCP
-        // mcp__srv__fn vs mcp_srv_fn, ns.fn vs ns__fn, or functions.fn prefix).
-        const std::string norm = normalize_tool_alias(name);
+        // Resolve against all declarations before applying tool_choice. Filtering
+        // first can redirect another tool's arguments to the selected tool.
+        const auto exact = std::ranges::find(request_.tools, name, &ToolDef::name);
         const ToolDef* match = nullptr;
-        for (const auto& tool : request_.tools) {
-            if (request_.choice == Choice::named && tool.name != request_.tool_name) continue;
-            if (normalize_tool_alias(tool.name) == norm) {
-                if (match) return nullptr;  // Ambiguous across multiple declared tools.
+        if (exact != request_.tools.end()) {
+            match = &*exact;
+        } else {
+            const auto alias = normalize_tool_alias(name);
+            for (const auto& tool : request_.tools) {
+                if (normalize_tool_alias(tool.name) != alias) continue;
+                if (match) return nullptr;
                 match = &tool;
             }
         }
+        if (match && request_.choice == Choice::named && match->name != request_.tool_name) return nullptr;
         return match;
     };
     skip_space(raw);

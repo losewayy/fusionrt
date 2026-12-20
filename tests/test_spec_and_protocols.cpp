@@ -761,6 +761,52 @@ void test_agent_protocols() {
               "ToolParser <=functions.NAME> and <arguments> recovery");
         check(rec_plain.find("<tool_call>") != std::string::npos, "Code-fenced <tool_call> must stay literal text");
     }
+    {
+        // A named choice must not turn another declared tool into an alias.
+        auto req = parse(R"({
+            "messages":[{"role":"user","content":"Edit"}],
+            "tools":[{"type":"function","function":{"name":"mcp__fs__edit"}},
+                     {"type":"function","function":{"name":"mcp_fs_edit"}}],
+            "tool_choice":{"type":"function","function":{"name":"mcp__fs__edit"}},
+            "parallel_tool_calls":false
+        })", Protocol::chat);
+        const auto parse_calls = [&](ToolSyntax syntax, std::string_view payload, bool stream) {
+            AgentPrompt prompt;
+            prompt.tool_syntax = syntax;
+            std::vector<ToolCall> parsed;
+            ToolParser parser(req, prompt, [](std::string_view) {},
+                              [&](ToolCall call) { parsed.push_back(std::move(call)); });
+            if (stream) {
+                for (char c : payload) parser.push(std::string_view(&c, 1));
+            } else parser.push(payload);
+            parser.finish();
+            return parsed;
+        };
+        constexpr std::string_view other =
+            R"(<tool_call>{"name":"mcp_fs_edit","arguments":{"id":1}}</tool_call>)";
+        constexpr std::string_view alias =
+            "<tool_call><function=mcp.fs.edit><parameter=id>2</parameter></function></tool_call>";
+        constexpr std::string_view batch =
+            R"([TOOL_CALLS][{"name":"mcp_fs_edit","arguments":{"id":1}},{"name":"mcp__fs__edit","arguments":{"id":3}}])";
+        for (bool stream : {false, true}) {
+            check(parse_calls(ToolSyntax::tagged_json, other, stream).empty(),
+                  "Named choice redirected a different declared tool");
+            check(parse_calls(ToolSyntax::tagged_xml, alias, stream).empty(),
+                  "Named choice hid an ambiguous alias");
+            const auto parsed = parse_calls(ToolSyntax::mistral, batch, stream);
+            check(parsed.size() == 1 && parsed.front().name == req.tool_name &&
+                  parsed.front().arguments.at("id").as_int() == 3,
+                  "Rejected tool consumed the single-call allowance");
+        }
+        req.choice = Choice::automatic;
+        const auto exact = parse_calls(ToolSyntax::tagged_json, other, true);
+        check(exact.size() == 1 && exact.front().name == "mcp_fs_edit", "Exact tool name lost to alias");
+        req.choice = Choice::named;
+        req.tools.pop_back();
+        const auto recovered = parse_calls(ToolSyntax::tagged_xml, alias, true);
+        check(recovered.size() == 1 && recovered.front().name == req.tool_name,
+              "Named choice lost unique alias recovery");
+    }
     std::cout << "[agent] Request replay, tool extraction, and SSE completion passed\n";
 }
 
