@@ -7,6 +7,7 @@
 #include "fusionrt/elastic_host_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <iostream>
 
@@ -175,7 +176,8 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
         }
         if ((needs_checkpoint() || weights_.has_native_mtp()) && !latest) return false;
         std::vector<KvDiskCache::Checkpoint> checkpoints;
-        for (const auto* entry : {anchor, latest}) {
+        const std::array sources{anchor, latest};
+        for (const auto* entry : sources) {
             if (!entry) continue;
             const auto& s = *entry->snapshot;
             KvDiskCache::Checkpoint c;
@@ -186,6 +188,23 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
             c.logits = s.logits_bytes;
             c.mtp = s.mtp_hidden_bytes;
             c.qsa = s.qsa_bytes;
+            for (const auto& tail : s.qsa_tail_rope)
+                c.tail_rope.push_back({tail.block, tail.offset, static_cast<uint32_t>(tail.explicit_positions)});
+            checkpoints.push_back(std::move(c));
+        }
+        const auto bytes = cuda_kv_page_bytes();
+        const auto count = bytes ? static_cast<uint32_t>(1 + (tokens.size() - 1) / kKvPageTokens) : 0;
+        // Plan before fetching checkpoints from VRAM, host memory or NVMe.
+        const auto key = disk_key(fused);
+        const auto skip = kv_disk_cache_->plan_write(key, tokens.size(), bytes, count,
+                                                     static_cast<uint32_t>(mtp_valid), checkpoints);
+        if (!skip) return false;
+        if (*skip) checkpoints.erase(checkpoints.begin());
+        // The latest checkpoint is always last, with an optional anchor before it.
+        const auto selected = std::span(sources).last(checkpoints.size());
+        for (size_t i = 0; i < selected.size(); ++i) {
+            auto& c = checkpoints[i];
+            const auto& s = *selected[i]->snapshot;
             c.payload.resize(s.payload_bytes());
             if (s.on_nvme()) {
                 if (!s.nvme_blob->read(c.payload)) return false;
@@ -197,20 +216,15 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
                 if (!s.on_host()) return false;
                 std::copy_n(s.host_ptr(), c.payload.size(), c.payload.data());
             }
-            for (const auto& tail : s.qsa_tail_rope)
-                c.tail_rope.push_back({tail.block, tail.offset, static_cast<uint32_t>(tail.explicit_positions)});
-            checkpoints.push_back(std::move(c));
         }
-        const auto bytes = cuda_kv_page_bytes();
-        const auto count = bytes ? static_cast<uint32_t>(1 + (tokens.size() - 1) / kKvPageTokens) : 0;
         if (wait) kv_disk_cache_->update_index_after_write(true);
         const auto export_data = [&](const auto& write) {
             return cuda_kv_pool_.export_pages(ctx, pages, static_cast<int>(tokens.size()), write);
         };
         if (wait)
-            return kv_disk_cache_->write(disk_key(fused), tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
+            return kv_disk_cache_->write(key, tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
                 checkpoints, export_data);
-        return kv_disk_cache_->write_deferred(disk_key(fused), tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
+        return kv_disk_cache_->write_deferred(key, tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
             std::move(checkpoints), export_data);
     } catch (const std::exception& e) {
         std::clog << "KV disk cache write: " << e.what() << '\n';

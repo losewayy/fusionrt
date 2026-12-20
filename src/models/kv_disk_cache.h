@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <iosfwd>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -52,6 +53,10 @@ public:
     bool enabled() const noexcept { return !directory_.empty() && budget_ != 0; }
     unsigned min_tokens() const noexcept { return min_tokens_; }
     void scan();
+    // Metadata only. Return how many leading optional checkpoints to skip,
+    // or nullopt if even the required archive cannot be written.
+    std::optional<size_t> plan_write(Key, size_t tokens, uint64_t page_bytes, uint32_t page_count,
+                                     uint32_t mtp_valid, std::span<const Checkpoint>) const;
     bool write_deferred(Key, std::span<const int32_t>, uint64_t page_bytes, uint32_t page_count,
                         uint32_t mtp_valid, std::vector<Checkpoint>, const Pages&);
     void update_index_after_write(bool wait);

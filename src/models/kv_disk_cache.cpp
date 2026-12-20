@@ -124,6 +124,15 @@ std::vector<uint8_t> encode(const Header& h) {
     return bytes;
 }
 
+constexpr uint32_t kMaxCheckpoints = 64;
+bool valid_header(const Header& h) {
+    return h.key.model && h.key.runtime && h.tokens && h.tokens <= kMaxTokens &&
+        h.pages <= h.tokens && (h.pages != 0) == (h.page_bytes != 0) && h.page_bytes <= kMaxPageBytes &&
+        h.checkpoints <= kMaxCheckpoints &&
+        h.checkpoint_bytes <= uint64_t{h.checkpoints} * (kMaxPayload + 4096) + 8192 &&
+        h.mtp_valid <= h.tokens;
+}
+
 bool decode(std::span<const uint8_t> data, Header& h) {
     if (data.size() != kHeaderBytes || !std::ranges::equal(data.first(8), kMagic)) return false;
     Checksum sum;
@@ -142,12 +151,7 @@ bool decode(std::span<const uint8_t> data, Header& h) {
     h.checkpoint_bytes = take<uint64_t>(data);
     h.created = take<uint64_t>(data);
     h.last_used = take<uint64_t>(data);
-    constexpr uint32_t kMaxCheckpoints = 64;
-    return h.key.model && h.key.runtime && h.tokens && h.tokens <= kMaxTokens &&
-        h.pages <= h.tokens && (h.pages != 0) == (h.page_bytes != 0) && h.page_bytes <= kMaxPageBytes &&
-        h.checkpoints <= kMaxCheckpoints &&
-        h.checkpoint_bytes <= uint64_t{h.checkpoints} * (kMaxPayload + 4096) + 8192 &&
-        h.mtp_valid <= h.tokens;
+    return valid_header(h);
 }
 
 uint64_t expected_size(const Header& h) {
@@ -178,6 +182,7 @@ bool valid_checkpoint(const KvDiskCache::Checkpoint& c, uint32_t tokens) {
         c.ssm + c.logits + c.mtp + c.qsa <= kMaxPayload;
 }
 
+using TailRecord = std::array<uint8_t, 3 * sizeof(uint32_t)>;
 using CheckpointHeader = std::array<uint8_t, 44>;
 bool decode_checkpoint(const CheckpointHeader& meta, uint32_t tokens, KvDiskCache::Checkpoint& c, uint32_t& tails) {
     std::span<const uint8_t> m(meta);
@@ -317,7 +322,7 @@ void KvDiskCache::scan() {
             Checkpoint c;
             uint32_t tails = 0;
             if (!read_exact(f, meta) || !decode_checkpoint(meta, h.tokens, c, tails)) break;
-            const auto skip_bytes = tails * 12ULL + c.ssm + c.logits + c.mtp + c.qsa;
+            const auto skip_bytes = uint64_t{tails} * sizeof(TailRecord) + c.ssm + c.logits + c.mtp + c.qsa;
             if (meta.size() + skip_bytes > remaining ||
                 !f.seekg(static_cast<std::streamoff>(skip_bytes), std::ios::cur)) break;
             remaining -= meta.size() + skip_bytes;
@@ -334,10 +339,32 @@ void KvDiskCache::update_index_after_write(bool wait) {
     if (pending_.get()) scan();
 }
 
+std::optional<size_t> KvDiskCache::plan_write(Key key, size_t tokens, uint64_t page_bytes,
+    uint32_t page_count, uint32_t mtp_valid, std::span<const Checkpoint> checkpoints) const {
+    if (!enabled() || tokens < min_tokens_ || tokens > kMaxTokens || checkpoints.size() > kMaxCheckpoints)
+        return std::nullopt;
+    Header h{key, static_cast<uint32_t>(tokens), page_count, static_cast<uint32_t>(checkpoints.size()),
+             mtp_valid, page_bytes};
+    for (const auto& c : checkpoints) {
+        if (!valid_checkpoint(c, h.tokens)) return std::nullopt;
+        h.checkpoint_bytes += sizeof(CheckpointHeader) + c.tail_rope.size() * sizeof(TailRecord) +
+                              c.ssm + c.logits + c.mtp + c.qsa;
+    }
+    if (!valid_header(h)) return std::nullopt;
+    if (expected_size(h) <= budget_) return 0;
+    if (checkpoints.size() == 2 && checkpoints.front().optional && !checkpoints.front().pinned &&
+        plan_write(key, tokens, page_bytes, page_count, mtp_valid, checkpoints.subspan(1)))
+        return 1;
+    return std::nullopt;
+}
+
 bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint64_t page_bytes,
     uint32_t page_count, uint32_t mtp_valid, std::vector<Checkpoint> checkpoints, const Pages& source) {
     update_index_after_write(false);
-    if (pending_.valid() || !enabled() || tokens.size() < min_tokens_) return false;
+    if (pending_.valid()) return false;
+    const auto skip = plan_write(key, tokens.size(), page_bytes, page_count, mtp_valid, checkpoints);
+    if (!skip) return false;
+    if (*skip) checkpoints.erase(checkpoints.begin());
     struct Transfer {
         std::mutex mutex;
         std::condition_variable changed;
@@ -415,23 +442,21 @@ bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint6
 
 bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_bytes, uint32_t page_count,
     uint32_t mtp_valid, std::span<const Checkpoint> checkpoints, const Pages& pages) {
-    if (!enabled() || tokens.size() < min_tokens_ || tokens.size() > kMaxTokens || checkpoints.size() > 64) return false;
+    const auto skip = plan_write(key, tokens.size(), page_bytes, page_count, mtp_valid, checkpoints);
+    if (!skip) return false;
+    checkpoints = checkpoints.subspan(*skip);
     const auto now = epoch_seconds();
     Header h{key, static_cast<uint32_t>(tokens.size()), page_count, static_cast<uint32_t>(checkpoints.size()),
              mtp_valid, page_bytes, 0, now, now};
     std::vector<std::vector<uint8_t>> meta;
     for (const auto& c : checkpoints) {
-        if (!valid_checkpoint(c, h.tokens) || c.ssm + c.logits + c.mtp + c.qsa != c.payload.size()) return false;
+        if (c.ssm + c.logits + c.mtp + c.qsa != c.payload.size()) return false;
         meta.push_back(checkpoint_meta(c));
         h.checkpoint_bytes += meta.back().size() + c.payload.size();
     }
     auto header = encode(h);
     Header checked;
-    const auto bytes = expected_size(h);
-    if (bytes > budget_ && checkpoints.size() == 2 && checkpoints.front().optional &&
-        !checkpoints.front().pinned)
-        return write(key, tokens, page_bytes, page_count, mtp_valid, checkpoints.subspan(1), pages);
-    if (!decode(header, checked) || bytes > budget_) return false;
+    if (!decode(header, checked) || expected_size(h) > budget_) return false;
     std::error_code ec;
     std::filesystem::create_directories(directory_, ec);
     if (ec) return false;
@@ -535,10 +560,10 @@ bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints,
         uint32_t tails = 0;
         if (!decode_checkpoint(meta, h.tokens, c, tails)) return false;
         const auto payload = c.ssm + c.logits + c.mtp + c.qsa;
-        consumed += meta.size() + tails * 12ULL + payload;
+        consumed += meta.size() + uint64_t{tails} * sizeof(TailRecord) + payload;
         if (consumed > h.checkpoint_bytes) return false;
         for (uint32_t j = 0; j < tails; ++j) {
-            std::array<uint8_t, 12> bytes{};
+            TailRecord bytes{};
             if (!read(bytes)) return false;
             std::span<const uint8_t> b(bytes);
             const auto block = std::bit_cast<int32_t>(take<uint32_t>(b));

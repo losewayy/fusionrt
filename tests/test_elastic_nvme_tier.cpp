@@ -389,7 +389,25 @@ static void test_kv_disk_cache_integrity() {
         retry.logits = 16;
         retry.payload.resize(retry.payload.size() + retry.logits);
         const std::array records{retry, checkpoint};
+        // A rejected archive must never start exporting GPU/NVMe pages.
+        KvDiskCache small(root, entry.bytes - 1, 4);
+        bool exported = false;
+        const auto track = [&](const auto& send) {
+            exported = true;
+            return pages(send);
+        };
+        const bool accepted = small.write_deferred(key, tokens, bytes, 2, 8, {retry, checkpoint}, track);
+        small.update_index_after_write(true);
+        CHECK(!exported && !accepted && small.entries().empty());
         KvDiskCache exact(root, entry.bytes, 4);
+        auto pinned = retry;
+        pinned.pinned = true;
+        CHECK(!exact.write_deferred(key, tokens, bytes, 2, 8, {pinned, checkpoint}, track));
+        CHECK(!exported);
+        CHECK(exact.write_deferred(key, tokens, bytes, 2, 8, {retry, checkpoint}, track));
+        exact.update_index_after_write(true);
+        CHECK(exported && exact.entries().size() == 1 && exact.entries().front().checkpoint_count == 1);
+        CHECK(exact.entries().front().endpoints.front().tokens == 8);
         CHECK(exact.write(key, tokens, bytes, 2, 8, records, pages));
         CHECK(exact.entries().size() == 1 && exact.entries().front().checkpoint_count == 1);
         CHECK(exact.entries().front().endpoints[0].tokens == 8);
