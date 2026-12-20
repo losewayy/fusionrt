@@ -157,6 +157,21 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         return false;
     }
 
+    out.checkpoint_paths = sf.paths();
+    const auto add_path = [&](const std::filesystem::path& file) {
+        const auto name = file.u8string();
+        out.checkpoint_paths.emplace_back(name.begin(), name.end());
+    };
+    add_path(cfg_path);
+    for (const auto& tokenizer : {cfg_path.parent_path() / "tokenizer.json",
+                                  cfg_path.parent_path() / "tokenizer-compat" / "tokenizer.json"}) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(tokenizer, ec)) {
+            add_path(tokenizer);
+            break;
+        }
+    }
+
     JsonObject cobj;
     try {
         std::ifstream ifs(cfg_path);

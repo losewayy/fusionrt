@@ -134,8 +134,7 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const bool loaded = weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
-    if (loaded) sessions_->identify_kv_model(std::filesystem::path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size())));
+    if (loaded) sessions_->identify_kv_model();
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->discard_decode_jit();
     if (loaded) executor_->prepare_decode_jit(ctx);
@@ -167,8 +166,7 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     const auto modules = preload_prompt_modules(ctx);
     const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
-    if (loaded) sessions_->identify_kv_model(std::filesystem::path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size())));
+    if (loaded) sessions_->identify_kv_model();
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->discard_decode_jit();
     if (loaded) executor_->prepare_decode_jit(ctx);

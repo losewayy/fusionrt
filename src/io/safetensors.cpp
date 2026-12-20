@@ -558,9 +558,11 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
         auto& shard = checkpoint.shards_.emplace_back();
         std::string error;
         if (!shard.load(utf8(file), &error)) throw std::runtime_error(error);
+        checkpoint.paths_.push_back(shard.path());
         return checkpoint.shards_.size() - 1;
     };
     if (p.extension() == ".json") {
+        checkpoint.paths_.push_back(utf8(p));
         std::ifstream in(p, std::ios::binary | std::ios::ate);
         const auto size = in.tellg();
         if (size <= 0 || size > 64 * 1024 * 1024)

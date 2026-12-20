@@ -1883,6 +1883,12 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
         write_index(weight_map);
         model_io::LoadedModelRaw raw;
         if (!model_io::parse_safetensors_model_raw(tmp_dir.string(), 128, raw, &err)) throw std::runtime_error(err);
+        auto paths = raw.checkpoint_paths;
+        std::vector<std::string> expected_paths{index, (tmp_dir / part1).string(), (tmp_dir / part2).string(),
+                                          (tmp_dir / "config.json").string()};
+        std::ranges::sort(paths);
+        std::ranges::sort(expected_paths);
+        if (paths != expected_paths) throw std::runtime_error("Cache identity must include only the loaded HF checkpoint files");
         if (raw.layers[0].o_proj.desc.dtype != DType::F8_E5M2 || raw.layers[0].gate_up.desc.dtype != DType::NVFP4_SCALED)
             throw std::runtime_error("Sharded loader discarded FP8 or NVFP4 packed weights");
 
@@ -2120,7 +2126,7 @@ void test_review_gguf_validation() {
         if (!checkpoint.load_checkpoint(first.path, &error) || checkpoint.shard_count() != 2 ||
             checkpoint.shard_path(1) != second.path || checkpoint.tensors().size() != weights.size() ||
             !model_io::parse_gguf_model_raw(first.path, 16, parsed, &error) ||
-            parsed.gguf_paths != std::vector<std::string>{first.path, second.path})
+            parsed.checkpoint_paths != std::vector<std::string>{first.path, second.path})
             throw std::runtime_error("Split GGUF MoE load failed: " + error);
         const auto view = checkpoint.view_tensor(middle->first);
         checkpoint = {};

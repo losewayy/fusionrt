@@ -252,7 +252,11 @@ uint64_t KvDiskCache::fingerprint(const std::filesystem::path& path) {
     if (!f) return 0;
     std::vector<uint8_t> bytes(static_cast<size_t>(std::min<uint64_t>(n, 64 * 1024)));
     if (!read_exact(f, bytes)) return 0;
+    // Include the write stamp for same-size updates outside the sampled regions.
+    const auto stamp = std::filesystem::last_write_time(path, ec);
+    if (ec) return 0;
     uint64_t h = mix(14695981039346656037ULL, n);
+    h = mix(h, static_cast<uint64_t>(stamp.time_since_epoch().count()));
     for (auto b : bytes) h = (h ^ b) * 1099511628211ULL;
     f.seekg(static_cast<std::streamoff>(n - bytes.size()));
     if (!read_exact(f, bytes)) return 0;
@@ -266,13 +270,10 @@ uint64_t KvDiskCache::fingerprint_with_sidecar(const std::filesystem::path& mode
     auto hash = fingerprint(model);
     if (!hash) return 0;
     std::error_code ec;
-    // Changes between sampled regions must also invalidate a cached session.
     const auto append = [&](const std::filesystem::path& path) {
         const auto digest = fingerprint(path);
         if (!digest) return false;
-        const auto stamp = std::filesystem::last_write_time(path, ec);
-        if (ec) return false;
-        hash = mix(mix(hash, digest), static_cast<uint64_t>(stamp.time_since_epoch().count()));
+        hash = mix(hash, digest);
         return true;
     };
     bool external = !sidecar.empty() && sidecar != model && !std::filesystem::equivalent(model, sidecar, ec);

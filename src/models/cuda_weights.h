@@ -129,7 +129,7 @@ public:
     void set_mtp_draft_head(int mode) { mtp_draft_head_mode_ = mode; }
     bool has_native_mtp() const { return mtp_.projection.data != nullptr; }
     bool recommended_cuda_graph() const;
-    const auto& gguf_paths() const { return gguf_paths_; }
+    const auto& checkpoint_paths() const { return checkpoint_paths_; }
     const HybridModelConfig& config() const { return cfg_; }
     const Tensor& embeddings() const { return tok_embeddings_; }
     bool upload_token_rows(CudaContext&, std::span<const int32_t> tokens, float* dest, float scale = 1.f) const;
@@ -223,7 +223,7 @@ private:
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
     std::string mtp_sidecar_path_;
-    std::vector<std::string> gguf_paths_;
+    std::vector<std::string> checkpoint_paths_;
     bool auto_fit_ = false;
     int mtp_draft_head_mode_ = 0;  // 0=native, 1=auto, 2=q4
     bool recommend_cuda_graph_ = false;

@@ -142,8 +142,8 @@ HostTensor nvfp4_with_scale(HostTensor tensor, float scale) {
 bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out, std::string* err) try {
     GgufFile gf;
     if (!gf.load_checkpoint(path, err)) return false;
-    out.gguf_paths.clear();
-    for (size_t i = 0; i < gf.shard_count(); ++i) out.gguf_paths.push_back(gf.shard_path(i));
+    out.checkpoint_paths.clear();
+    for (size_t i = 0; i < gf.shard_count(); ++i) out.checkpoint_paths.push_back(gf.shard_path(i));
 
     const std::string arch = gf.get_string("general.architecture", "llama");
     const auto spec = std::find_if(std::begin(supported_architectures), std::end(supported_architectures),
@@ -1331,6 +1331,7 @@ bool attach_gguf_mtp_sidecar(const std::string& path, LoadedModelRaw& out, std::
     if (out.layers.size() > static_cast<size_t>(out.cfg.num_layers))
         out.layers.resize(static_cast<size_t>(out.cfg.num_layers));
     out.layers.push_back(std::move(L));
+    for (size_t i = 0; i < gf.shard_count(); ++i) out.checkpoint_paths.push_back(gf.shard_path(i));
     out.mtp_sidecar_owner = std::move(gf_ptr);
     std::fprintf(stderr, "MTP sidecar attached: %s (blk.%d, head=%lld, %s)\n",
                  path.c_str(), blk_idx,

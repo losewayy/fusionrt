@@ -315,6 +315,25 @@ static void test_kv_disk_cache_integrity() {
     const auto entry = reader.entries().front();
     CHECK(entry.tokens == tokens && entry.key == key);
     {
+        // Keep both sampled ends identical across an in-place weight update.
+        const auto model = root / "updated.gguf";
+        const std::string data(3 * 64 * 1024, 'x');
+        std::ofstream(model, std::ios::binary).write(data.data(), data.size());
+        const auto old_stamp = std::filesystem::last_write_time(model);
+        const auto original = KvDiskCache::fingerprint(model);
+        CHECK(original != 0);
+        {
+            std::fstream update(model, std::ios::in | std::ios::out | std::ios::binary);
+            update.seekp(static_cast<std::streamoff>(data.size() / 2));
+            CHECK(update.put('y'));
+        }
+        std::filesystem::last_write_time(model, old_stamp - std::chrono::seconds(1));
+        const auto changed = KvDiskCache::fingerprint(model);
+        CHECK(changed && changed != original);
+        CHECK(KvDiskCache::fingerprint_with_sidecar(model, {}) == changed);
+        std::filesystem::remove(model);
+    }
+    {
         const auto table = root / "external-table.gguf";
         const auto primary = KvDiskCache::fingerprint(entry.path);
         CHECK(primary != 0);

@@ -92,7 +92,7 @@ public:
     }
     void configure_nvme_kv(std::optional<size_t>, std::filesystem::path);
     void configure_kv_disk_cache(std::filesystem::path, uint64_t budget, unsigned min_tokens);
-    void identify_kv_model(const std::filesystem::path& path);
+    void identify_kv_model();
     void identify_kv_synthetic(uint64_t seed);
     void flush_kv_disk_cache(CudaContext&);
     void set_kv_host_budget_bytes(size_t bytes) { cuda_kv_pool_.set_kv_host_budget_bytes(bytes); }

@@ -75,10 +75,13 @@ public:
     HostTensor view_tensor(const std::string& name) const;
     // Raw payload for any exposed rank, borrowed until the checkpoint is replaced or destroyed.
     std::span<const uint8_t> view_tensor_bytes(const std::string& name) const;
+    // Index (when present) and the weight files opened by the last successful load.
+    const std::vector<std::string>& paths() const { return paths_; }
     size_t size() const { return locations_.size(); }
     std::vector<const SafetensorsEntry*> tensors() const;
 
 private:
+    std::vector<std::string> paths_;
     std::vector<SafetensorsFile> shards_;
     std::map<std::string, size_t> locations_;
     std::map<std::string, size_t> i64_locations_;

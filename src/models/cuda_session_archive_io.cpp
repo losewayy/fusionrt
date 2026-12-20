@@ -73,42 +73,17 @@ void CudaSessionManager::configure_kv_disk_cache(std::filesystem::path directory
     disk_prefix_ = {true};
 }
 
-void CudaSessionManager::identify_kv_model(const std::filesystem::path& file) {
+void CudaSessionManager::identify_kv_model() {
     model_disk_identity_ = 0;
-    if (!kv_disk_cache_) return;
-    std::error_code ec;
-    const auto& shards = weights_.gguf_paths();
-    if (!shards.empty()) {
-        // The PLE table may reside in another GGUF shard or a separate file.
-        const auto& config = weights_.config().qwen4exp;
-        const auto& table = config.ngram_table_path;
-        const auto sidecar = config.has_ple() ? std::filesystem::path(
-            std::u8string_view(reinterpret_cast<const char8_t*>(table.data()), table.size())) : std::filesystem::path{};
-        model_disk_identity_ = KvDiskCache::fingerprint_with_sidecar(file, sidecar, std::span(shards).subspan(1));
-        return;
-    }
-    ec.clear();
-    const auto dir = std::filesystem::is_directory(file, ec) ? file : file.parent_path();
-    if (ec || dir.empty()) return;
-    std::vector<std::filesystem::path> components;
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code file_error;
-        if (!it->is_regular_file(file_error)) continue;
-        const auto name = it->path().filename();
-        if (it->path().extension() == ".safetensors" || name == "config.json" ||
-            name == "tokenizer.json" || name == "model.safetensors.index.json")
-            components.push_back(it->path());
-    }
-    if (ec || components.empty()) return;
-    std::ranges::sort(components);
-    uint64_t hash = 14695981039346656037ULL;
-    for (const auto& part : components) {
-        const auto digest = KvDiskCache::fingerprint(part);
-        if (!digest) return;
-        for (const auto ch : part.filename().u8string()) hash = KvDiskCache::mix(hash, static_cast<uint8_t>(ch));
-        hash = KvDiskCache::mix(hash, digest);
-    }
-    model_disk_identity_ = hash;
+    const auto& paths = weights_.checkpoint_paths();
+    if (!kv_disk_cache_ || paths.empty()) return;
+    const auto file = [](const std::string& name) {
+        return std::filesystem::path(std::u8string(name.begin(), name.end()));
+    };
+    const auto& config = weights_.config().qwen4exp;
+    const auto sidecar = config.has_ple() ? file(config.ngram_table_path) : std::filesystem::path{};
+    model_disk_identity_ = KvDiskCache::fingerprint_with_sidecar(
+        file(paths.front()), sidecar, std::span(paths).subspan(1));
 }
 
 void CudaSessionManager::identify_kv_synthetic(uint64_t seed) {
