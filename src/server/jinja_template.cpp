@@ -10,8 +10,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace fusionrt::agent {
@@ -1382,7 +1384,7 @@ private:
             }
             return Value::from_json(JsonValue(std::move(out)));
         }
-        if (name == "sort") {
+        if (name == "sort" || name == "unique") {
             JsonArray arr;
             if (v.is_array()) {
                 arr = v.json.as_array();
@@ -1391,10 +1393,12 @@ private:
             } else {
                 return v;
             }
+            const size_t case_index = name == "sort" ? 1 : 0;
             bool reverse = !args.pos.empty() && args.pos[0].truthy();
-            bool case_sensitive = args.pos.size() >= 2 && args.pos[1].truthy();
-            std::string attr = args.pos.size() >= 3 && args.pos[2].defined && !args.pos[2].is_null()
-                ? args.pos[2].to_string() : std::string{};
+            bool case_sensitive = args.pos.size() > case_index && args.pos[case_index].truthy();
+            std::string attr;
+            if (args.pos.size() > case_index + 1 && !args.pos[case_index + 1].is_null())
+                attr = args.pos[case_index + 1].to_string();
             if (auto it = args.kw.find("reverse"); it != args.kw.end()) reverse = it->second.truthy();
             if (auto it = args.kw.find("case_sensitive"); it != args.kw.end()) case_sensitive = it->second.truthy();
             if (auto it = args.kw.find("attribute"); it != args.kw.end() && it->second.defined && !it->second.is_null())
@@ -1412,6 +1416,29 @@ private:
                 }
                 return cur;
             };
+            if (name == "unique") {
+                // Preserve the first item, including its original case. As in Python,
+                // bools compare equal to 0/1, and missing attributes differ from null.
+                using Key = std::variant<bool, int64_t, double, std::string>;
+                std::set<Key> seen;
+                JsonArray out;
+                for (auto& item : arr) {
+                    const Value key = resolve_key(item);
+                    Key id;
+                    if (key.is_string()) id = case_sensitive ? key.json.as_string() : to_lower_str(key.json.as_string());
+                    else if (key.is_int()) id = key.json.as_int();
+                    else if (key.is_bool()) id = int64_t(key.truthy());
+                    else if (key.is_number()) {
+                        const double x = key.json.as_double();
+                        constexpr double lower = static_cast<double>(std::numeric_limits<int64_t>::min());
+                        if (x >= lower && x < -lower && x == std::trunc(x)) id = static_cast<int64_t>(x);
+                        else id = x;
+                    } else if (key.is_null()) id = key.defined;
+                    else throw JinjaError("Unhashable key in Jinja unique filter");
+                    if (seen.insert(std::move(id)).second) out.push_back(std::move(item));
+                }
+                return Value::from_json(JsonValue(std::move(out)));
+            }
             auto cmp_val = [&](const auto& self, const Value& a, const Value& b, int depth) -> int {
                 if (depth >= kMaxAstDepth) throw JinjaError("Sort comparison nesting limit exceeded in Jinja template");
                 if (a.is_number() && b.is_number()) return compare_values(a, b);

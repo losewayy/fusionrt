@@ -567,6 +567,12 @@ inline void test_native_reasoning() {
             {"missing", JsonValue(nullptr)}};
         check(render_jinja_template(jinja_adv, jadv_ctx) == "3,1-,2-|abc|ok",
               "Jinja2 evaluator handles negative slice step, loop.previtem/nextitem, |sort(attribute), and short-circuit");
+        check(render_jinja_template(
+                  "{{ ['b','B','a','b'] | unique | join(',') }}|"
+                  "{{ ['b','B','a','b'] | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}|"
+                  "{{ (items + items) | unique(false, 'tag') | map(attribute='pos') | join(',') }}|"
+                  "{{ [true,1,1.0,0,false,'1',none,9007199254740992,9007199254740993] | unique | length }}", jadv_ctx) == "b,a|B,a,b|2,1,3|6",
+              "Jinja unique preserves first occurrences and uses the requested comparison key");
         TestTempDirectory jtmp{"jinja_override"};
         const auto jfile = jtmp.dir / "custom.jinja";
         {
