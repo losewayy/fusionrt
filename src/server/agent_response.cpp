@@ -19,8 +19,19 @@ JsonObject response_part(std::string_view text, bool reasoning) {
     return part;
 }
 
-JsonObject response_item(const OutputBlock& block, const std::string& id, bool done) {
-    JsonObject item{{"id", id}, {"status", done ? "completed" : "in_progress"}};
+bool response_incomplete(const AgentResult& result) {
+    if (result.finish == Finish::cancelled || result.finish == Finish::truncated_tool_call) return true;
+    // A complete call at the token boundary is executable. An earlier call
+    // cannot make a following partial answer complete.
+    return result.finish == Finish::length &&
+           (result.output.empty() || !std::holds_alternative<ToolCall>(result.output.back()));
+}
+
+JsonObject response_item(const AgentResult& result, size_t index, const std::string& id, bool done) {
+    const auto& block = result.output[index];
+    const bool partial = index + 1 == result.output.size() && !std::holds_alternative<ToolCall>(block) &&
+                         response_incomplete(result);
+    JsonObject item{{"id", id}, {"status", !done ? "in_progress" : partial ? "incomplete" : "completed"}};
     if (const auto* call = std::get_if<ToolCall>(&block)) {
         item["type"] = "function_call";
         item["call_id"] = call->id;
@@ -109,7 +120,7 @@ JsonObject AgentResponse::chat_chunk(JsonObject delta, JsonValue finish_reason) 
 JsonObject AgentResponse::responses_body(const char* status) const {
     JsonArray output;
     for (size_t i = 0; i < result_.output.size(); ++i) {
-        output.emplace_back(response_item(result_.output[i], item_id(i), true));
+        output.emplace_back(response_item(result_, i, item_id(i), true));
     }
     JsonObject body{{"id", id_}, {"object", "response"}, {"created_at", created_}, {"model", model_},
                     {"status", status}, {"output", std::move(output)}, {"error", nullptr},
@@ -178,7 +189,7 @@ void AgentResponse::append_text(std::string_view text, OpenBlock kind) {
         if (event_ && protocol_ == Protocol::responses) {
             const auto item = item_id(index);
             send("response.output_item.added", {{"output_index", index},
-                {"item", response_item(result_.output.back(), item, false)}});
+                {"item", response_item(result_, index, item, false)}});
             send("response.content_part.added", {{"output_index", index}, {"item_id", item}, {"content_index", 0},
                 {"part", response_part("", reasoning)}});
         } else if (event_ && protocol_ == Protocol::messages) {
@@ -218,7 +229,7 @@ void AgentResponse::close_block() {
         send("response.content_part.done", {{"output_index", index}, {"item_id", item}, {"content_index", 0},
             {"part", response_part(text, reasoning)}});
         send("response.output_item.done", {{"output_index", index},
-            {"item", response_item(result_.output.back(), item, true)}});
+            {"item", response_item(result_, index, item, true)}});
     } else if (protocol_ == Protocol::messages) {
         send("content_block_stop", JsonObject{{"index", index}});
     }
@@ -239,11 +250,11 @@ void AgentResponse::call(ToolCall call) {
         send("", chat_chunk({{"tool_calls", JsonArray{std::move(value)}}}, nullptr));
     } else if (protocol_ == Protocol::responses) {
         const auto item = item_id(index);
-        send("response.output_item.added", {{"output_index", index}, {"item", response_item(saved, item, false)}});
+        send("response.output_item.added", {{"output_index", index}, {"item", response_item(result_, index, item, false)}});
         send("response.function_call_arguments.delta", {{"output_index", index}, {"item_id", item}, {"delta", arguments}});
         send("response.function_call_arguments.done", {{"output_index", index}, {"item_id", item},
                                                        {"arguments", arguments}, {"name", saved.name}});
-        send("response.output_item.done", {{"output_index", index}, {"item", response_item(saved, item, true)}});
+        send("response.output_item.done", {{"output_index", index}, {"item", response_item(result_, index, item, true)}});
     } else {
         send("content_block_start", {{"index", index}, {"content_block", messages_block(saved, false)}});
         send("content_block_delta", {{"index", index},
@@ -273,7 +284,7 @@ void AgentResponse::finish(Finish reason, int output_tokens, std::string stop_se
         }
         send("", std::string_view("[DONE]"));
     } else if (protocol_ == Protocol::responses) {
-        const bool incomplete = reason == Finish::cancelled || reason == Finish::truncated_tool_call || (reason == Finish::length && !result_.has_calls());
+        const bool incomplete = response_incomplete(result_);
         JsonObject terminal{{"response", responses_body(incomplete ? "incomplete" : "completed")}};
         if (!diagnostics_.empty()) terminal["fusionrt_diagnostics"] = diagnostics_;
         send(incomplete ? "response.incomplete" : "response.completed", std::move(terminal));
@@ -303,9 +314,7 @@ void AgentResponse::error(std::string_view message) {
 JsonValue AgentResponse::body() const {
     if (protocol_ == Protocol::messages) return messages_body(false);
     if (protocol_ == Protocol::responses) {
-        const bool incomplete = result_.finish == Finish::cancelled || result_.finish == Finish::truncated_tool_call ||
-                                (result_.finish == Finish::length && !result_.has_calls());
-        return responses_body(incomplete ? "incomplete" : "completed");
+        return responses_body(response_incomplete(result_) ? "incomplete" : "completed");
     }
     std::string text, reasoning;
     JsonArray calls;

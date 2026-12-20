@@ -612,11 +612,50 @@ void test_agent_protocols() {
         if (protocol == Protocol::chat)
             check(truncated_body.at("choices").as_array()[0].as_object().at("finish_reason").as_string() == "length",
                   "Chat tool truncation must finish with length");
-        else if (protocol == Protocol::responses)
-            check(truncated_body.at("status").as_string() == "incomplete", "Responses tool truncation must be incomplete");
-        else
+        else if (protocol == Protocol::responses) {
+            const auto& items = truncated_body.at("output").as_array();
+            check(truncated_body.at("status").as_string() == "incomplete" &&
+                  items.front().as_object().at("status").as_string() == "completed" &&
+                  items.back().as_object().at("status").as_string() == "incomplete",
+                  "Only the raw tail of a truncated tool call is incomplete");
+        } else
             check(truncated_body.at("stop_reason").as_string() == "max_tokens", "Messages tool truncation must be max_tokens");
     }
+    for (const bool reasoning : {false, true}) {
+        JsonArray done;
+        JsonObject terminal;
+        AgentResponse partial(Protocol::responses, "limit", "model", 0, false,
+            [&](std::string_view event, std::string_view data) {
+                if (event == "response.output_item.done" || event == "response.incomplete") {
+                    const auto frame = JsonValue::parse(std::string(data)).as_object();
+                    if (event == "response.output_item.done") done.push_back(frame.at("item"));
+                    else terminal = frame.at("response").as_object();
+                }
+                return true;
+            });
+        partial.start(10);
+        if (reasoning) partial.thought("unfinished");
+        else {
+            partial.thought("done");
+            partial.call({"", "calc", {}});
+            partial.text("unfinished");
+        }
+        partial.finish(Finish::length, 5);
+        const auto body = partial.body().as_object();
+        check(done.size() == (reasoning ? 1u : 3u) && done.back().as_object().at("status").as_string() == "incomplete" &&
+              JsonValue(done).dump(0) == terminal.at("output").dump(0) &&
+              JsonValue(done).dump(0) == body.at("output").dump(0) &&
+              body.at("incomplete_details").as_object().at("reason").as_string() == "max_output_tokens",
+              "Truncated Responses items must agree across JSON, item.done and the terminal event");
+        if (!reasoning)
+            check(done[0].as_object().at("status").as_string() == "completed" &&
+                  done[1].as_object().at("status").as_string() == "completed", "Preserve prior completed items");
+    }
+    AgentResponse boundary(Protocol::responses, "boundary", "model", 0, false);
+    boundary.call({"", "calc", {}});
+    boundary.finish(Finish::length, 5);
+    check(boundary.body().as_object().at("status").as_string() == "completed",
+          "A complete final tool call remains executable at the length limit");
     int count = 0;
     AgentPrompt llama;
     llama.tool_syntax = ToolSyntax::llama_json;
