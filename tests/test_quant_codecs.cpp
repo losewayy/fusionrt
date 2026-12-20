@@ -897,7 +897,7 @@ static void test_iq_decode_dispatch(CudaContext& ctx) {
         dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, true, &verify1);
         if (verify1.execution != CudaLinearExecution::Dp4a)
             throw std::runtime_error("IQ verify M=1 must use DP4A path");
-        for (int rows : {3, 4, 6, 8}) {
+        for (int rows : {2, 3, 4, 5, 6, 7, 8}) {
             auto batch = arena.scoped_rewind();
             const auto x = ctx.upload(rand_f32({rows, K}, rng), false);
             const auto y = arena.alloc_tensor({rows, N}, DType::F32);

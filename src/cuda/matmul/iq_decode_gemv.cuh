@@ -55,56 +55,60 @@ __device__ __forceinline__ void iq_decode_16(const uint8_t* b, int sub, int pair
     }
 }
 
-template<DType Type, int Batch = 1, int Alignment = 2>
+template<DType Type, int Batch, int Alignment, int Outputs>
 __global__ void k_iq_stream_gemv(const BlockQ8_1* __restrict__ x, const uint8_t* __restrict__ w,
-                                 float* __restrict__ y, int M, int N, int blocks) {
+                                 float* __restrict__ y, int N, int blocks) {
     using Codec = WeightCodec<Type>;
     constexpr int bytes = Codec::kBlockBytes;
     constexpr bool k32 = Type == DType::IQ3_S;
     constexpr int lanes = k32 ? 8 : 16;
     static_assert(Codec::kBlockSize == 256 && bytes % 2 == 0);
-    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int row = Outputs * (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     if (row >= N) return;
     const int lane = threadIdx.x % 32;
     const int sub = (lane % lanes) / (lanes / 8);
     const int pair = k32 ? 0 : 2 * (lane % 2);
     const auto* weight = w + int64_t{row} * blocks * bytes;
     const int64_t x_stride = int64_t{blocks} * 8;
-    float sum[Batch]{};
+    float sum[Outputs][Batch]{};
     // Stream two or four K256 blocks per warp iteration, decoding weights once
     // and keeping the unpacked codebook values live across all M tokens.
     #pragma unroll 1
     for (int k = lane / lanes; k < blocks; k += 32 / lanes) {
-        const auto* b = weight + k * bytes;
-        const unsigned aux = iq_basis::load_aux<Type, Alignment>(b, sub, true);
-        uint2 lo0, hi0, lo1{}, hi1{};
-        iq_decode_16<Type, Alignment>(b, sub, pair, aux, lo0, hi0);
-        if constexpr (k32) iq_decode_16<Type, Alignment>(b, sub, 2, aux, lo1, hi1);
-        unsigned sc;
-        if constexpr (iq_basis::has_aux<Type>) sc = aux >> 28;
-        else sc = iq_basis::scale_bits<Type>(b, sub);
-        if constexpr (Codec::kMmqScaleSize == 16) sc >>= 2 * pair;
-        const float base = codec_detail::half_bits(iq_basis::load_u16<Alignment>(b, true));
-        const float w_scale = iq_basis::scale<Type>(base, sc);
+        // Adjacent outputs reuse activation loads while each lane retains
+        // the same K iteration and reduction order as single-token decode.
         #pragma unroll
-        for (int m = 0; m < Batch; ++m) {
-            if constexpr (Batch > 1) {
-                if (m >= M) break;
+        for (int r = 0; r < Outputs; ++r) {
+            if (r && row + r >= N) break;
+            const auto* b = weight + (int64_t{r} * blocks + k) * bytes;
+            const unsigned aux = iq_basis::load_aux<Type, Alignment>(b, sub, true);
+            uint2 lo0, hi0, lo1{}, hi1{};
+            iq_decode_16<Type, Alignment>(b, sub, pair, aux, lo0, hi0);
+            if constexpr (k32) iq_decode_16<Type, Alignment>(b, sub, 2, aux, lo1, hi1);
+            unsigned sc;
+            if constexpr (iq_basis::has_aux<Type>) sc = aux >> 28;
+            else sc = iq_basis::scale_bits<Type>(b, sub);
+            if constexpr (Codec::kMmqScaleSize == 16) sc >>= 2 * pair;
+            const float base = codec_detail::half_bits(iq_basis::load_u16<Alignment>(b, true));
+            const float w_scale = iq_basis::scale<Type>(base, sc);
+            #pragma unroll
+            for (int m = 0; m < Batch; ++m) {
+                const auto* a = x + int64_t{m} * x_stride + 8 * k + sub;
+                const auto* q = reinterpret_cast<const uint4*>(a->qs);
+                int dot = iq_dot16(lo0, hi0, __ldg(q + pair / 2));
+                if constexpr (k32) dot += iq_dot16(lo1, hi1, __ldg(q + 1));
+                sum[r][m] += w_scale * (__ldg(&a->d) * dot);
             }
-            const auto* a = x + int64_t{m} * x_stride + 8 * k + sub;
-            const auto* q = reinterpret_cast<const uint4*>(a->qs);
-            int dot = iq_dot16(lo0, hi0, __ldg(q + pair / 2));
-            if constexpr (k32) dot += iq_dot16(lo1, hi1, __ldg(q + 1));
-            sum[m] += w_scale * (__ldg(&a->d) * dot);
         }
     }
     #pragma unroll
-    for (int m = 0; m < Batch; ++m) {
-        if constexpr (Batch > 1) {
-            if (m >= M) break;
+    for (int r = 0; r < Outputs; ++r) {
+        if (r && row + r >= N) break;
+        #pragma unroll
+        for (int m = 0; m < Batch; ++m) {
+            const float total = warp_reduce_sum(sum[r][m]);
+            if (lane == 0) y[int64_t{m} * N + row + r] = total;
         }
-        const float total = warp_reduce_sum(sum[m]);
-        if (lane == 0) y[int64_t{m} * N + row] = total;
     }
 }
 

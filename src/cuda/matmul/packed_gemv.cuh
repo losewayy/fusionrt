@@ -83,20 +83,23 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
             // MMA groups products differently. Even a few ulps can change the
             // next Q8_1 block and eventually the token selected during verification.
             if (decode_order || M < kMmaMinM) {
-                const int blocks = 1 + (N - 1) / warps;
                 auto run_iq = [&]<int Batch>() {
+                    constexpr int outputs = Type == DType::IQ2_S && Batch > 1 ? 2 : 1;
+                    const int blocks = 1 + (N - 1) / (warps * outputs);
                     if (aligned2)
-                        k_iq_stream_gemv<Type, Batch, 2><<<blocks, warps * 32, 0, stream>>>(
-                            x, w, y, M, N, kblocks);
+                        k_iq_stream_gemv<Type, Batch, 2, outputs><<<blocks, warps * 32, 0, stream>>>(
+                            x, w, y, N, kblocks);
                     else
-                        k_iq_stream_gemv<Type, Batch, 1><<<blocks, warps * 32, 0, stream>>>(
-                            x, w, y, M, N, kblocks);
+                        k_iq_stream_gemv<Type, Batch, 1, outputs><<<blocks, warps * 32, 0, stream>>>(
+                            x, w, y, N, kblocks);
                 };
                 if (M == 1) run_iq.template operator()<1>();
                 else if (M == 2) run_iq.template operator()<2>();
                 else if (M == 3) run_iq.template operator()<3>();
                 else if (M == 4) run_iq.template operator()<4>();
                 else if (M == 5) run_iq.template operator()<5>();
+                else if (M == 6) run_iq.template operator()<6>();
+                else if (M == 7) run_iq.template operator()<7>();
                 else run_iq.template operator()<8>();
                 return;
             }
