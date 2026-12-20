@@ -79,6 +79,14 @@ bool ids_are(const BpeTokenizer& tokenizer, const std::string& text,
 void test_hf_qwen_tokenizer() {
     TokenizerFixture fixture;
     const JsonObject byte_level{{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}};
+    {
+        const auto overlapping = fixture.load(hf_fixture({"a", "b", "c", "aa", "ab", "bc", "abc", "aab"},
+            {"a a", "b c", "a b", "a bc", "aa b"}, byte_level));
+        require(ids_are(overlapping, "aaabc", {"aa", "abc"}) &&
+                ids_are(overlapping, "aabc", {"aa", "bc"}) &&
+                ids_are(overlapping, "aaa", {"aa", "a"}),
+                "BPE must rescore adjacent pairs and discard stale overlapping merges");
+    }
     const auto regex = regex_split(
         R"rx((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
     auto word = added_token(9, "cat");

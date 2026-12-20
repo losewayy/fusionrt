@@ -11,6 +11,7 @@
 #include <iterator>
 #include <string_view>
 #include <sstream>
+#include <queue>
 #include <utility>
 
 namespace fusionrt {
@@ -58,6 +59,51 @@ struct Gpt2ByteMaps {
 const Gpt2ByteMaps& gpt2_maps() {
     static const Gpt2ByteMaps maps;
     return maps;
+}
+
+// Both BPE variants choose the highest priority pair, breaking ties left to right.
+// Keep stable indices: only the two edges touching a merge need rescoring.
+template<class Priority>
+void merge_symbols(std::vector<std::string>& symbols, Priority priority) {
+    const size_t n = symbols.size();
+    if (n < 2) return;
+    struct Link { size_t prev, next; };
+    struct Pair {
+        double score;
+        size_t left, right, bytes;
+        bool operator<(const Pair& other) const {
+            return score != other.score ? score < other.score : left > other.left;
+        }
+    };
+    std::vector<Link> links(n);
+    std::priority_queue<Pair> pairs;
+    const auto offer = [&](size_t left) {
+        const size_t right = links[left].next;
+        if (right == n) return;
+        const double score = priority(symbols[left], symbols[right]);
+        if (score > -std::numeric_limits<double>::infinity())
+            pairs.push({score, left, right, symbols[left].size() + symbols[right].size()});
+    };
+    for (size_t i = 0; i < n; ++i) {
+        links[i] = {i ? i - 1 : n, i + 1};
+        offer(i);
+    }
+    while (!pairs.empty()) {
+        const auto [score, left, right, bytes] = pairs.top();
+        pairs.pop();
+        // Live symbols only grow. A removed endpoint or changed length makes
+        // this queued pair stale, even if its left index is still live.
+        if (symbols[left].empty() || symbols[right].empty() ||
+            symbols[left].size() + symbols[right].size() != bytes) continue;
+        symbols[left] += symbols[right];
+        symbols[right].clear();
+        const auto next = links[right].next;
+        links[left].next = next;
+        if (next != n) links[next].prev = left;
+        if (links[left].prev != n) offer(links[left].prev);
+        offer(left);
+    }
+    std::erase_if(symbols, [](const auto& s) { return s.empty(); });
 }
 
 std::vector<std::string> split_utf8_chars(std::string_view s) {
@@ -1870,21 +1916,10 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
         }
     };
     auto bpe_encode_symbols = [&](std::vector<std::string> syms) {
-        while (syms.size() >= 2) {
-            int best_rank = std::numeric_limits<int>::max();
-            size_t best_idx = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string pair = syms[i] + " " + syms[i + 1];
-                auto it = merge_ranks_.find(pair);
-                if (it != merge_ranks_.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
-                }
-            }
-            if (best_idx == std::string::npos) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-        }
+        merge_symbols(syms, [&](const auto& left, const auto& right) {
+            const auto it = merge_ranks_.find(left + " " + right);
+            return it == merge_ranks_.end() ? -std::numeric_limits<double>::infinity() : -double(it->second);
+        });
         for (const auto& s : syms) {
             auto it = token_to_id_.find(s);
             if (it != token_to_id_.end()) {
@@ -1993,21 +2028,14 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                 else normalized += ch;
             }
             auto syms = split_utf8_chars(normalized);
-            while (syms.size() > 1) {
-                size_t best = syms.size();
-                float score = -std::numeric_limits<float>::infinity();
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    const auto it = token_to_id_.find(syms[i] + syms[i + 1]);
-                    if (it == token_to_id_.end()) continue;
-                    const size_t id = static_cast<size_t>(it->second);
-                    if (id < token_types_.size() && token_types_[id] != 1) continue;
-                    float next = id < token_scores_.size() ? token_scores_[id] : 0.0f;
-                    if (next > score) { best = i; score = next; }
-                }
-                if (best == syms.size()) break;
-                syms[best] += syms[best + 1];
-                syms.erase(syms.begin() + best + 1);
-            }
+            merge_symbols(syms, [&](const auto& left, const auto& right) {
+                const auto it = token_to_id_.find(left + right);
+                if (it == token_to_id_.end()) return -std::numeric_limits<float>::infinity();
+                const size_t id = static_cast<size_t>(it->second);
+                if (id < token_types_.size() && token_types_[id] != 1)
+                    return -std::numeric_limits<float>::infinity();
+                return id < token_scores_.size() ? token_scores_[id] : 0.0f;
+            });
             for (const auto& sym : syms) {
                 if (auto it = token_to_id_.find(sym); it != token_to_id_.end()) {
                     ids.push_back(it->second);
