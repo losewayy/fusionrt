@@ -316,6 +316,8 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
 在 `webui/` 运行 `npm ci` 和 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 单独查看面板。
 
 - `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
+- 核对一次 Chat 请求时，先用响应头里的请求 ID 找到 `recent` 中同一条记录。将 `usage.prompt_tokens`、`usage.completion_tokens`、`usage.completion_tokens_details.reasoning_tokens` 分别与 `prompt_tokens`、`generated_tokens`、`reasoning_tokens` 对照。流式请求需设置 `stream_options.include_usage=true` 才会收到末尾的用量事件。投机接受数和 CUDA Graph 使用情况见带 `finish_reason` 的事件。
+- 如果模型在思考中提前输出 EOS，服务可能自动补上思考结束符并续写一次。完成记录保留原始输入和缓存命中数，合并两段的输出用量与投机统计。补入的结束符占用输出预算，计算解码速度时只统计两段实际执行的解码步。
 - 预填充只计新增输入。分批处理时，已完成的层折算为带 **≈** 的进度，完整处理的词元单独计数。生成速度按最近约半秒已确认的词元计算，包含思考，排除未采纳的草稿。完成后显示后端整轮均速。
 - `GET /health` 的 `reasoning` 给出模板、可选档位和默认档。Chat 请求使用 `reasoning_effort`，Responses 用 `reasoning.effort`，Messages 用 `output_config.effort`。Qwen4 可选 `off / low / high / xhigh`，Qwen3.8 可选 `off / low / medium / xhigh`。Muse Glimmer 1.5 原版模板可选 `low / medium / high / xhigh`，默认 `xhigh`。`minimal` 映射为 `low`，`max` 和 `on` 映射为 `xhigh`。该模板不支持关闭思考或指定思考词元预算。只支持开关的模型显示开关。显式思考预算另行处理，档位不会规定最低思考长度。可在请求详情中核对实际生效的设置。
 - Qwen4 默认使用原生模板。显式指定 `--chat-template jinja` 运行已识别的 Qwen4 内置模板时，两条路径均默认使用 `high`，接受 `max` 作为 `xhigh` 的别名。Chat 请求可用 `thinking_budget` 设置思考词元上限。查看响应中的 `fusionrt_diagnostics.reasoning` 核对生效档位和预算，实际用量见 `usage.completion_tokens_details.reasoning_tokens`。通过 `--chat-template-file` 加载的自定义模板不套用这一规则。
