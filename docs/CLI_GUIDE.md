@@ -300,6 +300,7 @@ CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会
   - CLI 和 HTTP 都要求温度非负、重复惩罚至少为 1、存在惩罚在 `[-2, 2]` 内。需要确定性选词时用 `--temp 0` 或 `"temperature": 0`。关闭重复惩罚用 `--repeat-penalty 1` 或 `"repeat_penalty": 1`。
 - **服务循环保护**：`--max-identical-token-run N`（连续输出同一 token 达 `N` 次时主动止损，默认 `256`，`0` 关闭）。流式连接仅在网络持续写阻塞时超时，不再对正常长思考施加固定总时长限制。
 - **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
+  - 验证 CUDA MoE 预填时，先用 `eval-logits --mode prefill` 在关闭追踪的情况下保留基线。开启 `--trace-layers` 或算子追踪可能使单次预填改成分块执行。即使输入 ID 和专家槽数相同，计算顺序和末位分数也可能变化。核对两侧的 `logical_rows`、`window_calls` 和 `cpu_routes`，定位问题后再关闭追踪复验。`eval-ppl` 只走逐词路径，无法覆盖这个差异。
   - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。
 
 CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA 的生产 INT8 MMQ 候选核。将结果通过 `inferpeak --backend cuda --device 0 --calibrate --mmq-measurements mmq.json --export-profile profile.json` 导入同一张卡的画像。调度器只使用匹配格式、矩阵尺寸和 L2 驻留条件的测量。
@@ -316,6 +317,7 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
 在 `webui/` 运行 `npm ci` 和 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 单独查看面板。
 
 - `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
+- 核对跨重启恢复时，先确认 `/health` 中 `disk_prefix.hits` 增加，再检查请求的 `cached_tokens` 和 `prefilled_tokens`。DFlash 2 的草稿窗口需单独核对。例如，21,542 个输入词元中若从磁盘恢复了 21,504 个，主模型只需预填 38 个。此时草稿的 `draft_window_tokens` 可能只有 38，即使 `draft_window_expected_tokens` 为 2,048。
 - 核对一次 Chat 请求时，先用响应头里的请求 ID 找到 `recent` 中同一条记录。将 `usage.prompt_tokens`、`usage.completion_tokens`、`usage.completion_tokens_details.reasoning_tokens` 分别与 `prompt_tokens`、`generated_tokens`、`reasoning_tokens` 对照。流式请求需设置 `stream_options.include_usage=true` 才会收到末尾的用量事件。投机接受数和 CUDA Graph 使用情况见带 `finish_reason` 的事件。
 - 如果模型在思考中提前输出 EOS，服务可能自动补上思考结束符并续写一次。完成记录保留原始输入和缓存命中数，合并两段的输出用量与投机统计。补入的结束符占用输出预算，计算解码速度时只统计两段实际执行的解码步。
 - 预填充只计新增输入。分批处理时，已完成的层折算为带 **≈** 的进度，完整处理的词元单独计数。生成速度按最近约半秒已确认的词元计算，包含思考，排除未采纳的草稿。完成后显示后端整轮均速。
