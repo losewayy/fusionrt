@@ -101,6 +101,8 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
             throw std::runtime_error(std::string(dtype_name(type)) + " Vulkan paged slot reuse/parity failed");
     };
     check(b, cold_b, hybrid ? page : page + 5);
+    // Retrying B after generation must leave A in its own slot.
+    check(b, cold_b, hybrid ? page : static_cast<int>(b.size()));
     check(a, cold_a, hybrid ? page : page + 8);
     if (!hybrid) {
         const int length = static_cast<int>(a.size());

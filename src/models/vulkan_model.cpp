@@ -282,6 +282,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const bool cache_output = reuse && sessions_.page_table().vk_buffer && !sessions_.gdn_count() &&
                               !native_mtp && max_new_tokens > 0;
     VulkanPromptOutput output;
+    output.tokens = prompt_len;
     const bool started = !cancel();
     int cached = 0;
     if (started) {
@@ -310,7 +311,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         selected_id = output.greedy_id;
         logits = output.logits;
     } else if (cache_output && cached + prefilled == prompt_len) {
-        output = {prompt_len, selected_id, logits};
+        output.greedy_id = selected_id;
+        output.logits = logits;
     }
     const auto tp1 = Clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();

@@ -102,13 +102,15 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
     if (!page_table_.vk_buffer) return 0;
     if (prompt.empty()) throw std::invalid_argument("Empty Vulkan prefix");
     size_t source = slots_.size(), matched = 0, shared = 0;
+    bool retry = false;
     for (size_t i = 0; reuse && i < slots_.size(); ++i) {
         const auto& saved = slots_[i].tokens;
         const auto common = static_cast<size_t>(std::mismatch(saved.begin(), saved.end(), prompt.begin(), prompt.end()).first - saved.begin());
         // Replaying the final row as a single-token decode can change the
         // attention reduction and even the sampled continuation.
         const auto& prediction = slots_[i].output;
-        const bool exact = output && common == prompt.size() && static_cast<size_t>(prediction.tokens) == common &&
+        const bool same_prompt = common == prompt.size() && static_cast<size_t>(prediction.tokens) == common;
+        const bool exact = output && same_prompt &&
                            (greedy ? prediction.greedy_id >= 0 : !prediction.logits.empty());
         const auto checkpoint = static_cast<size_t>(slots_[i].prefix_tokens);
         auto usable = gdn_states_.empty() ? (exact ? common : std::min(common, prompt.size() - 1)) :
@@ -116,14 +118,18 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
             checkpoint <= common && checkpoint < prompt.size() ? checkpoint : 0;
         const auto anchor = static_cast<size_t>(slots_[i].anchor_tokens);
         if (anchor <= common && anchor < prompt.size()) usable = std::max(usable, anchor);
-        if (usable > shared || (usable && usable == shared && slots_[i].recently_used > slots_[source].recently_used)) {
+        // Prefer the original slot on ties, including a retry with no reusable GDN rows.
+        if (usable > shared || (usable == shared && (same_prompt != retry ? same_prompt :
+                usable && slots_[i].recently_used > slots_[source].recently_used))) {
             source = i;
+            retry = same_prompt;
             shared = usable;
             matched = common;
         }
     }
     size_t target = source;
-    const bool diverged = source < slots_.size() && matched < slots_[source].tokens.size();
+    // A generated suffix after the same prompt does not require a new branch.
+    const bool diverged = !retry && source < slots_.size() && matched < slots_[source].tokens.size();
     if (source == slots_.size() || (diverged && slots_.size() > 1)) {
         target = slots_.size();
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -145,10 +151,7 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
         }
     }
     const bool exact_state = shared && shared == slots_[source].tokens.size();
-    if (output && shared == prompt.size()) {
-        if (target == source) *output = std::move(next.output);
-        else *output = slots_[source].output;
-    }
+    if (output && shared == prompt.size()) *output = std::move(next.output);
     active_ = target;
     const int anchor = shared && slots_[source].anchor_tokens <= shared ? slots_[source].anchor_tokens : 0;
     next.clear_history();
