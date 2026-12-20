@@ -149,9 +149,12 @@ void live_residency_headroom() {
     require(!room.yield_bytes && room.grow_bytes == 7 * MiB + scoped.graph_reserve(),
             "Eager requests need no graph workspace");
     physical.nvml_free = physical.static_reserve(true) + physical.graph_reserve() + pending_kv;
-    require(physical.has_graph_headroom(true, pending_kv), "Allow capture at the exact reserve boundary");
+    require(physical.has_graph_headroom(true, pending_kv) &&
+            physical.expert_room(true, true, pending_kv).yield_bytes == 0,
+            "Allow capture at the exact reserve boundary");
     --*physical.nvml_free;
-    require(!physical.has_graph_headroom(true, pending_kv) && physical.has_graph_headroom(true, pending_kv - 1),
+    require(physical.expert_room(true, true, pending_kv).yield_bytes == 1 &&
+            !physical.has_graph_headroom(true, pending_kv) && physical.has_graph_headroom(true, pending_kv - 1),
             "Count committed KV growth before allowing capture");
     require(!tiny.has_graph_headroom(true) && native.has_graph_headroom(true),
             "WDDM fallback still guards capture; native CUDA is unaffected");

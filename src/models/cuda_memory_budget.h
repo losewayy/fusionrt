@@ -73,9 +73,13 @@ struct CudaMemoryBudget {
 
     size_t graph_reserve() const { return uses_wddm ? 256 * 1024 * 1024 : 0; }
 
+    size_t capture_reserve(bool elastic) const {
+        return fit_offload::add(static_reserve(elastic), graph_reserve());
+    }
+
     bool has_graph_headroom(bool elastic, size_t pending_kv = 0) const {
         if (!uses_wddm) return true;
-        const auto reserve = fit_offload::add(static_reserve(elastic), graph_reserve());
+        const auto reserve = capture_reserve(elastic);
         const auto free_bytes = headroom();
         return free_bytes >= reserve && pending_kv <= free_bytes - reserve;
     }
@@ -89,7 +93,7 @@ struct CudaMemoryBudget {
     // CUDA reports zero free bytes even when the WDDM budget has shrunk
     // below current usage. Repay that debt before recapturing a graph.
     ExpertRoom expert_room(bool elastic, bool graph, size_t pending_kv) const {
-        const auto reserve = fit_offload::add(static_reserve(elastic), graph ? graph_reserve() : 0);
+        const auto reserve = graph ? capture_reserve(elastic) : static_reserve(elastic);
         return room_for(fit_offload::add(reserve, pending_kv));
     }
 

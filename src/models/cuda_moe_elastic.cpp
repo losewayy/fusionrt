@@ -72,7 +72,7 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
     if (live.uses_wddm && live.total) {
         // Back the full placement. Segment the tail to let a tighter
         // process budget borrow from it after KV has used its own share.
-        const size_t need = live.static_reserve(ctx.device_profile().elastic_vram) + live.graph_reserve();
+        const size_t need = live.capture_reserve(ctx.device_profile().elastic_vram);
         const size_t stride = g_unit + u_unit + d_unit;
         physical_floor -= static_cast<int>(std::min(static_cast<size_t>(min_slots - 1),
             need / stride + static_cast<size_t>(need % stride != 0)));

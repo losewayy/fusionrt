@@ -928,9 +928,15 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
         // actually grows, so only budget a bounded near-term decode window.
         const int horizon = elastic_kv_lookahead_tokens(first_write, end);
         const auto pending_kv = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, horizon);
-        if (!memory.has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv)) {
+        const bool elastic = ctx.device_profile().elastic_vram;
+        if (!memory.has_graph_headroom(elastic, pending_kv)) {
+            // The amount to release also covers any existing DXGI budget overrun.
+            const auto room = memory.expert_room(elastic, true, pending_kv);
             throw CudaGraphHeadroomError("insufficient WDDM headroom for CUDA Graph (free=" +
-                std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) + " bytes)");
+                std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) +
+                " bytes, residency reserve=" + std::to_string(memory.static_reserve(elastic)) +
+                " bytes, graph reserve=" + std::to_string(memory.graph_reserve()) +
+                " bytes, shortfall including budget overrun=" + std::to_string(room.yield_bytes) + " bytes)");
         }
     }
 #else
