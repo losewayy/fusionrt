@@ -196,7 +196,7 @@ private:
     CudaArena gguf_weights_;
     CudaWeightStaging stage_;
     std::vector<int> gdn_stages_;
-    Tensor tok_embeddings_, final_norm_w_, lm_head_w_;
+    Tensor tok_embeddings_, embedding_norm_w_, final_norm_w_, lm_head_w_;
     GemmaLayerInputWeights<Tensor> gemma_inputs_;
     std::vector<int> layer_kinds_;
     std::vector<size_t> layer_indices_;

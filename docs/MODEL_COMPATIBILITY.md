@@ -47,6 +47,7 @@ Keep all parts together and pass the first file (for example `model-00001-of-000
 | **DeepSeek-V2 / V3** (`deepseek2`) | Yes | Yes | Yes | Yes | Yes | MLA latent attention, interleaved RoPE, MoE + shared experts, `e_score_correction_bias`, group top-k | **Tiny Math Verified** | Both GGUF and Safetensors verified (`kl < 1e-12`); `MLA_ATTN_BLOCK` decode-batch correctly guarded. |
 | **DeepSeek-V3.2** (`deepseek_v32`) | — | Yes | Yes | Yes | No | MLA + DSA Lightning Indexer (non-interleaved indexer RoPE, LayerNorm K, exact sparse top-k) + MoE + FP8 block-scale (`weight_scale_inv`) | **Math Verified + Real HF Schema Audited** | Audited against `deepseek-ai/DeepSeek-V3.2` (`F8_E4M3` + `F32` `weight_scale_inv`, `[128,128]` blocks); CUDA eager & Graph (`kl=2.76e-13`). Note: FP8 blockwise weights expand to F32 at load time. |
 | **DeepSeek-V4 (Flash / Pro)** (`deepseek_v4`) | — | Yes | Yes | No | No | mHC (4-stream Sinkhorn-Knopp + HyperHead), Shared K=V MQA + sinks + conjugate RoPE, Sliding/HCA/CSA + Lightning Indexer, grouped `o_a_proj`, Hash-MoE (`tid2eid`) + `sqrtsoftplus` TopK-MoE, native `DType::MXFP4` experts (`I8`+`F8_E8M0`) + FP8 (`F8_E4M3`+`F8_E8M0`) attn | **Math Verified + Real HF Layout Verified** | Audited & differentially verified (`deepseek_v4_real`, `kl=7.06e-13`) against `deepseek-ai/DeepSeek-V4-Flash` & `DeepSeek-V4-Pro` native layout (`embed.weight`, `layers.{L}.{attn,ffn}`, `F8_E8M0` scales, native 4-bit MXFP4 separate experts). `DeepSeek-V4.1` (`deepseek_v41` Engram + VL aligner) is **not yet supported**. |
+| **Muse Glimmer 1.5** (`muse_glimmer`) | — | Yes | Yes | Yes | — | Gated attention, sliding RoPE + global NoPE, NVFP4 scaled weights | **Tiny Math Verified + Real Text Smoke** | CUDA Graph tested on tiny only. Real 30B NVFP4 used eager with host streaming. |
 | **GLM-4** (`glm4`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, 4-norm, fused `gate_up_proj`, QKV bias, partial interleaved RoPE | **Tiny Math Verified** | Both GGUF and Safetensors verified across CUDA eager, Graph, and Vulkan. |
 | **GLM-4.5 / 4.7** (`glm4_moe`) | — | Yes | Yes | Yes | Yes | IR, Graph, QK-norm, partial RoPE, MoE + shared experts + `e_score_correction_bias` + group top-k | **Math Verified + Real HF Schema Audited** | Audited against `zai-org/GLM-4.5-Air` (`BF16`/`F32`, exact match); CUDA eager, Graph, Vulkan verified. |
 | **GLM-4.7-Flash / GLM-5 Lite** (`glm4_moe_lite`) | — | Yes | Yes | Yes | Yes | MLA latent attention, interleaved RoPE, MoE + shared experts + `e_score_correction_bias` | **Math Verified + Real HF Schema Audited** | Audited against `zai-org/GLM-4.7-Flash` (`BF16`/`F32`, exact match); CUDA eager, Graph, Vulkan verified. |
@@ -136,6 +137,8 @@ The `gemma3_window`, `olmo3_window` and `gpt_oss_window` cases cover periodic fu
 
 The `smollm3_nope` and `llama4_nope` cases omit the per-layer rotary mask and its interval. Both default to skipping rotary embeddings every fourth layer. With sliding attention enabled, SmolLM3 defaults to windowing only those layers. Llama 4 defaults to chunked attention on rotary layers and full attention elsewhere. The `llama4_mask` case verifies that explicit attention types can override this pattern independently of rotary embeddings.
 
+For [Muse Glimmer 1.5 30B NVFP4](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-NVFP4), load the original sharded Safetensors directory with `run --backend cuda --chatml --no-mmproj --kv-dtype f16`. The tiny Transformers comparison crosses the sliding window. The real test checked a short text completion and EOS on a 12 GB GPU. It used FusionRT's activation and KV paths. Exact QAT numerics, vision, tools and speculative decoding remain unverified.
+
 The Safetensors cases `glm4_defaults` and `glm4_moe_defaults` omit both the rotary fraction and RMSNorm epsilon. Following [Glm4Config](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4/configuration_glm4.py) and [Glm4MoeConfig](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4_moe/configuration_glm4_moe.py), both rotate half of each head. RMSNorm defaults to `1.5625e-7` for dense GLM-4 and `1e-5` for GLM-4 MoE. Explicit values take precedence. GLM-4 MoE Lite uses its own MLA dimensions.
 
 The `qwen3_5_rope`, `qwen3_5_moe_rope` and `qwen3_next_rope` Safetensors cases supply `rope_theta` without a rotation fraction. The loader uses one quarter of each attention head for RoPE, matching the Transformers default. An explicit `partial_rotary_factor` or `rotary_dim` overrides this default.
@@ -152,10 +155,10 @@ The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection
 
 | Scale | Named cases | Runs |
 |---|---:|---:|
-| `tiny` | 46 | 172 |
+| `tiny` | 47 | 174 |
 | `realdim` | 5 | 17 |
 | `real_layout` | 6 | 12 |
-| **All** | **57** | **201** |
+| **All** | **58** | **203** |
 
 After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 

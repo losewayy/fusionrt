@@ -1122,6 +1122,8 @@ void execute_ir_graph_cuda(
                                                 static_cast<size_t>(M) * H * sizeof(float),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
         }
+        if (is_lm_head && compute_logits && g.logit_multiplier != 1.0f)
+            cuda_ops::scale_f32(logits_buf.ptr<float>(), rows * node.output_cols, g.logit_multiplier, ctx.stream());
         if (is_lm_head && compute_logits && g.final_logit_softcapping > 0.0f) {
             cuda_ops::softcap_f32(logits_buf.ptr<float>(), rows * node.output_cols, g.final_logit_softcapping, ctx.stream());
         }

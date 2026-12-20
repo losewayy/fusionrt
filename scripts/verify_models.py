@@ -1326,6 +1326,18 @@ def build_deepseek_v2() -> dict[str, Any]:
     return {"model": model, "arch": "deepseek2", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [1, 6, 14, 21, 9, 3]}
 
 
+def build_muse_glimmer() -> dict[str, Any]:
+    text = dict(vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=4,
+                num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=4,
+                max_position_embeddings=256, pad_token_id=0, bos_token_id=1, eos_token_id=2,
+                layer_rope_theta=[500000., 10000., 500000., 0.])
+    vision = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=1, num_attention_heads=4)
+    cfg = tf.MuseGlimmerConfig(text_config=text, vision_config=vision, out_hidden_size=64, projector_hidden_size=64)
+    model = tf.MuseGlimmerForConditionalGeneration(cfg)
+    init_deterministic_weights(model, seed=137)
+    return {"model": model, "arch": "muse_glimmer", "tokens": [2, 9, 17, 4, 22, 11, 33, 8, 13]}
+
+
 def build_glm4() -> dict[str, Any]:
     H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
     cfg = tf.Glm4Config(
@@ -2170,6 +2182,7 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("gemma3", "tiny", ["gguf", "st"], "F32", lambda: build_gemma3(False), std_backends),
         CaseSpec("gemma4", "tiny", ["gguf"], "F32", build_gemma4, std_backends),
         CaseSpec("deepseek_v2", "tiny", ["gguf", "st"], "F32", build_deepseek_v2, std_backends),
+        CaseSpec("muse_glimmer", "tiny", ["st"], "F32", build_muse_glimmer, cuda_backends),
         CaseSpec("glm4", "tiny", ["gguf", "st"], "F32", build_glm4, std_backends),
         # --- 2026 Wave A architectures ---
         CaseSpec("glm4_moe", "tiny", ["st"], "F32", build_glm4_moe, std_backends),

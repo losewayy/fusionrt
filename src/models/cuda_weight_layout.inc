@@ -16,7 +16,7 @@ size_t raw_heap_storage_bytes(const LoadedModelRaw& raw) {
     auto add = [&](const HostTensor& t) {
         if (!t.is_file_backed()) total += t.storage.capacity();
     };
-    for (const auto* t : {&raw.tok_embeddings, &raw.final_norm_w, &raw.lm_head_w, &raw.rope_factors,
+    for (const auto* t : {&raw.tok_embeddings, &raw.embedding_norm_w, &raw.final_norm_w, &raw.lm_head_w, &raw.rope_factors,
                           &raw.qwen4.output.norm, &raw.qwen4.output.down, &raw.qwen4.output.up,
                           &raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
                           &raw.mtp_head, &raw.mtp_head_norm,
@@ -96,7 +96,7 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
         if (raw.tok_embeddings.hadamard_signs) reserve(raw.tok_embeddings.hadamard_signs->size());
     }
     reserve(raw.gemma_inputs.token_embeddings.bytes().size());
-    for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
+    for (const auto* t : {&raw.embedding_norm_w, &raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
                           &raw.qwen4.output.norm,
                           &raw.dsv4.hc_head_fn, &raw.dsv4.hc_head_base, &raw.dsv4.hc_head_scale,
                           &raw.dsv4.inv_freq_main, &raw.dsv4.inv_freq_compress}) weight(*t);

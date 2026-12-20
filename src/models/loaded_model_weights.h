@@ -129,7 +129,7 @@ struct LoadedQwen4ModelWeights {
 };
 
 struct LoadedVocabularyWeights {
-    HostTensor tok_embeddings, final_norm_w, lm_head_w;
+    HostTensor tok_embeddings, embedding_norm_w, final_norm_w, lm_head_w;
 };
 
 struct LoadedNextNWeights {

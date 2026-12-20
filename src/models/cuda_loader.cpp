@@ -690,7 +690,7 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
 
 static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena, LoadedModelRaw& raw,
                                      HybridModelConfig& cfg_out,
-                                     Tensor& tok_emb, Tensor& final_norm, Tensor& lm_head,
+                                     Tensor& tok_emb, Tensor& embedding_norm, Tensor& final_norm, Tensor& lm_head,
                                      GemmaLayerInputWeights<Tensor>& gemma_inputs,
                                      CudaQwen4ExpWeights& qwen4exp,
                                      CudaDeepseekV4Weights& deepseek_v4,
@@ -749,6 +749,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         tok_emb = tied ? upload_cuda_matrix(ctx, resident_arena, raw.tok_embeddings, true) :
                         upload_cuda_weight(ctx, resident_arena, raw.tok_embeddings);
     }
+    embedding_norm = raw.embedding_norm_w.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, resident_arena, raw.embedding_norm_w);
     final_norm = raw.final_norm_w.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, resident_arena, raw.final_norm_w);
     lm_head = tied ? tok_emb : upload_cuda_matrix(ctx, resident_arena, raw.lm_head_w, true);
     gemma_inputs = {};
@@ -1831,6 +1832,7 @@ void CudaModelWeights::release(CudaContext& ctx) {
     layer_indices_.clear();
     tok_embeddings_ = {};
     mapped_tok_embeddings_.reset();
+    embedding_norm_w_ = {};
     final_norm_w_ = {};
     lm_head_w_ = {};
     gemma_inputs_ = {};
@@ -1947,7 +1949,7 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     (void)win_mapped_reads;
 #endif
     CudaContext::WeightUploadBatch uploads(ctx);
-    if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
+    if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, embedding_norm_w_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, deepseek_v4_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, moe_prefetch_, gdn_stages_,
@@ -2073,10 +2075,10 @@ void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const
     };
     if (qwen4exp_.host_token_embeddings.is_file_backed() || (mapped_tok_embeddings_ && tok_embeddings_.data)) {
         result.host_weight_bytes += tok_embeddings_.nbytes();
-        count({&lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
+        count({&lm_head_w_, &embedding_norm_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
                &gemma_inputs_.projection, &gemma_inputs_.norm});
     } else {
-        count({&tok_embeddings_, &lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
+        count({&tok_embeddings_, &lm_head_w_, &embedding_norm_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
                &gemma_inputs_.projection, &gemma_inputs_.norm});
     }
     for (const auto& l : dense_layers_) {

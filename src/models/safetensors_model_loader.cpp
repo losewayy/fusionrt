@@ -33,6 +33,7 @@ HostTensor unit_offset_norm_host(HostTensor t) {
 
 std::string normalize_hf_model_arch(std::string_view model_type, std::string_view architecture) {
     if (model_type == "qwen4_moe" || architecture == "Qwen4MoeForConditionalGeneration") return "qwen4exp";
+    if (model_type == "muse_glimmer_text") return "muse_glimmer";
     if (model_type == "qwen2_moe") return "qwen2moe";
     if (model_type == "qwen3_moe") return "qwen3moe";
     if (model_type == "qwen3_vl") return "qwen3vl";
@@ -272,6 +273,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto rope_number = [&](const char* key, float fallback) {
         return obj_number(rope_parameters, key, fallback);
     };
+    const bool glimmer = norm_arch == "muse_glimmer";
     const bool llama4 = norm_arch == "llama4";
     const bool smollm3 = norm_arch == "smollm3";
     const int attn_chunk_size = get_int("attention_chunk_size", llama4 ? 8192 : 0);
@@ -320,7 +322,19 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (!rope_mask && !rope_interval)
             throw std::runtime_error("Invalid Safetensors no_rope_layer_interval");
     }
+    // MuseGlimmerTextModel uses one rotary table. A zero entry disables it for that layer.
+    const auto* layer_theta = glimmer ? lookup_value("layer_rope_theta") : nullptr;
+    if (layer_theta && (!layer_theta->is_array() || layer_theta->as_array().size() != static_cast<size_t>(num_layers)))
+        throw std::runtime_error("Expected one layer_rope_theta entry per layer");
+    const auto glimmer_full = [&](int layer) { return (num_layers - 1 - layer) % 4 == 0; };
     const auto no_rope_at = [&](int layer) {
+        if (layer_theta) {
+            const auto& theta = layer_theta->as_array()[layer];
+            if (!theta.is_number() || !std::isfinite(theta.as_double()) || theta.as_double() < 0)
+                throw std::runtime_error("Invalid layer_rope_theta entry");
+            return theta.as_double() == 0;
+        }
+        if (glimmer) return glimmer_full(layer);
         if (!rope_mask) return rope_interval > 0 && (layer + 1) % rope_interval == 0;
         if (static_cast<size_t>(layer) >= rope_mask->as_array().size()) return false;
         const auto& entry = rope_mask->as_array()[static_cast<size_t>(layer)];
@@ -356,7 +370,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         } else if (enabled && !cobj.contains("sliding_window") &&
                    !(text_config && text_config->contains("sliding_window"))) {
             // Preserve an explicit null. Missing values use the upstream window sizes.
-            if (norm_arch == "gpt_oss") global_sliding_window = 128;
+            if (glimmer) global_sliding_window = 2048;
+            else if (norm_arch == "gpt_oss") global_sliding_window = 128;
             else if (qwen_schedule || gemma3_text || norm_arch == "olmo3") global_sliding_window = 4096;
         }
     }
@@ -365,6 +380,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto uses_window = [&](int layer) {
         if (layer < static_cast<int>(layer_types.size()))
             return layer_types[static_cast<size_t>(layer)] == "sliding_attention";
+        if (glimmer) return global_sliding_window > 0 && !glimmer_full(layer);
         if (smollm3) return global_sliding_window > 0 && no_rope_at(layer);
         if (full_period) return global_sliding_window > 0 && (layer + 1) % full_period != 0;
         if (!infer_schedule) return global_sliding_window > 0;
@@ -1301,6 +1317,19 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
     out.tok_embeddings = req(base + "embed_tokens.weight", {vocab, H});
     out.final_norm_w = load_st_norm(base + "norm.weight", H, unit_offset_norms);
+    const auto positive = [&](const char* key, float fallback) {
+        const float value = get_flt(key, fallback);
+        if (!(value > 0 && std::isfinite(value))) throw std::runtime_error(std::string("Invalid ") + key);
+        return value;
+    };
+    // MuseGlimmerTextConfig defaults. Only the decoder block norms are centered.
+    const float qk_scale = glimmer ? positive("qk_scale_factor", 3.87f) : 1.f;
+    if (glimmer) {
+        out.embedding_norm_w = make_ones_f32({H});
+        out.cfg.dense.post_norm_eps = positive("post_norm_eps", 1e-8f);
+        out.cfg.logit_multiplier = positive("output_multiplier", 0.19611613513818404f);
+        out.cfg.final_logit_softcapping = positive("final_logit_softcapping", 20.f);
+    }
     if (has_weight("lm_head.weight")) {
         out.lm_head_w = req("lm_head.weight", {vocab, H});
     } else if (has_weight(base + "lm_head.weight")) {
@@ -1329,7 +1358,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     // Transformers Glm4Config and Glm4MoeConfig share half-head RoPE but use different RMSNorm epsilons.
     const bool glm4 = norm_arch == "glm4";
     const bool glm4_moe = norm_arch == "glm4_moe";
-    const float default_eps = glm4 ? 1.5625e-7f : glm4_moe ? 1e-5f : 1e-6f;
+    const float default_eps = glm4 ? 1.5625e-7f : (glm4_moe || glimmer) ? 1e-5f : 1e-6f;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", default_eps));
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
     float default_prf = norm_arch == "mimo_v2_flash" ? (1.0f / 3.0f) : 1.0f;
@@ -1574,13 +1603,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, false);
             L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, false);
         } else {
-            L.attn_norm = load_st_norm(pfx + "input_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+            L.attn_norm = load_st_norm(pfx + "input_layernorm.weight", recurrent ? 0 : H, unit_offset_norms || glimmer);
             if (sf.find_tensor(pfx + "pre_feedforward_layernorm.weight")) {
                 // Gemma 2/3/4 4-norm block
-                L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, unit_offset_norms);
-                L.mlp_norm = load_st_norm(pfx + "pre_feedforward_layernorm.weight", H, unit_offset_norms);
+                L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, unit_offset_norms || glimmer);
+                L.mlp_norm = load_st_norm(pfx + "pre_feedforward_layernorm.weight", H, unit_offset_norms || glimmer);
                 if (sf.find_tensor(pfx + "post_feedforward_layernorm.weight"))
-                    L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, unit_offset_norms);
+                    L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, unit_offset_norms || glimmer);
             } else if (sf.find_tensor(pfx + "post_self_attn_layernorm.weight")) {
                 // GLM-4 4-norm block
                 L.attn_post_norm = load_st_norm(pfx + "post_self_attn_layernorm.weight", H, false);
@@ -1746,6 +1775,19 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 L.gated_q_attn = q_entry && !q_entry->shape.empty() && q_entry->shape[0] == static_cast<int64_t>(2 * q_dim);
                 if (L.gated_q_attn) out.cfg.dense.gated_q_attn = true;
                 L.q_proj = req(pfx + "self_attn.q_proj.weight", {L.gated_q_attn ? 2 * q_dim : q_dim, H});
+                if (glimmer) {
+                    if (L.gated_q_attn || q_dim > INT_MAX / 2)
+                        throw std::runtime_error("Invalid split attention gate dimensions: " + pfx);
+                    // Reuse the per-head [query, gate] layout without unpacking quantized rows.
+                    auto gate = req(pfx + "self_attn.gate_proj.weight", {q_dim, H});
+                    std::vector<HostTensor> heads;
+                    for (int h = 0; h < layer_nq; ++h) {
+                        heads.push_back(L.q_proj.slice_dim0(h * layer_hd, layer_hd));
+                        heads.push_back(gate.slice_dim0(h * layer_hd, layer_hd));
+                    }
+                    L.q_proj = combine(std::move(heads));
+                    out.cfg.dense.gated_q_attn = L.gated_q_attn = true;
+                }
                 L.k_proj = req(pfx + "self_attn.k_proj.weight", {kv_dim, H});
                 L.v_proj = req(pfx + "self_attn.v_proj.weight", {v_dim_raw, H});
                 if (attn_value_scale != 1.0f || layer_vhd != layer_hd) {
@@ -1796,8 +1838,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 if (!full_qk) out.cfg.dense.qk_norm = true;
             } else if ((qn_entry != nullptr) != (kn_entry != nullptr)) {
                 throw std::runtime_error("Incomplete Safetensors Q/K normalization: " + pfx);
-            } else if (llama4_qk_norm && !L.no_rope) {
+            } else if (glimmer || (llama4_qk_norm && !L.no_rope)) {
                 L.q_norm = make_ones_f32({layer_hd});
+                if (glimmer) std::fill_n(L.q_norm.data<float>(), layer_hd, qk_scale);
                 L.k_norm = make_ones_f32({layer_hd});
                 out.cfg.dense.qk_norm = true;
             }

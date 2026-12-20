@@ -50,6 +50,9 @@ struct DenseGQAConfig {
     MlaConfig mla;
     DType weight_dtype = DType::F32;     // F32, F16, BF16, Q8_0, or Q4_0
 
+    float post_norm_eps = 0.0f; // Zero inherits the input RMSNorm epsilon.
+    float post_epsilon() const { return post_norm_eps > 0.f ? post_norm_eps : rms_norm_eps; }
+
     int rotary_dims() const {
         if (head_dim <= 0 || !std::isfinite(partial_rotary_factor) || partial_rotary_factor < 0.0f ||
             partial_rotary_factor > 1.0f || !std::isfinite(rope_theta) || rope_theta <= 0.0f)
@@ -209,6 +212,7 @@ struct HybridModelConfig {
     BlockDiffusionConfig block_diffusion;
     float embed_scale = 1.0f;
     float final_logit_softcapping = 0.0f;
+    float logit_multiplier = 1.0f;
 };
 
 struct PromptContextError : std::invalid_argument {

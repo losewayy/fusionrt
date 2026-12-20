@@ -96,7 +96,9 @@ int append_ffn(MiniGraph& graph, int input, const Layer& layer, const std::strin
     graph.add_node(std::move(swiglu));
     int down = linear(graph, activated, layer.down_proj, prefix + "down");
     if (post_norm && post_norm->data) {
-        down = norm(graph, down, *post_norm, graph.hidden_size, layer.cfg.rms_norm_eps,
+        float eps = layer.cfg.rms_norm_eps;
+        if constexpr (requires { layer.cfg.post_epsilon(); }) eps = layer.cfg.post_epsilon();
+        down = norm(graph, down, *post_norm, graph.hidden_size, eps,
                     prefix + "ffn_post_norm", prefix + "ffn_post_norm");
     }
     return add_residual ? residual(graph, input, down, prefix + "h2", prefix + "add2", scale) : down;
@@ -175,7 +177,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     int projected = linear(graph, output, layer.o_proj, prefix + "o", nullptr, false, false,
                            layer.o_bias.data ? &layer.o_bias : nullptr);
     if (layer.attn_post_norm_w.data) {
-        projected = norm(graph, projected, layer.attn_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
+        projected = norm(graph, projected, layer.attn_post_norm_w, graph.hidden_size, cfg.post_epsilon(),
                          prefix + "attn_post_norm", prefix + "attn_post_norm");
     }
     const int next = residual(graph, input, projected, prefix + "h1", prefix + "add1");
@@ -187,7 +189,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
         const int routed_norm = norm(graph, routed, layer.routed_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                                      prefix + "routed_norm", prefix + "routed_norm");
         const int combined = residual(graph, shared, routed_norm, prefix + "ffn_sum", prefix + "ffn_sum");
-        const int post = norm(graph, combined, layer.ffn_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
+        const int post = norm(graph, combined, layer.ffn_post_norm_w, graph.hidden_size, cfg.post_epsilon(),
                               prefix + "ffn_post_norm", prefix + "ffn_post_norm");
         ffn = residual(graph, next, post, prefix + "h2", prefix + "add2",
                        layer.ple_gate.data ? 1.f : layer.output_scale);
@@ -281,6 +283,7 @@ void CudaModelWeights::rebuild_ir() {
     MiniGraph graph;
     graph.hidden_size = static_cast<int>(lm_head_w_.shape[1]);
     graph.final_logit_softcapping = cfg_.final_logit_softcapping;
+    graph.logit_multiplier = cfg_.logit_multiplier;
     if (gemma_inputs_.token_embeddings.data) {
         graph.gemma_inputs = {&gemma_inputs_.token_embeddings, &gemma_inputs_.projection, &gemma_inputs_.norm};
         graph.gemma_input_eps = cfg_.dense.rms_norm_eps;
@@ -288,6 +291,9 @@ void CudaModelWeights::rebuild_ir() {
     auto append_trunk = [&](MiniGraph& plan, bool preview) {
         plan.input_value = plan.new_value(plan.hidden_size, "hidden_in");
         int hidden = plan.input_value;
+        if (embedding_norm_w_.data)
+            hidden = norm(plan, hidden, embedding_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,
+                          "embedding_norm", "embedding_norm");
         for (int i = 0; i < cfg_.num_layers; ++i) {
             const auto index = static_cast<int>(layer_indices_[i]);
             const std::string prefix = "L" + std::to_string(i) + "_";

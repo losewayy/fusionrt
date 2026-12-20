@@ -2210,6 +2210,9 @@ ChatFormat BpeTokenizer::chat_format() const {
     if (has_tmpl) {
         if ((pretokenizer_ == "gemma4" || tmpl_has("<|turn>")) && has_tok("<|turn>") && has_tok("<turn|>"))
             return ChatFormat::turn;
+        // Recipient-addressed templates share Harmony's start/message tokens but not its channels.
+        if (tmpl_has("<|start|>assistant to=") && tmpl_has("<|eot|>") && tmpl_has("<|eom|>"))
+            return ChatFormat::jinja;
         if (tmpl_has("<|start|>") && tmpl_has("<|message|>")) return ChatFormat::harmony;
         if (tmpl_has("[gMASK]") && tmpl_has("<|user|>")) return ChatFormat::glm;
         if (tmpl_has("<\xef\xbd\x9c" "User\xef\xbd\x9c>") || tmpl_has("<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>"))

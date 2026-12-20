@@ -136,6 +136,7 @@ struct MiniGraph {
     int nextn_hidden = -1;
     int hidden_size = 0;
     float final_logit_softcapping = 0.0f;
+    float logit_multiplier = 1.0f;
     bool block_preview = false;
     float moe_coreset_top_p = 0.0f;
     GemmaLayerInputWeights<const Tensor*> gemma_inputs;

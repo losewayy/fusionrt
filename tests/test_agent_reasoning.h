@@ -457,6 +457,10 @@ inline void test_native_reasoning() {
         check(glm_tok.chat_format() == ChatFormat::glm &&
               glm_tok.format_chat_messages({{"user", "hi"}}).find("<|user|>\nhi<|assistant|>\n") != std::string::npos,
               "GLM-4 format inference");
+        const auto recipient_tok = make_tok("muse_glimmer", "",
+            "{{ '<|start|>assistant to=self<|message|><|eom|><|eot|>' }}", {});
+        check(recipient_tok.chat_format() == ChatFormat::jinja,
+              "Recipient-addressed templates keep embedded Jinja instead of Harmony");
         const auto har_tok = make_tok("gptoss", "", "", {"<|start|>", "<|message|>", "<|channel|>", "<|end|>", "<|return|>"});
         check(har_tok.chat_format() == ChatFormat::harmony &&
               reasoning_capabilities(har_tok).at("efforts").dump(0) == R"(["low","medium","high"])",

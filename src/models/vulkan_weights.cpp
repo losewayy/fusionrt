@@ -310,6 +310,8 @@ void VulkanModelWeights::set_expert_admission_paused(bool paused) const {
 }
 
 void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
+    if (!raw.embedding_norm_w.bytes().empty() || raw.cfg.logit_multiplier != 1.f || raw.cfg.dense.post_norm_eps > 0.f)
+        throw std::invalid_argument("Embedding normalization, separate post-norm epsilon and logit scaling require CUDA");
     const auto& cfg = raw.cfg;
     const auto& q4 = cfg.qwen4exp;
     if (cfg.model_architecture == "qwen4exp" || q4.enabled() || q4.has_ple() ||
