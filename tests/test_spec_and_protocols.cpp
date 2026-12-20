@@ -869,7 +869,13 @@ static void test_model_behavior_and_jinja_edge_cases() {
         // Gemma4: thinking + system + tools + parallel <|tool_call> + named forced tool + error tool_response.
         const auto gemma_tok = make_family_tok("gemma4", "gemma4", "<|turn>model\n",
             {"<pad>", "<bos>", "<turn|>", "<|turn>", "<|think|>", "<|channel>", "<channel|>",
-             "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"});
+             "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>", "<eos>"});
+        check(gemma_tok.is_end_of_generation(gemma_tok.token_id("<eos>")) &&
+              gemma_tok.is_end_of_generation(gemma_tok.token_id("<turn|>")) &&
+              gemma_tok.is_end_of_generation(gemma_tok.token_id("<|tool_response>")) &&
+              !gemma_tok.is_end_of_generation(gemma_tok.token_id("<tool_call|>")) &&
+              !gemma_tok.is_end_of_generation(gemma_tok.token_id("<tool_response|>")),
+              "Gemma4 stops before tool results without cutting off parallel calls");
         const auto g4_req = parse(R"({
             "messages":[
                 {"role":"system","content":"Be precise."},

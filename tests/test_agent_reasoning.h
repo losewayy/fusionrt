@@ -335,6 +335,16 @@ inline void test_native_reasoning() {
               hf_tok.chat_template().find("<|im_end|>") != std::string_view::npos &&
               hf_tok.is_end_of_generation(0) && hf_tok.is_end_of_generation(2),
               "HF metadata normalizes text_config arch, array chat_template, do_sample=false, and turn-end EOS");
+
+        write_text(hf_tmp.dir / "tokenizer.json", R"({
+            "model":{"type":"BPE","vocab":{"<eos>":0,"<turn|>":1,"<|tool_response>":2,"<tool_call|>":3},"merges":[]}
+        })");
+        write_text(hf_tmp.dir / "config.json", R"({"model_type":"gemma4","eos_token_id":1})");
+        write_text(hf_tmp.dir / "tokenizer_config.json", "{}");
+        check(hf_tok.load_from_json((hf_tmp.dir / "tokenizer.json").string(), &hf_err) &&
+              hf_tok.is_end_of_generation(0) && hf_tok.is_end_of_generation(1) &&
+              hf_tok.is_end_of_generation(2) && !hf_tok.is_end_of_generation(3),
+              "Gemma4 HF single EOS keeps both turn and tool handoff boundaries");
     }
 
     // Multi-family chat templates, Gemma4/DeepSeek/Mistral native tools, Jinja2 engine & overrides.

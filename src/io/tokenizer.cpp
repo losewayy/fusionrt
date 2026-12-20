@@ -1425,6 +1425,11 @@ void BpeTokenizer::init_byte_fallback(int vocab_size) {
     }
 }
 
+// Gemma 4 ends generation when control passes to the tool runner. A GGUF
+// may store only one of the generation config's EOS ids. Keep <tool_call|>
+// visible to the parser so it can finish the call or start another one.
+static constexpr const char* gemma4_end_markers[] = {"<eos>", "<turn|>", "<|tool_response>"};
+
 bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     auto tokens = gguf.get_string_array("tokenizer.ggml.tokens");
     if (tokens.empty()) return false;
@@ -1478,6 +1483,12 @@ bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     for (const char* marker : {"<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<turn|>", "<|end|>",
                                "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>", "<|return|>"}) {
         if (auto it = token_to_id_.find(marker); it != token_to_id_.end()) end_ids_.push_back(it->second);
+    }
+    if (pretokenizer_ == "gemma4" || sampling_defaults_.architecture == "gemma4") {
+        for (const char* marker : gemma4_end_markers) {
+            const auto id = token_id(marker);
+            if (id >= 0 && !is_end_of_generation(id)) end_ids_.push_back(id);
+        }
     }
     add_bos_default_ = gguf.get_bool("tokenizer.ggml.add_bos_token", !gpt2_byte_bpe_ || pretokenizer_ == "llama-bpe");
 
@@ -1748,6 +1759,9 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
                                        "<|return|>"}) {
                 if (loaded.chat_template_.find(marker) != std::string::npos) add_end_ids(JsonValue(marker));
             }
+        }
+        if (gemma4) {
+            for (const char* marker : gemma4_end_markers) add_end_ids(JsonValue(marker));
         }
         if (!loaded.end_ids_.empty()) loaded.eos_id_ = loaded.end_ids_.front();
 
