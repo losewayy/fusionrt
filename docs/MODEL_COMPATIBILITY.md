@@ -209,12 +209,18 @@ With `--output`, `step` writes a row for every input token and `prefill` writes 
 
 ```powershell
 $shared = @("--model", $model, "--prompt", "What is the capital of Germany?", "--moe-dynamic-cache", "--no-moe-fprof")
+python scripts/compare_logits.py --repeat-auto -- @shared
+python scripts/compare_logits.py --repeat-auto --mode prefill -- @shared
 python scripts/compare_logits.py --experts 82 82 -- @shared
 python scripts/compare_logits.py --experts 82 81 -- @shared
 python scripts/compare_logits.py --experts 82 81 --mode prefill -- @shared
 ```
 
-Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison or execution error. The first count is the reference for relative L2. The initial slot totals cannot establish which experts migrated during execution. Keep the same profile, graph settings, context capacity and KV dtype across comparisons.
+Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison or execution error. The first run is the reference for relative L2. A mismatch between the reported argmax and binary logits invalidates the comparison.
+
+Use `--repeat-auto` to let the engine choose placement on both launches. Both inherit the same environment, including `FUSIONRT_PREFILL_CPU_SHARE`. The script requires the same initial layout and GPU slot count in each layer. It reports these as `layout` and `gpu_experts`. The initial slot totals cannot establish which experts migrated during execution. Keep the same profile, graph settings, context capacity and KV dtype across comparisons.
+
+`first_difference` locates the first bitwise change. `first_top1_difference` gives the first zero-based row with a different winning token and both vocabulary IDs, or `null` if all winners agree. In prefill mode row 0 represents the final prompt position.
 
 Run both modes on the same input. A one-expert change can miss the problem if the prompt rarely routes to that expert. Include a wider placement change that fits the device and check `different_values` even when `top1_hits` equals `rows`. The HF tolerance checks above do not guarantee bitwise equality across placements.
 

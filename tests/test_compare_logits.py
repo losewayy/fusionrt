@@ -10,41 +10,74 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 from scripts import compare_logits
 
 
 class PlacementTest(unittest.TestCase):
     def run_pair(self, slots="2,1", share=" hybrid_cpu_share=0.5", window="2", value=0.0, fixed=False,
-                 reference=(2, 0, 0), candidate=(2, 1, 3)):
+                 reference=(2, 0, 0), candidate=(2, 1, 3), repeat=False, reported_top1=0, step=False):
         calls = []
 
         def evaluate(cmd, env, **kwargs):
+            self.assertEqual("--moe-gpu-experts" in cmd, fixed)
             second = bool(calls)
             calls.append(env.get("FUSIONRT_PREFILL_CPU_SHARE"))
             layout = "explicit" if fixed else "route_heat"
             counts = "2,2" if fixed else slots if second else "2,1"
             total = sum(map(int, counts.split(",")))
             log = f"MoE placement gpu_resident_total={total} threads=1 layout={layout} gpu_experts={counts}\n"
-            if not fixed and (window or not second):
+            if not fixed and not repeat and (window or not second):
                 log += (f"MoE readonly prefill: shared double window layers=2 borrowed_slots={window if second else 2}"
                         f" borrowed_bytes=128{share if second else ''}\n")
                 counts_work = candidate if second else reference
                 if counts_work:
                     log += "MoE shared prefill completed: window_calls=%d cpu_calls=%d cpu_routes=%d\n" % counts_work
             meta = dict(tokens=[1, 0], model_arch="x", backend="cuda", weight_dtype="q4",
-                        kv_dtype="fp16", graph=True, fused=True, mode="prefill", vocab_size=2)
-            Path(cmd[-1]).write_bytes(struct.pack("<4sii2f", b"FRLG", 1, 2, 1., value if second else 0.))
+                        kv_dtype="fp16", graph=True, fused=True, mode="prefill", vocab_size=2, prefill_argmax=reported_top1)
+            scores = [1., value if second else 0.]
+            if step:
+                meta.update(mode="step", step_rows=2, step_argmax=[0, reported_top1])
+                scores = [1., 0., *scores]
+            Path(cmd[-1]).write_bytes(struct.pack(f"<4sii{len(scores)}f", b"FRLG", len(scores) // 2, 2, *scores))
             return subprocess.CompletedProcess(cmd, 0, json.dumps(meta), log)
 
         flags = ["--experts", "2", "2", "--mode", "prefill"] if fixed else ["--prefill-cpu-share"]
+        if repeat:
+            flags = ["--repeat-auto"] if step else ["--repeat-auto", "--mode", "prefill"]
         out = io.StringIO()
         with (patch("sys.argv", ["compare_logits", *flags, "--", "--model", "test", "--token-ids", "1,0"]),
-              patch.dict(os.environ, FUSIONRT_PREFILL_CPU_SHARE="0"),
+              patch.dict(os.environ, FUSIONRT_PREFILL_CPU_SHARE="0.25"),
               patch("subprocess.run", evaluate), redirect_stdout(out), redirect_stderr(io.StringIO())):
             rc = compare_logits.main()
-            self.assertEqual(os.environ["FUSIONRT_PREFILL_CPU_SHARE"], "0")
-        self.assertEqual(calls, ["0", "0" if fixed else None])
+            self.assertEqual(os.environ["FUSIONRT_PREFILL_CPU_SHARE"], "0.25")
+        self.assertEqual(calls, ["0.25"] * 2 if fixed or repeat else ["0", None])
         return rc, json.loads(out.getvalue())
+
+    def test_repeat_auto_preserves_environment_and_checks_layer_counts(self):
+        rc, result = self.run_pair(repeat=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["layout"], "route_heat")
+        self.assertEqual(result["gpu_experts"], [2, 1])
+        with self.assertRaises(SystemExit) as failure:
+            self.run_pair(repeat=True, slots="1,2")
+        self.assertEqual(failure.exception.code, 2)
+
+    def test_reject_inconsistent_reported_argmax(self):
+        self.assertEqual(self.run_pair(repeat=True, step=True)[1]["rows"], 2)
+        for flags in (dict(fixed=True), dict(repeat=True, step=True)):
+            with self.subTest(**flags), self.assertRaises(SystemExit) as failure:
+                self.run_pair(**flags, reported_top1=1)
+            self.assertEqual(failure.exception.code, 2)
+
+    def test_first_score_drift_can_precede_first_changed_choice(self):
+        ref = np.array([[3, 2], [4, 1], [3, 2]], dtype="<f4")
+        got = np.array([[3, 1], [0, 1], [3, 5]], dtype="<f4")
+        result = compare_logits.compare(ref, got)
+        self.assertEqual(result["first_difference"]["row"], 0)
+        self.assertEqual(result["first_top1_difference"], dict(row=1, reference=0, candidate=1))
+        self.assertEqual(result["top1_hits"], 1)
 
     def test_same_top1_still_reports_drift(self):
         rc, result = self.run_pair(value=0.25)
@@ -53,6 +86,7 @@ class PlacementTest(unittest.TestCase):
         self.assertEqual(result["shared_prefill"], [dict(window_calls=2, cpu_calls=0, cpu_routes=0),
                                                      dict(window_calls=2, cpu_calls=1, cpu_routes=3)])
         self.assertEqual(result["top1_hits"], 1)
+        self.assertIsNone(result["first_top1_difference"])
         self.assertEqual(result["different_values"], 1)
         self.assertEqual(result["max_abs"], 0.25)
 

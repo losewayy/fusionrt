@@ -4,6 +4,7 @@
 Example (choose resident counts that fit the model and device):
   python scripts/compare_logits.py --experts 82 81 -- --model MODEL --prompt "Test" --moe-dynamic-cache
 
+Use --repeat-auto to repeat automatic expert placement with the same environment.
 Use --prefill-cpu-share instead of --experts to compare the shared window
 with CPU sharing disabled (reference) and automatic (candidate).
 Use equal counts for a repeatability control. Step compares every position.
@@ -40,14 +41,18 @@ def read_logits_binary(path: Path) -> np.ndarray:
 def compare(ref, got):
     if ref.shape != got.shape:
         raise ValueError(f"Shape mismatch {ref.shape} vs {got.shape}")
-    first = None
+    first = first_top1 = None
     different = top1_hits = 0
     max_abs = 0.0
     errors = []
     for pos, (a, b) in enumerate(zip(ref, got)):
         if not np.isfinite(a).all() or not np.isfinite(b).all():
             raise ValueError(f"Non-finite logits at row {pos}")
-        top1_hits += int(a.argmax() == b.argmax())
+        ref_id, got_id = int(a.argmax()), int(b.argmax())
+        if ref_id == got_id:
+            top1_hits += 1
+        elif first_top1 is None:
+            first_top1 = dict(row=pos, reference=ref_id, candidate=got_id)
         mask = a.view("<u4") != b.view("<u4")
         different += int(np.count_nonzero(mask))
         if first is None and mask.any():
@@ -61,7 +66,8 @@ def compare(ref, got):
         errors.append(float(delta / norm) if norm else (None if delta else 0.0))
     mean = None if None in errors else sum(errors) / len(errors)
     return dict(rows=len(ref), top1_hits=top1_hits, different_values=different,
-                first_difference=first, max_abs=max_abs, mean_row_rel_l2=mean)
+                first_difference=first, first_top1_difference=first_top1,
+                max_abs=max_abs, mean_row_rel_l2=mean)
 
 
 def window_plan(log, automatic):
@@ -105,12 +111,13 @@ class Run:
 def run(exe, args, mode, count, output, automatic=False):
     cmd = [exe, "eval-logits", *args, "--mode", mode]
     env = os.environ.copy()
-    if count is None:
+    check_share = count is None and automatic is not None
+    if check_share:
         if automatic:
             env.pop("FUSIONRT_PREFILL_CPU_SHARE", None)
         else:
             env["FUSIONRT_PREFILL_CPU_SHARE"] = "0"
-    else:
+    elif count is not None:
         cmd.extend(["--moe-gpu-experts", str(count)])
     proc = subprocess.run([*cmd, "--output", str(output)], env=env, capture_output=True,
                           encoding="utf-8", errors="replace")
@@ -126,7 +133,9 @@ def run(exe, args, mode, count, output, automatic=False):
     # Dense layers in mixed architectures report zero slots.
     if count is not None and (layout != "explicit" or count not in sizes or set(sizes) - {0, count}):
         raise ValueError(f"Requested {count} experts per layer, got {sizes}")
-    window, share, work = window_plan(proc.stderr, automatic) if count is None else (None, None, None)
+    if count is None and layout == "explicit":
+        raise ValueError("Expected automatic expert placement")
+    window, share, work = window_plan(proc.stderr, automatic) if check_share else (None, None, None)
     meta = json.loads(proc.stdout)
     logits = read_logits_binary(output)
     if not isinstance(meta["tokens"], list) or not meta["tokens"]:
@@ -134,6 +143,11 @@ def run(exe, args, mode, count, output, automatic=False):
     rows = len(meta["tokens"]) if mode == "step" else 1
     if meta["mode"] != mode or logits.shape != (rows, meta["vocab_size"]):
         raise ValueError("Inconsistent eval-logits output")
+    if mode == "step":
+        if meta.get("step_rows") != rows or meta.get("step_argmax") != logits.argmax(axis=1).tolist():
+            raise ValueError("Step metadata disagrees with binary logits")
+    elif meta.get("prefill_argmax") != int(logits[0].argmax()):
+        raise ValueError("Prefill argmax disagrees with binary logits")
     return Run(meta, logits, sizes, layout, window, share, work)
 
 
@@ -141,6 +155,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", default="build/next/wg/fusionrt.exe")
     group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--repeat-auto", action="store_true")
     group.add_argument("--prefill-cpu-share", action="store_true")
     group.add_argument("--experts", nargs=2, type=int, metavar=("REFERENCE", "CANDIDATE"))
     parser.add_argument("--mode", choices=("step", "prefill"))
@@ -156,17 +171,21 @@ def main():
     mode = opts.mode or ("prefill" if opts.prefill_cpu_share else "step")
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            a, b = [run(opts.exe, args, mode, n, Path(tmp) / f"{i}.frlg", automatic=i == 1)
+            a, b = [run(opts.exe, args, mode, n, Path(tmp) / f"{i}.frlg",
+                        automatic=None if opts.repeat_auto else i == 1)
                     for i, n in enumerate(opts.experts or (None, None))]
             for key in ("tokens", "model_arch", "weight_dtype", "backend", "kv_dtype", "graph", "fused"):
                 if a.meta[key] != b.meta[key]:
                     raise ValueError(f"Mismatched {key}")
-            if opts.prefill_cpu_share and (a.layout != b.layout or a.slots != b.slots or a.window != b.window):
+            if (not opts.experts or opts.experts[0] == opts.experts[1]) and (
+                    a.layout != b.layout or a.slots != b.slots or a.window != b.window):
                 raise ValueError("Initial expert placement or shared window changed between runs")
             resident = [sum(a.slots), sum(b.slots)]
             if opts.experts and opts.experts[0] != opts.experts[1] and resident[0] == resident[1]:
                 raise ValueError("Both runs resolved to the same resident count")
             result = compare(a.logits, b.logits)
+            if opts.repeat_auto:
+                result.update(layout=a.layout, gpu_experts=a.slots)
             if opts.prefill_cpu_share:
                 if a.work["window_calls"] != b.work["window_calls"]:
                     raise ValueError("Shared window call count changed between runs")
