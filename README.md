@@ -88,7 +88,7 @@ Because weight formats and quantization paths differ across engines, these numbe
 
 ### Speculative decoding (CUDA)
 
-Stochastic rows use each model's recommended sampling parameters (`T=1.0, top_p=0.95, top_k=20`) with exact target rejection sampling.
+Stochastic rows use each model's recommended sampling parameters (`T=1.0, top_p=0.95, top_k=20`) with exact target rejection sampling. Setting `top_k=0` removes the candidate count limit and can change both the distribution and runtime. Keep it fixed across comparisons. See [full-vocabulary sampling](docs/CLI_GUIDE.md#全词表采样).
 
 | Model / Speculative Path | Workload | Greedy (tok/s) | Stochastic (tok/s) | Notes |
 |---|---|---:|---:|---|

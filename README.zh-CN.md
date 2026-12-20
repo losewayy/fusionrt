@@ -44,7 +44,9 @@ CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，
 
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 
-裁剪会话历史前，可以将文本请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`。两个接口均返回 `input_tokens`，无需加载模型。缓存用量的核对方法见[生成前计算输入长度](docs/CLI_GUIDE.md#生成前计算输入长度)。
+裁剪会话历史前，可以将文本或图文请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`。两个接口均返回 `input_tokens`，无需加载模型。缓存用量的核对方法见[生成前计算输入长度](docs/CLI_GUIDE.md#生成前计算输入长度)。
+
+启动 `serve --slots 4` 后，查看 `GET /health` 的 `scheduler_slots` 确认实际并发上限。CUDA 请求日志中的 `fused_decode_steps` 大于零表示该请求参与过融合解码。Vulkan 的额外槽位用于缓存前缀。详见[多槽调度与前缀复用](docs/CLI_GUIDE.md#多槽调度与前缀复用)。
 
 使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
 
@@ -86,7 +88,7 @@ Clover 预览版 GGUF 默认走自回归解码。CUDA 的 `run` 或 `serve` 加 
 
 ### 投机解码实测（CUDA）
 
-随机采样均使用模型推荐参数（`T=1.0, top_p=0.95, top_k=20`）与标准拒绝采样验证。
+表中随机采样使用模型推荐参数（`T=1.0, top_p=0.95, top_k=20`）与标准拒绝采样验证。显式设置 `top_k=0` 会取消候选数量限制，改变采样分布和计算成本。复测时请保持相同设置，详见[全词表采样](docs/CLI_GUIDE.md#全词表采样)。
 
 | 模型 / 投机路径 | 场景 | 贪心解码 (tok/s) | 随机采样 (tok/s) | 说明 |
 |---|---|---:|---:|---|
