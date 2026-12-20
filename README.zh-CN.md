@@ -56,6 +56,8 @@ CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本
 
 查看响应或流中带 `finish_reason` 的事件里的 `fusionrt_diagnostics`。只有 `spec_proposed` 大于 0 才能确认草稿实际提出了候选。使用 `--draft-model` 时，查看 `draft_cached_tokens` 和 `draft_prefilled_tokens` 可区分草稿复用量与重算量。Vulkan 主模型即使命中前缀，独立草稿仍可能重算整个提示。耗时与 DFlash 2 窗口字段见[请求级前缀复用](docs/CLI_GUIDE.md#请求级前缀复用)。
 
+复测随机采样时，给 `run` 传 `--seed 42`，或在每个 HTTP 请求体中设置 `"seed": 42`。种子控制随机数序列。DFlash 2 自适应验证和 MoE 动态调度仍可能改变输出。详见[固定种子复测](docs/CLI_GUIDE.md#固定种子复测)。
+
 Clover 预览版 GGUF 默认走自回归解码。CUDA 的 `run` 或 `serve` 加 `--block-diffusion` 可启用块扩散。命令行分别报告预览、采样和回放耗时 `diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms`。比较耗时前请确认解码模式和采样参数相同。
 
 ## 实测数据

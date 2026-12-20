@@ -64,9 +64,10 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
 
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
-    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--seed N]\n"
-                          "  [--reasoning-effort off|low|medium|high|xhigh] [--enable-thinking|--no-thinking]\n"
-                          "  [--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain] [--chat-template-file PATH]\n";
+    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N]";
+    const auto seed_option = " [--seed N]\n";
+    const auto chat_options = "  [--reasoning-effort off|low|medium|high|xhigh] [--enable-thinking|--no-thinking]\n"
+                              "  [--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain] [--chat-template-file PATH]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
@@ -94,9 +95,9 @@ void print_usage(std::string_view command = {}) {
         << "  CUDA: [--slots N] [--warmup N]\n"
         << cuda_draft << "        run requires a fresh text prompt for DFlash 2.\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
-        << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
+        << sampling << seed_option << chat_options << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
-        << sampling << placement;
+        << sampling << seed_option << chat_options << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--dashboard-port N] (extra read-only loopback port for the bundled dashboard)\n"
         << "  [--max-identical-token-run N] (abort identical-token loop after N tokens; 0 disables, default 256)\n"
@@ -105,7 +106,8 @@ void print_usage(std::string_view command = {}) {
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
         << cuda_draft
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
-        << sampling << placement << vulkan << elastic << speculative;
+        << sampling << "\n  Set seed in each HTTP request body. Omit it for a fresh seed.\n"
+        << chat_options << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
@@ -115,6 +117,8 @@ void print_usage(std::string_view command = {}) {
     if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose,code|all] [-p 0,4096,16384] [-r N]\n"
         << "  [--decode-tokens N] [--output FILE] [--json] [--token-ids] [--graph|--no-graph] [--max-seq N]\n"
         << cuda_draft
+        << sampling << seed_option
+        << "  Sampling defaults to greedy (--temp 0 --top-k 1).\n"
         << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT|--prompt-file PATH] [--tokens N] [--max-seq N]\n"
@@ -1010,7 +1014,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             behavior_defaults.reasoning_effort = parse_reasoning_effort_cli(value);
         else if ((cmd == "chat" || cmd == "serve") && parse_sampling(arg, value, sampling, &behavior_defaults)) {
             if (cmd == "serve" && arg == "--seed")
-                throw std::invalid_argument("serve does not accept --seed (requests draw per-request seeds)");
+                throw std::invalid_argument("serve does not accept --seed. Set seed in the HTTP request body.");
             continue;
         } else {
             throw std::invalid_argument("Unknown " + cmd + " option: " + arg);
