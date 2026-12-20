@@ -1405,20 +1405,24 @@ def build_qwen3_next() -> dict[str, Any]:
     return {"model": model, "arch": "qwen3_next", "tokens": [2, 6, 14, 23, 8, 17]}
 
 
-def build_qwen_partial_rope(builder: Callable) -> dict[str, Any]:
+def build_partial_rope(builder: Callable, *, omit_eps: bool = False) -> dict[str, Any]:
     # Rebuild the rotary buffers from the HF default, keeping the same weights.
     case = builder()
     original = case["model"]
     cfg = original.config.to_dict()
     rope = cfg.pop("rope_parameters")
     rope.pop("partial_rotary_factor")
+    omitted = ("rope_parameters", "partial_rotary_factor")
+    if omit_eps:
+        cfg.pop("rms_norm_eps")
+        omitted += ("rms_norm_eps",)
     cfg["rope_theta"] = rope["rope_theta"]
     config = type(original.config).from_dict(cfg)
     model = type(original)(config)
     model.load_state_dict(original.state_dict())
     return {"model": model, "arch": case["arch"], "tokens": case["tokens"],
             "st_saver": lambda path: _save_st_case(path, model, {"rope_theta": rope["rope_theta"]},
-                                                   omit_cfg=("rope_parameters", "partial_rotary_factor"))}
+                                                   omit_cfg=omitted)}
 
 
 def build_minimax_m2() -> dict[str, Any]:
@@ -2169,11 +2173,13 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("glm4", "tiny", ["gguf", "st"], "F32", build_glm4, std_backends),
         # --- 2026 Wave A architectures ---
         CaseSpec("glm4_moe", "tiny", ["st"], "F32", build_glm4_moe, std_backends),
+        CaseSpec("glm4_defaults", "tiny", ["st"], "F32", lambda: build_partial_rope(build_glm4, omit_eps=True), std_backends),
+        CaseSpec("glm4_moe_defaults", "tiny", ["st"], "F32", lambda: build_partial_rope(build_glm4_moe, omit_eps=True), std_backends),
         CaseSpec("glm4_moe_lite", "tiny", ["st"], "F32", build_glm4_moe_lite, std_backends),
         CaseSpec("qwen3_next", "tiny", ["st"], "F32", build_qwen3_next, std_backends),
-        CaseSpec("qwen3_5_rope", "tiny", ["st"], "F32", lambda: build_qwen_partial_rope(build_qwen3_5), std_backends),
-        CaseSpec("qwen3_5_moe_rope", "tiny", ["st"], "F32", lambda: build_qwen_partial_rope(build_qwen3_5_moe), std_backends),
-        CaseSpec("qwen3_next_rope", "tiny", ["st"], "F32", lambda: build_qwen_partial_rope(build_qwen3_next), std_backends),
+        CaseSpec("qwen3_5_rope", "tiny", ["st"], "F32", lambda: build_partial_rope(build_qwen3_5), std_backends),
+        CaseSpec("qwen3_5_moe_rope", "tiny", ["st"], "F32", lambda: build_partial_rope(build_qwen3_5_moe), std_backends),
+        CaseSpec("qwen3_next_rope", "tiny", ["st"], "F32", lambda: build_partial_rope(build_qwen3_next), std_backends),
         CaseSpec("minimax_m2", "tiny", ["st"], "F32", build_minimax_m2, std_backends),
         CaseSpec("seed_oss", "tiny", ["st"], "F32", build_seed_oss, std_backends),
         CaseSpec("olmo2", "tiny", ["st"], "F32", build_olmo2, std_backends),

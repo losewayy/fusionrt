@@ -1326,17 +1326,22 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.head_dim = hd;
     out.cfg.dense.intermediate_size = inter;
     out.cfg.dense.max_seq_len = ctx_len;
-    out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", 1e-6f));
+    // Transformers Glm4Config and Glm4MoeConfig share half-head RoPE but use different RMSNorm epsilons.
+    const bool glm4 = norm_arch == "glm4";
+    const bool glm4_moe = norm_arch == "glm4_moe";
+    const float default_eps = glm4 ? 1.5625e-7f : glm4_moe ? 1e-5f : 1e-6f;
+    out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", default_eps));
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
     float default_prf = norm_arch == "mimo_v2_flash" ? (1.0f / 3.0f) : 1.0f;
     // HF Qwen3.5 (dense and MoE) and Qwen3-Next default to quarter-head RoPE.
     if (qwen_gdn) default_prf = 0.25f;
+    if (glm4 || glm4_moe) default_prf = 0.5f;
     if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim <= hd)
         default_prf = static_cast<float>(rdim) / static_cast<float>(hd);
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
     const bool default_interleave =
-        norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
+        glm4 || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
         norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" ||
         norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
         model_type == "llama_interleaved";
@@ -1484,7 +1489,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     if (const auto* ntp = lookup_value("norm_topk_prob"); ntp && !ntp->is_bool())
         throw std::runtime_error("Invalid Safetensors norm_topk_prob");
     const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe" ||
-                                    norm_arch == "qwen3_next" || norm_arch == "glm4_moe" ||
+                                    norm_arch == "qwen3_next" || glm4_moe ||
                                     norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
                                     norm_arch == "ernie4_5_moe" || norm_arch == "gpt_oss" ||
                                     norm_arch == "mimo_v2_flash" || norm_arch == "deepseek_v32" ||
@@ -1492,7 +1497,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", get_bool("moe_renormalize", default_norm_topk));
     if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
         out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
-    } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
+    } else if (glm4_moe || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
                norm_arch == "mimo_v2_flash" || norm_arch == "llama4" ||
                norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" || norm_arch == "kimi_linear") {
         out.cfg.moe.sigmoid_router = true;

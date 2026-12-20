@@ -136,6 +136,8 @@ The `gemma3_window`, `olmo3_window` and `gpt_oss_window` cases cover periodic fu
 
 The `smollm3_nope` and `llama4_nope` cases omit the per-layer rotary mask and its interval. Both default to skipping rotary embeddings every fourth layer. With sliding attention enabled, SmolLM3 defaults to windowing only those layers. Llama 4 defaults to chunked attention on rotary layers and full attention elsewhere. The `llama4_mask` case verifies that explicit attention types can override this pattern independently of rotary embeddings.
 
+The Safetensors cases `glm4_defaults` and `glm4_moe_defaults` omit both the rotary fraction and RMSNorm epsilon. Following [Glm4Config](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4/configuration_glm4.py) and [Glm4MoeConfig](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4_moe/configuration_glm4_moe.py), both rotate half of each head. RMSNorm defaults to `1.5625e-7` for dense GLM-4 and `1e-5` for GLM-4 MoE. Explicit values take precedence. GLM-4 MoE Lite uses its own MLA dimensions.
+
 The `qwen3_5_rope`, `qwen3_5_moe_rope` and `qwen3_next_rope` Safetensors cases supply `rope_theta` without a rotation fraction. The loader uses one quarter of each attention head for RoPE, matching the Transformers default. An explicit `partial_rotary_factor` or `rotary_dim` overrides this default.
 
 For the original weights in `tiny` cases, the verifier runs the Transformers model on CPU with FP64 parameters and eager expert dispatch. It requires FP64 output logits before conversion to float32 for comparison. A failed forward or a different output dtype fails the reference check. Individual model operations may still use lower precision internally. The separate reference for dequantized weights uses FP32.
@@ -150,10 +152,10 @@ The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection
 
 | Scale | Named cases | Runs |
 |---|---:|---:|
-| `tiny` | 44 | 166 |
+| `tiny` | 46 | 172 |
 | `realdim` | 5 | 17 |
 | `real_layout` | 6 | 12 |
-| **All** | **55** | **195** |
+| **All** | **57** | **201** |
 
 After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 
