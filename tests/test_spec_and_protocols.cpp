@@ -7,6 +7,7 @@
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
+#include "../src/models/cuda_weights.h"
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/dflash2_selector.h"
 #include "../src/models/adaptive_draft.h"
@@ -3008,7 +3009,28 @@ void test_cuda_failed_graph_recapture(CudaContext& ctx) {
 #endif
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_mtp_shortlist_mapping() {
+    CudaModelWeights::NativeMtp mtp;
+    constexpr int vocab = 2 * CudaModelWeights::NativeMtp::kShortlistCap + 1;
+    alignas(16) uint8_t storage[16]{};
+    Tensor head;
+    head.data = storage;
+    head.dtype = DType::Q4_K;
+    const char* disabled = std::getenv("FUSIONRT_MTP_NO_SHORTLIST");
+    if (mtp.output_rows(vocab) != vocab ||
+        mtp.can_shortlist(head, 256, vocab) != !(disabled && disabled[0] == '1') ||
+        mtp.can_shortlist(head, 256, vocab - 1) || mtp.can_shortlist(head, 32, vocab))
+        throw std::runtime_error("MTP shortlist eligibility mismatch");
+    mtp.d2t_host = {1, 0};
+    if (mtp.can_shortlist(head, 256, vocab) || mtp.output_rows(vocab) != 2)
+        throw std::runtime_error("Reduced MTP vocabulary must retain the sidecar map");
+    for (int i = 2; i < vocab; ++i) mtp.d2t_host.push_back(i);
+    if (mtp.can_shortlist(head, 256, vocab) || mtp.output_rows(vocab) != vocab)
+        throw std::runtime_error("Full-size MTP permutation must retain the sidecar map");
+}
+
 void test_stage7a_speculative() {
+    test_mtp_shortlist_mapping();
     std::cout << "Testing prompt lookup and draft model CUDA token parity...\n";
     CudaContext ctx(0, 32, 32);
     HybridModelConfig cfg;

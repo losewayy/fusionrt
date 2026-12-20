@@ -177,7 +177,14 @@ public:
         Tensor draft_head_q4;
         Tensor d2t;
         std::vector<int32_t> d2t_host;
-        int draft_vocab = 0;
+        static constexpr int kShortlistBase = 24576;
+        static constexpr int kShortlistDyn = 8192;
+        static constexpr int kShortlistCap = kShortlistBase + kShortlistDyn;
+
+        int output_rows(int vocab) const {
+            return d2t_host.empty() ? vocab : static_cast<int>(d2t_host.size());
+        }
+        bool can_shortlist(const Tensor& weights, int cols, int vocab) const;
         float projection_scale = 1.f, head_scale = 1.f;
         MiniGraph graph;
     };

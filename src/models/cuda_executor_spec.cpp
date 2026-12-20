@@ -573,10 +573,9 @@ void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::
     sessions_.set_mtp_kv_valid_len(position + rows);
 }
 
+using NativeMtp = CudaModelWeights::NativeMtp;
+
 struct CudaExecutor::MtpDraft {
-    static constexpr int kShortlistBase = 24576;
-    static constexpr int kShortlistDyn = 8192;
-    static constexpr int kShortlistCap = kShortlistBase + kShortlistDyn;
     static constexpr int kMaxChain = MtpDepthController::max_depth;
 
     CudaIRWorkspace ws;
@@ -611,20 +610,7 @@ struct CudaExecutor::MtpDraft {
     explicit MtpDraft(const MiniGraph& ir) : ws(ir) {}
 };
 
-static bool supports_indexed_mtp_head(const Tensor& h, int cols) {
-    if (!h.data || h.hadamard_block || cols <= 0 || cols % 32 != 0 ||
-        (reinterpret_cast<uintptr_t>(h.ptr()) & 15u) != 0) return false;
-    switch (h.dtype) {
-        case DType::Q4_0: case DType::Q8_0: return true;
-        case DType::Q4_K: case DType::Q4_KA: case DType::Q5_K: case DType::Q6_K:
-        case DType::Q4_A: case DType::Q6_A: case DType::Q8_A: return cols % 256 == 0;
-        default: return false;
-    }
-}
-
 bool CudaExecutor::can_device_chain_mtp() const {
-    const bool layered = CudaTrunkPolicy::from(weights_.config()).is_layered();
-    if (layered) return weights_.mtp().embedding.data != nullptr;
     return weights_.mtp().embedding.data != nullptr;
 }
 
@@ -650,23 +636,20 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
     }
     const auto& mtp = weights_.mtp();
     const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
-    const bool has_static_d2t = mtp.draft_vocab > 0 && mtp.draft_vocab < vocab;
-    const char* no_sl = std::getenv("FUSIONRT_MTP_NO_SHORTLIST");
-    if (!has_static_d2t && vocab > MtpDraft::kShortlistCap * 2 && !(no_sl && no_sl[0] == '1') &&
-        supports_indexed_mtp_head(head, H)) {
-        draft->shortlist_len = MtpDraft::kShortlistCap;
-        draft->shortlist_ids = cuda_scratch(ctx, {MtpDraft::kShortlistCap}, DType::I32);
-        draft->shortlist_host.assign(static_cast<size_t>(MtpDraft::kShortlistCap), -1);
+    if (mtp.can_shortlist(head, H, vocab)) {
+        draft->shortlist_len = NativeMtp::kShortlistCap;
+        draft->shortlist_ids = cuda_scratch(ctx, {NativeMtp::kShortlistCap}, DType::I32);
+        draft->shortlist_host.assign(static_cast<size_t>(NativeMtp::kShortlistCap), -1);
         draft->shortlist_in_set.assign(static_cast<size_t>(vocab), 0);
-        for (int i = 0; i < MtpDraft::kShortlistBase; ++i) {
+        for (int i = 0; i < NativeMtp::kShortlistBase; ++i) {
             draft->shortlist_host[static_cast<size_t>(i)] = i;
             draft->shortlist_in_set[static_cast<size_t>(i)] = 1;
         }
         draft->shortlist_dirty_lo = 0;
-        draft->shortlist_dirty_hi = MtpDraft::kShortlistCap;
+        draft->shortlist_dirty_hi = NativeMtp::kShortlistCap;
     }
     const int dvocab = draft->shortlist_len > 0 ? draft->shortlist_len
-                                                : (mtp.draft_vocab > 0 ? mtp.draft_vocab : vocab);
+                                                : mtp.output_rows(vocab);
     const int k_cap = (stochastic_top_k > 0 && stochastic_top_k <= cuda_ops::kTopKMax)
         ? std::min(dvocab, stochastic_top_k) : 0;
     draft->topk_cap = k_cap;
@@ -720,10 +703,10 @@ void CudaExecutor::note_mtp_shortlist_tokens(MtpDraft& draft, std::span<const in
     if (draft.shortlist_len <= 0 || tokens.empty()) return;
     const int vocab = static_cast<int>(draft.shortlist_in_set.size());
     for (const int32_t tok : tokens) {
-        if (tok < MtpDraft::kShortlistBase || tok >= vocab) continue;
+        if (tok < NativeMtp::kShortlistBase || tok >= vocab) continue;
         if (draft.shortlist_in_set[static_cast<size_t>(tok)]) continue;
-        const int slot = MtpDraft::kShortlistBase +
-            static_cast<int>(draft.shortlist_cursor % MtpDraft::kShortlistDyn);
+        const int slot = NativeMtp::kShortlistBase +
+            static_cast<int>(draft.shortlist_cursor % NativeMtp::kShortlistDyn);
         ++draft.shortlist_cursor;
         const int32_t prev = draft.shortlist_host[static_cast<size_t>(slot)];
         if (prev >= 0 && prev < vocab) draft.shortlist_in_set[static_cast<size_t>(prev)] = 0;
@@ -759,9 +742,8 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
         draft.shortlist_dirty_hi = 0;
     }
     const int dvocab = use_shortlist ? draft.shortlist_len
-                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size);
-    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
-                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
+                                     : mtp.output_rows(weights_.config().vocab_size);
+    const int32_t* dev_map = (use_shortlist ? draft.shortlist_ids : mtp.d2t).ptr<int32_t>();
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
@@ -878,9 +860,8 @@ CudaExecutor::MtpChainResult CudaExecutor::mtp_draft_chain(
     const int vocab = weights_.config().vocab_size;
     const bool use_shortlist = draft.shortlist_len > 0 && draft.shortlist_ids.data != nullptr;
     const int dvocab = use_shortlist ? draft.shortlist_len
-                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : vocab);
-    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
-                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
+                                     : mtp.output_rows(vocab);
+    const int32_t* dev_map = (use_shortlist ? draft.shortlist_ids : mtp.d2t).ptr<int32_t>();
 
     const int k = stochastic ? std::min(dvocab, std::min(params.top_k, draft.topk_cap)) : 0;
     const int repeat_win = (stochastic && params.repeat_penalty > 1.0f)
@@ -1254,10 +1235,9 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
     const auto& mtp = weights_.mtp();
     const bool use_shortlist = draft.shortlist_len > 0 && draft.shortlist_ids.data != nullptr;
     const int dvocab = use_shortlist ? draft.shortlist_len
-                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size);
+                                     : mtp.output_rows(weights_.config().vocab_size);
     const auto& host_map = use_shortlist ? draft.shortlist_host : mtp.d2t_host;
-    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
-                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
+    const int32_t* dev_map = (use_shortlist ? draft.shortlist_ids : mtp.d2t).ptr<int32_t>();
     const bool has_map = !host_map.empty();
     Sampler::Distribution q;
     const bool repeat_gpu_ok = params.repeat_penalty <= 1.0f || params.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;

@@ -1569,6 +1569,22 @@ static void map_bf16_experts_quant(model_io::LoadedMoeWeights& layer, DType targ
     }
 }
 
+bool CudaModelWeights::NativeMtp::can_shortlist(const Tensor& h, int cols, int vocab) const {
+    // The dynamic shortlist indexes the head by target token id. A sidecar
+    // map can permute rows even when its vocabulary has the same size.
+    if (!d2t_host.empty() || vocab <= 2 * kShortlistCap) return false;
+    const char* disabled = std::getenv("FUSIONRT_MTP_NO_SHORTLIST");
+    if (disabled && disabled[0] == '1') return false;
+    if (!h.data || h.hadamard_block || cols <= 0 || cols % 32 != 0 ||
+        (reinterpret_cast<uintptr_t>(h.ptr()) & 15u) != 0) return false;
+    switch (h.dtype) {
+        case DType::Q4_0: case DType::Q8_0: return true;
+        case DType::Q4_K: case DType::Q4_KA: case DType::Q5_K: case DType::Q6_K:
+        case DType::Q4_A: case DType::Q6_A: case DType::Q8_A: return cols % 256 == 0;
+        default: return false;
+    }
+}
+
 static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const LoadedModelRaw& raw,
                                const HybridModelConfig& cfg, bool pack_native, int mtp_draft_head_mode,
                                const CudaLoadHooks& hooks, const Tensor& tok_embeddings,
@@ -1587,7 +1603,6 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
         final_norm_w : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
     mtp.d2t = {};
     mtp.d2t_host = raw.mtp_d2t;
-    mtp.draft_vocab = !raw.mtp_d2t.empty() ? static_cast<int>(raw.mtp_d2t.size()) : 0;
     if (!raw.mtp_d2t.empty()) {
         HostTensor d2t_ht = HostTensor::create({static_cast<int64_t>(raw.mtp_d2t.size())}, DType::I32);
         std::memcpy(d2t_ht.storage.data(), raw.mtp_d2t.data(), raw.mtp_d2t.size() * sizeof(int32_t));
@@ -1601,21 +1616,9 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
     hooks.allocate_mtp_seed(weights, cfg.qwen4exp.enabled()
         ? cfg.qwen4exp.residual_streams * cfg.dense.hidden_size
         : cfg.dense.hidden_size);
-    auto supports_indexed_shortlist_head = [](const Tensor& h, int cols) {
-        if (!h.data || h.hadamard_block || cols <= 0 || cols % 32 != 0 ||
-            (reinterpret_cast<uintptr_t>(h.ptr()) & 15u) != 0) return false;
-        switch (h.dtype) {
-            case DType::Q4_0: case DType::Q8_0: return true;
-            case DType::Q4_K: case DType::Q4_KA: case DType::Q5_K: case DType::Q6_K:
-            case DType::Q4_A: case DType::Q6_A: case DType::Q8_A: return cols % 256 == 0;
-            default: return false;
-        }
-    };
-    const char* no_sl = std::getenv("FUSIONRT_MTP_NO_SHORTLIST");
     const bool shortlist_replaces_auto_q4 = mtp_draft_head_mode == 1 && !cfg.moe.mtp_draft_q2 &&
-        !(no_sl && no_sl[0] == '1') && cfg.vocab_size > 65536 &&
-        supports_indexed_shortlist_head(mtp.head, cfg.dense.hidden_size);
-    if (mtp_draft_head_mode > 0 && !shortlist_replaces_auto_q4 && !(mtp.draft_vocab > 0 && mtp.draft_vocab < cfg.vocab_size)) {
+        mtp.can_shortlist(mtp.head, cfg.dense.hidden_size, cfg.vocab_size);
+    if (mtp_draft_head_mode > 0 && !shortlist_replaces_auto_q4 && mtp.output_rows(cfg.vocab_size) == cfg.vocab_size) {
         const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
                                !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
         const auto head_dtype = head_raw.desc.dtype;
