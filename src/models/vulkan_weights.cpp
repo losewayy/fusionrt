@@ -317,8 +317,13 @@ void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
         q4.indexer_top_k > 0 || !q4.ple_layers.empty() ||
         !q4.ple_table_shards.empty() || !raw.qwen4.ple_table_views.empty())
         throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
-    if (cfg.dense.mrope_sections[0] != 0 || cfg.dense.mrope_sections[1] != 0 || cfg.dense.mrope_sections[2] != 0)
-        throw std::invalid_argument("Unsupported Vulkan graph: MRoPE requires CUDA");
+    // Text uses the same position on every MRoPE axis, so the normal
+    // rotary kernel applies unchanged. Reject image positions at generation.
+    const auto& sections = cfg.dense.mrope_sections;
+    if (sections != std::array<int, 3>{} &&
+        (std::any_of(sections.begin(), sections.end(), [](int n) { return n < 0; }) ||
+         int64_t{sections[0]} + sections[1] + sections[2] != cfg.dense.rotary_dims() / 2))
+        throw std::invalid_argument("Invalid Vulkan MRoPE sections for rotary width");
     if (cfg.deepstack_layers > 0)
         throw std::invalid_argument("Unsupported Vulkan graph: DeepStack requires CUDA");
     if (cfg.deepseek_v4.enabled())

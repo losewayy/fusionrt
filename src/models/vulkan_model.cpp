@@ -126,6 +126,8 @@ std::vector<int32_t> FusionModel::generate_vulkan(VkContext& ctx, const std::vec
                                                   int start_pos, int32_t stop_eos_id, const GenerationOptions& options) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    if (!options.inputs_embeds.empty() && cfg_.dense.mrope_sections != std::array<int, 3>{})
+        throw std::invalid_argument("Vulkan supports text only for MRoPE models. Image positions require CUDA");
     if (options.block_diffusion) throw std::invalid_argument("Block diffusion requires CUDA");
     auto generation = options;
     const auto& defaults = vulkan_->speculation;

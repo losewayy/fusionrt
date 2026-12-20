@@ -204,7 +204,7 @@ void test_vulkan_moe_store() {
         assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_q4, hooks, DType::F16); }, "qwen4exp graph");
 
         auto bad_mrope = make_minimal_moe_raw();
-        bad_mrope.cfg.dense.mrope_sections = {4, 6, 6};
+        bad_mrope.cfg.dense.mrope_sections = {-1, 6, 6};
         assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_mrope, hooks, DType::F16); }, "mrope graph");
 
         auto bad_ds = make_minimal_moe_raw();

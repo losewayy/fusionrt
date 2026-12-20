@@ -546,6 +546,25 @@ void test_vulkan_dense_kv_reset() {
     const auto first_run = after_reset(2);
     const auto second_run = after_reset(17);
     require(first_run == second_run, "Vulkan Dense KV reset must isolate repeat turns from old histories");
+
+    const std::array<int32_t, 4> text{1, 5, 7, 9};
+    model.reset_kv_and_state_vulkan(vk);
+    const auto plain = model.forward_prefill_vulkan(vk, text, 0);
+    cfg.dense.mrope_sections = {4, 6, 6};
+    FusionModel mrope(cfg);
+    mrope.init_synthetic_vulkan(vk, 781);
+    require(mrope.forward_prefill_vulkan(vk, text, 0) == plain,
+            "Vulkan text positions must be invariant to MRoPE section boundaries");
+    GenerationOptions options;
+    const InputEmbedding image{};
+    options.inputs_embeds = std::span<const InputEmbedding>(&image, 1);
+    bool rejected = false;
+    try {
+        mrope.generate_vulkan(vk, {1}, 1, nullptr, false, 0, -1, options);
+    } catch (const std::invalid_argument& e) {
+        rejected = std::string_view(e.what()).find("MRoPE") != std::string_view::npos;
+    }
+    require(rejected, "Vulkan MRoPE must reject image positions before generation");
     std::cout << "  [PASS] Vulkan Dense KV reset clears K and V and isolates repeat turns\n";
 }
 #endif

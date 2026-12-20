@@ -1141,8 +1141,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (block_diffusion && placement.gdn_state != DType::F32)
             throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
         profile.discover(argv[0]);
-        if (mmproj.empty() && !no_mmproj && !block_diffusion) mmproj = discover_vision_source(path, backend);
-        if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj or supported embedded vision weights");
+        if (backend != "vulkan" && mmproj.empty() && !no_mmproj && !block_diffusion)
+            mmproj = discover_vision_source(path, backend);
+        if (backend != "vulkan" && !image_paths.empty() && mmproj.empty())
+            throw std::invalid_argument("--image requires --mmproj or supported embedded vision weights");
         if (speculative.mtp && !speculative.draft_tokens_set) {
             speculative.draft_tokens = 0;
         }
@@ -1167,6 +1169,13 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             apply_chat_template_cli(tokenizer, chat_template_name, chat_template_file);
             const auto draft = load_vulkan_draft(ctx, tokenizer, speculative, max_seq);
             load_vulkan_model(ctx, model, path, max_seq);
+            if (model.config().dense.mrope_sections != std::array<int, 3>{}) {
+                if (!mmproj.empty() || !image_paths.empty())
+                    throw std::invalid_argument("Vulkan supports text only for MRoPE models. Image positions require CUDA");
+            } else if (mmproj.empty() && !no_mmproj) {
+                mmproj = discover_vision_source(path, backend);
+            }
+            if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
             const auto corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
             speculative.apply(model, draft.model.get(), corpus);
             std::unique_ptr<VulkanVisionEncoder> vision;
@@ -2640,6 +2649,8 @@ int cmd_run(int argc, char** argv) {
         const auto final_prompt = format_run_prompt(prompt, tok, use_chatml, image_paths.size(),
                                                     model.config().model_architecture, cli_sampling_overrides);
         VulkanVisionPrompt prepared;
+        if (!mmproj.empty() && model.config().dense.mrope_sections != std::array<int, 3>{})
+            throw std::invalid_argument("Vulkan supports text only for MRoPE models. Image positions require CUDA");
         std::unique_ptr<VulkanVisionEncoder> vision;
         if (!mmproj.empty())
             vision = std::make_unique<VulkanVisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
