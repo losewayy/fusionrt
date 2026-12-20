@@ -9,7 +9,7 @@ This document tracks the verified compatibility of model architectures, file for
 | **Real-Weight E2E** (真实模型运行通过) | Real full-weight checkpoint tested on local hardware through inference and/or OpenAI-compatible HTTP serving with thinking & tool-call protocol. | End-to-end usability, real weights, tokenizer/template/protocol behavior. | Behavior on untested model sizes or quantizations. |
 | **Real-Weight Inference / Config** (真实模型加载运行) | Real full-weight checkpoint loaded and tested on local hardware for inference and/or protocol & sampling config recognition. | Real-weight loading, execution, and config/template parsing. | Full multi-turn HTTP Agent E2E unless explicitly noted. |
 | **Real HF Layout Verified** (真实权重结构兼容) | Audited against official Hugging Face `config.json`, `model.safetensors.index.json`, and Safetensors shard headers (tensor names, shapes, dtypes, `quantization_config`), and differentially verified via `scripts/verify_models.py --scale real_layout` using the exact shipped wire format (e.g., MXFP4 `*_blocks`/`*_scales`, `F8_E4M3` + `F32`/`F8_E8M0` block scales, `I8` + `F8_E8M0` FP4 experts, `language_model.model.*` wrappers). | Exact loader schema, quantization packing/dequantization, and forward math on the official HF wire layout. | Full-scale real-checkpoint memory footprint, long-context stability, or generation quality. |
-| **Tiny + Real-Dim Math Verified** (数学验证通过) | Deterministic weights instantiated from official Hugging Face `transformers` model classes and differentially checked via `scripts/verify_models.py --scale all` against HF reference logits (top-1, cosine similarity, KL divergence, prefill-vs-step, KV reuse). | Exact forward math, loader mapping, CUDA eager, CUDA Graph, Vulkan, quantized KV/weights, and MoE offload parity. | Compatibility with official HF checkpoint quantization/naming variants unless also **Real HF Layout Verified**. |
+| **Tiny + Real-Dim Math Verified** (数学验证通过) | Deterministic weights instantiated from official Hugging Face `transformers` model classes and differentially checked via `scripts/verify_models.py --scale all` against HF reference logits (top-1, cosine similarity, KL divergence, prefill-vs-step, KV reuse). | Numerical agreement within case tolerances for the tested combinations of loader, backend, KV dtype, weight format and MoE placement. | Compatibility with official HF checkpoint quantization/naming variants unless also **Real HF Layout Verified**. |
 | **Partial / Theoretical** | Shares verified primitives, or supported only on a subset of formats/backends/features. | Basic structural alignment. | Unverified paths may have missing mappings or fallbacks. |
 | **Unsupported** | Required architectural primitive is not implemented yet. | — | Cannot produce accurate output yet. |
 
@@ -68,6 +68,7 @@ This document tracks the verified compatibility of model architectures, file for
 6. **GGUF MTP Sidecar (`attach_gguf_mtp_sidecar`)**: Supports standard dense NextN sidecars (e.g. `Qwen3.8-27B-FastMTP`), not Qwen4Exp HC or MoE MTP sidecars.
 7. **FP8 Block-Scaled Storage (`F8_E4M3` + `weight_scale_inv` / `.scale`)**: Block-scaled FP8 checkpoints (`DeepSeek-V3.2`, `DeepSeek-V4` attention, `MiMo-V2-Flash`, `MiniMax-M2`, `Qwen3-FP8`) load and compute accurately, but currently dequantize blockwise FP8 matrices to FP32 in host memory during loading rather than keeping native block-scaled FP8 weights on device. (By contrast, MXFP4 `*_blocks`/`*_scales` and `I8`+`F8_E8M0` pack directly into native 4-bit `DType::MXFP4` with no float expansion.)
 8. **DeepSeek-V4.1 (`deepseek_v41`)**: Official `DeepSeek-V4.1-Flash` adds `engram.*` modules, `ffn.gate.bias_vl`, and multimodal `vision.*`/`aligner.*` weights beyond `deepseek_v4`; not yet implemented.
+9. **GGUF MoE placement**. On Qwen4-35B-A3B UD-Q4_K_M with CUDA Graph and NVFP4 KV, changing initial residency from 82 to 81 experts per layer changed step logits even though all 21 top-1 IDs matched in a short prompt. The final prefill row also changed. A repeated 82-expert step run matched bit for bit on that input. See [the placement check](#3-check-cuda-moe-placement).
 
 ---
 
@@ -109,7 +110,9 @@ Generates deterministic temporary GGUF and Safetensors models from official Hugg
 python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
 ```
 
-Useful subsets:
+The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
+
+The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. The full suite currently includes 133 tiny, 17 real-dimension and 12 real-layout runs.
 
 ```powershell
 # Only real HF checkpoint wire-layout checks (6 real layouts / 12 cases)
@@ -121,20 +124,36 @@ python scripts/verify_models.py --scale tiny --exe build/next/wg/fusionrt.exe
 # Only real-dimension few-layer checks (head_dim=128, H=1024, Q8_0/Q4_0/BF16/F16/MoE offload/quant KV)
 python scripts/verify_models.py --scale realdim --exe build/next/wg/fusionrt.exe
 
-# Single architecture filter
-python scripts/verify_models.py --cases gpt_oss_mxfp4,deepseek_v4_real,mimo_v2_flash_fp8,llama4_mm --exe build/next/wg/fusionrt.exe
+# Four real-layout cases, seven backend runs
+python scripts/verify_models.py --scale real_layout --cases gpt_oss_mxfp4,deepseek_v4_real,mimo_v2_flash_fp8,llama4_mm --exe build/next/wg/fusionrt.exe
 ```
 
 ### 2. Inspect Logits on Any Single Model
 
 ```powershell
-build/next/wg/fusionrt.exe eval-logits <model.gguf|hf_dir> --token-ids 1,2,3,4 --mode both --backend cuda --graph
+$model = "path/to/model.gguf"  # or a Hugging Face model directory
+build/next/wg/fusionrt.exe eval-logits --model $model --token-ids 1,2,3,4 --mode both --backend cuda --graph
 ```
 
-### 3. Onboarding a New Architecture
+With `--output`, `step` writes a row for every input token and `prefill` writes only the last row. In `both` mode the binary contains the step rows. The JSON includes the final prefill comparison and, for two or more tokens, the prefix-reuse comparison. Use a separate `--mode prefill` run to save the prefill row. `eval-ppl` in bare mode measures teacher-forced single-token decoding and cannot validate a bulk prefill change.
+
+### 3. Check CUDA MoE Placement
+
+[compare_logits.py](../scripts/compare_logits.py) needs NumPy. It runs the same model twice in sequence, checks the initial placement report and input IDs, then compares finite float32 values bit for bit. Choose two counts that fit the model and device. Start with a same-count control to check repeatability.
+
+```powershell
+$shared = @("--model", $model, "--prompt", "What is the capital of Germany?", "--moe-dynamic-cache", "--no-moe-fprof")
+python scripts/compare_logits.py --experts 82 82 -- @shared
+python scripts/compare_logits.py --experts 82 81 -- @shared
+python scripts/compare_logits.py --experts 82 81 --mode prefill -- @shared
+```
+
+Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison or execution error. The first count is the reference for relative L2. The initial slot totals cannot establish which experts migrated during execution. Keep the same profile, graph settings, context capacity and KV dtype across comparisons.
+
+### 4. Onboarding a New Architecture
 
 Backends (`cuda_loader.cpp`, `vulkan_weights.cpp`, `vulkan_dispatch.cpp`, `model_graph.cpp`) now read explicit per-layer capabilities (`geglu`, `v_norm`, `attention_scale`, `query_heads`, `kv_heads`, `head_dim`, `rope_theta`, `rotary_dims`, `rope_factors`, `sliding_window`, `gated_q_attn`, `mla`, `post_attn_norm`, `post_ffn_norm`) instead of switching on `model_architecture` strings. To onboard a new model built from existing primitives:
 
 1. Map its config fields and tensor names in `src/models/model_loader.cpp` (reusing `unit_offset_norm_host`, `compute_gqa_rope_factors`, and `normalize_hf_model_arch`).
-2. Add a tiny/real-dim spec in `scripts/verify_models.py` and run `--arch <new_arch>`.
+2. Add a tiny/real-dim spec in `scripts/verify_models.py` and run `python scripts/verify_models.py --scale all --cases <case_name>`.
 3. Update the table above with the actual verification tier and any remaining gaps.

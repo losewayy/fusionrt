@@ -658,7 +658,7 @@ def compare_logits(ref: np.ndarray, got: np.ndarray) -> dict[str, Any]:
 @dataclass
 class CaseSpec:
     name: str
-    scale: str  # "tiny" or "realdim"
+    scale: str  # "tiny", "realdim" or "real_layout"
     formats: list[str]  # ["gguf", "st"]
     weight_dtype: str = "F32"
     builder: Callable[[], dict[str, Any]] = None  # type: ignore
@@ -2132,9 +2132,27 @@ def main() -> int:
     fmt_filter = {f.strip() for f in args.formats.split(",") if f.strip()}
     be_filter = [b.strip() for b in args.backends.split(",") if b.strip()]
 
-    cases = [c for c in make_cases() if (args.scale == "all" or c.scale == args.scale)]
-    if case_filter:
-        cases = [c for c in cases if c.name in case_filter]
+    # Resolve the full selection before building any reference weights.
+    cases = []
+    for spec in make_cases():
+        if args.scale != "all" and spec.scale != args.scale:
+            continue
+        if case_filter and spec.name not in case_filter:
+            continue
+        spec.formats = [fmt for fmt in spec.formats if fmt in fmt_filter]
+        if be_filter:
+            spec.backends = [
+                entry for entry in spec.backends
+                if any(f in entry[0] or f == entry[1] for f in be_filter)
+            ]
+        if spec.formats and spec.backends:
+            cases.append(spec)
+    missing = case_filter - {spec.name for spec in cases}
+    if missing:
+        ap.error(f"No runs selected for {', '.join(sorted(missing))}. "
+                 f"Check case names, --scale (currently {args.scale}), --formats and --backends.")
+    if not cases:
+        ap.error("No runs selected. Check --scale, --formats and --backends.")
 
     results: list[dict[str, Any]] = []
     t0 = time.perf_counter()
@@ -2169,8 +2187,6 @@ def main() -> int:
                 quant_err = None
 
             for fmt in spec.formats:
-                if fmt not in fmt_filter:
-                    continue
                 if fmt == "gguf":
                     model_path = tmp / f"{spec.name}.gguf"
                     write_gguf_v3(model_path, built["gguf_meta"], built["gguf_tensors"])
@@ -2186,8 +2202,6 @@ def main() -> int:
                     continue
 
                 for be_label, backend, extra in spec.backends:
-                    if be_filter and not any(f in be_label or f == backend for f in be_filter):
-                        continue
                     meta, got, err = run_fusionrt_eval_logits(exe, model_path, tokens, backend, extra, vk_icd)
                     rec: dict[str, Any] = {
                         "case": spec.name, "scale": spec.scale, "fmt": fmt,
