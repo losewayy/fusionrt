@@ -1673,7 +1673,18 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                         usable = at;
                     }
                     common = usable;
+                } else if (common == length && !state_only) {
+                    // Dense KV needs the last token replayed unless its logits were saved.
+                    const bool exact = allow_cached_logits && logits.data &&
+                        std::ranges::any_of(entry.endpoints, [&](const auto& endpoint) {
+                            return endpoint.tokens == static_cast<uint32_t>(length) &&
+                                   endpoint.logits == logits.nbytes();
+                        });
+                    if (!exact) --common;
                 }
+                // A long archive may only share a chat template. Reading it checks
+                // every page, so apply the configured minimum before releasing live KV.
+                if (static_cast<size_t>(common) < kv_disk_cache_->min_tokens()) continue;
                 if (common > disk_common || (match && common == disk_common && entry.bytes < match->bytes)) {
                     disk_common = common;
                     match = &entry;

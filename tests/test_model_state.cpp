@@ -1238,6 +1238,48 @@ void test_cuda_session_slots() {
                 if (reference != turn(model, again, 2, nullptr, false))
                     throw std::runtime_error("NVMe recurrent checkpoint changed greedy tokens");
             }
+            // A large archive can share only a short template with the next request.
+            // Check the reusable prefix, including the final token replay for dense KV.
+            const auto dense_dir = root / "dense";
+            auto dense = cfg;
+            dense.dense.max_seq_len = long_hybrid.dense.max_seq_len;
+            constexpr int minimum = 1024;
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(dense);
+                model.configure_kv_disk_cache(dense_dir, 64 * mib, minimum);
+                model.init_synthetic(ctx, seed);
+                turn(model, a, 2);
+                model.flush_kv_disk_cache(ctx);
+            }
+            const auto check_prefix = [&](int common, bool append, int hit) {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(dense);
+                model.configure_kv_disk_cache(dense_dir, 64 * mib, minimum);
+                model.init_synthetic(ctx, seed);
+                std::vector<int32_t> prompt(a.begin(), a.begin() + common);
+                if (append) prompt.push_back(9);
+                turn(model, prompt, 1, &cached);
+                const auto stats = model.cuda_cache_memory().disk_prefix;
+                if (cached != hit || stats.attempts != static_cast<uint64_t>(hit > 0) ||
+                    stats.hits != stats.attempts || stats.restored_tokens != static_cast<uint64_t>(hit))
+                    throw std::runtime_error("Disk restore ignored the usable prefix minimum");
+            };
+            check_prefix(minimum - 1, true, 0);
+            check_prefix(minimum, false, 0);
+            check_prefix(minimum, true, minimum);
+            std::filesystem::remove_all(dense_dir);
+            // The saved answer extends beyond the prompt checkpoint. Raising
+            // the restore minimum must also exclude that shorter checkpoint.
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(archive_cfg);
+                model.configure_kv_disk_cache(persistent, 64 * mib, static_cast<unsigned>(expected));
+                model.init_synthetic(ctx, seed);
+                turn(model, a, 1, &cached);
+                if (cached || model.cuda_cache_memory().disk_prefix.attempts)
+                    throw std::runtime_error("Restored recurrent checkpoint below disk prefix minimum");
+            }
             const auto replay = [&](const HybridModelConfig& config, uint64_t new_seed, DType dtype,
                                     bool expect_import = false) {
                 auto weights = ctx.weight_arena().scoped_rewind();
