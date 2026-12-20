@@ -46,7 +46,7 @@ On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes
 
 To size a text or image request before trimming history, send its body to `POST /v1/messages/count_tokens` or `POST /v1/responses/input_tokens`. Both return `input_tokens` without loading the model. See [input counting](docs/CLI_GUIDE.md#生成前计算输入长度) for cache accounting.
 
-With `serve --slots 4`, check `scheduler_slots` in `GET /health` for the actual concurrency limit. On CUDA, a positive `fused_decode_steps` in a request log confirms that the request shared decode work with another request. Vulkan uses extra slots for prefix caching. See [batching and prefix reuse](docs/CLI_GUIDE.md#多槽调度与前缀复用).
+With `serve --slots 4`, check `scheduler_slots` in `GET /health` for the actual concurrency limit. On CUDA, a positive `fused_decode_steps` in a request log confirms that the request shared decode work with another request. Vulkan schedules one request at a time. Its cache slots share one pool of 128-token pages sized for a single context. If alternating sessions keep missing, check `kv_pages` against the combined histories. See [batching and prefix reuse](docs/CLI_GUIDE.md#多槽调度与前缀复用).
 
 For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
 
