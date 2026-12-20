@@ -41,9 +41,23 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
 | `--dashboard-port` | 不额外监听 | 让 `serve` 在单独的本机端口提供只读仪表盘 | 需安装 `dashboard/`，选择与 API 不同的空闲端口 |
 | `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
-| `--slots N` | `1` | 并发槽位数 | `N > 1` 时：CUDA 开启连续合批与多请求融合解码；Vulkan 开启多缓存槽 CoW/LRU。开启多槽时不会自动启用单槽 `--spec-mtp` |
+| `--slots N` | `1` | 请求的槽位数 | CUDA 可同时调度多个请求，Vulkan 用于多槽前缀缓存。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
 Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示实际格式。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 分别统计当前格式的 KV 容量和原始预留字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
+
+#### 多槽调度与前缀复用
+
+启动 `serve --slots 4` 后，用 `GET /health` 检查实际配置。
+
+| 要确认的行为 | 查看位置 |
+|---|---|
+| 能否同时推进多个请求 | `scheduler_slots` 是调度槽数，大于 1 时 `continuous_batching` 为真。CUDA 开启投机解码、块扩散或 MoE 路由追踪时，服务串行调度。 |
+| 哪些请求一起解码了 | `fused_decode_enabled` 表示服务已注册融合解码路径。多槽请求日志中的 `fused_decode_steps` 大于 0 才能确认该请求参与过融合。只有一个请求就绪、带图输入或模型含 GDN 层时，都可能为 0。 |
+| 重试时复用了多少 | 对照每次的 `cached_tokens` 和 `prefilled_tokens`。CUDA 在同级缓存槽都已有历史时，优先复用覆盖当前提示的空闲槽，避免重试挤掉其他会话。普通注意力模型可能需要重算最后一个词元，带末尾 logits 的完整递归检查点可以免去这一步。 |
+
+CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同一批中有多个请求需要在 CPU 采样时（例如 `top_k=0` 的全词表随机采样），可并行处理这些行。GPU Top-K 和正在执行 JSON 约束的行走各自的路径。
+
+测并发吞吐时，用所有请求实际生成的词元总数除以从发出首个请求到收到最后一个完整响应的时间。各请求的 `decode_ms` 会重叠。复测时固定输入、采样参数和请求顺序，并记录实际 KV 格式、前缀命中长度和融合步数。命中长度改变后，预填批宽也可能改变。即使种子相同，甚至使用贪心解码，后续输出也可能不同。
 
 #### 生成前计算输入长度
 
@@ -183,7 +197,7 @@ fusionrt serve --model /path/to/model.gguf
 # 2. 跑 32K 长上下文（启动时定死压缩 KV，不中途切换）
 fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4
 
-# 3. 多请求高吞吐并发服务（启用 4 槽连续合批 + 融合解码）
+# 3. 申请 4 个 CUDA 调度槽，检查 /health 和请求日志确认实际合批情况
 fusionrt serve --model /path/to/model.gguf --slots 4
 
 # 4. 进阶用户手动关闭某项自动策略（例如纯 AR 对照、或纯文本不挂视觉）
