@@ -1,8 +1,7 @@
 #include "qsa_attention_impl.cuh"
+#include "qsa_prompt.h"
 
 namespace fusionrt::cuda_ops {
-
-#include "qsa_prompt.cuh"
 
 namespace {
 __global__ void __launch_bounds__(256)
@@ -126,9 +125,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
             if (contig_f16 && head_dim == 256 && q_heads == 16 && kv_heads == 2 &&
                 M >= 64 && splits == 1 && !pos_dev && top_k % 8 == 0 &&
                 ((reinterpret_cast<uintptr_t>(k_contig) | reinterpret_cast<uintptr_t>(v_contig)) & 15u) == 0) {
-                k_qsa_prompt_async_256<<<dim3(M, 2), 128, 0, stream>>>(
-                    q, reinterpret_cast<const half*>(k_contig), reinterpret_cast<const half*>(v_contig),
-                    topk_blocks, out, q_stride, start_pos, top_k, attn_scale);
+                launch_qsa_prompt_256(q, reinterpret_cast<const half*>(k_contig), reinterpret_cast<const half*>(v_contig),
+                                      topk_blocks, out, M, q_stride, start_pos, top_k, attn_scale, stream);
                 return;
             }
             if (kv_view.dtype == DType::F16)
