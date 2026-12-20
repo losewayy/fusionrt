@@ -683,7 +683,6 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
 
     auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
                     const std::atomic_bool& cancelled, Telemetry::Turn& turn) -> InferenceTask {
-        if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
         JsonValue parsed = [&] {
             try {
                 return JsonValue::parse(req.body);
@@ -695,8 +694,13 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         req.reservation.release();
         if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
         const auto& obj = parsed.as_object();
-        const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
-        const auto active_spec = backend.active_speculation ? backend.active_speculation() : speculation;
+        // Validate the request before waking a sleeping or unloaded model.
+        // The available context and speculation policy can change on load.
+        const auto activate = [&] {
+            if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
+            return std::pair{backend.active_max_context ? backend.active_max_context() : backend.max_context,
+                             backend.active_speculation ? backend.active_speculation() : speculation};
+        };
         if (protocol) {
             auto input = agent::parse_request(obj, *protocol, vision);
             stabilize_tools(input.tools);
@@ -707,6 +711,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             parsed = JsonValue{};
             if (backend.diffusion_block && rendered.thinking_budget > 0)
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
+            const auto [context, active_spec] = activate();
             turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
                            rendered.reasoning, sampling_json);
             if (!rendered.images.empty()) turn.vision();
@@ -739,6 +745,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             auto params = agent::parse_generation(obj, "max_tokens");
             const auto sampling_res = agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults(),
                                                                      &backend.behavior);
+            if (cancelled.load(std::memory_order_relaxed)) co_return;
+            const auto [context, active_spec] = activate();
             turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
                            {}, sampling_res.to_json(params.sampling));
             if (!preset_images.empty()) turn.vision();

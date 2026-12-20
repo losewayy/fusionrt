@@ -746,9 +746,18 @@ void test_idle_lifecycle() {
     check(initial.at("lifecycle").as_string() == "unloaded" &&
           !std::get<bool>(initial.at("loaded").val) && load_count == 0, "Server must start unloaded");
 
+    check(http_call("POST", text_route, "{").starts_with("HTTP/1.1 400") &&
+          http_call("POST", text_route, R"({"prompt":3})").starts_with("HTTP/1.1 400") &&
+          http_call("POST", chat_route, R"({"messages":[]})").starts_with("HTTP/1.1 400"),
+          "Invalid requests must be rejected before loading");
+    check(load_count == 0 && get_health().at("lifecycle").as_string() == "unloaded",
+          "Invalid requests must leave a lazy model unloaded");
+
     const auto first = http_call("POST", text_route, text_body("hi", false));
     check(first.starts_with("HTTP/1.1 200") && load_count == 1, "First request must lazy-load model");
     check(asleep.wait_for(3s) == std::future_status::ready, "Idle server never called the sleep hook");
+    check(http_call("POST", text_route, R"({"prompt":"hi","n":2})").starts_with("HTTP/1.1 400") &&
+          wake_count == 0, "Invalid generation options must leave a sleeping model asleep");
     const auto resumed = http_call("POST", text_route, text_body("hi", false));
     check(resumed.starts_with("HTTP/1.1 200") && wake_count == 1 && load_count == 1,
           "A request to the sleeping backend must wake it without reloading");
