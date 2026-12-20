@@ -59,6 +59,11 @@ inline size_t compute_pin_l2_floor_bytes(int ram_reserve_mib,
     return std::max(os_watermark_bytes, reserve);
 }
 
+// A prefetched window may fault its full payload into the working set.
+inline bool fits_prefetched_window(size_t available, size_t floor, size_t window) noexcept {
+    return available > floor && window <= available - floor;
+}
+
 // Physical prefill-borrow tail width: double-buffered prefill borrows up to ~2*E
 // slots for its two cold-expert windows plus any transient single-sweep scratch
 // and aux tail borrowed from the end of L1.
@@ -237,6 +242,9 @@ public:
             pending_heat_.assign(lifetime_heat.begin(), lifetime_heat.end());
         }
         heat_dirty_.store(true, std::memory_order_release);
+    }
+    bool can_stage_prefetched_window(size_t bytes) const noexcept {
+        return active() && !packing() && fits_prefetched_window(query_host_available_memory_bytes(), floor_bytes_, bytes);
     }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
     int target_slots() const noexcept { return target_slots_; }

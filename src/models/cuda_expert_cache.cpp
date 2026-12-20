@@ -100,24 +100,24 @@ CudaExpertCache::Slot& CudaExpertCache::acquire(Transfer& transfer) {
 }
 
 void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t stream, ExpertUploadPhase phase) {
-    upload_impl(copies, stream, phase, nullptr);
+    const bool direct = phase == ExpertUploadPhase::Load || direct_io_overflow_.load(std::memory_order_acquire);
+    upload_impl(copies, stream, phase, nullptr, direct);
+}
+
+void CudaExpertCache::upload_prefetched(std::span<const ExpertUpload> copies, cudaStream_t stream) {
+    upload_impl(copies, stream, ExpertUploadPhase::Prefill, nullptr, false);
 }
 
 void CudaExpertCache::upload_resident(std::span<const ExpertUpload> copies, cudaStream_t stream,
                                      CpuWorkers& packers) {
-    upload_impl(copies, stream, ExpertUploadPhase::Load, &packers);
+    upload_impl(copies, stream, ExpertUploadPhase::Load, &packers, true);
 }
 
 void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStream_t stream,
-                                 ExpertUploadPhase phase, CpuWorkers* packers) {
+                                 ExpertUploadPhase phase, CpuWorkers* packers, bool use_direct) {
     // The pool's issuer runs decode packing while the CPU team computes misses.
     // Other phases have that team to themselves and can pack each slice in parallel.
     const bool parallel_pack = phase != ExpertUploadPhase::Decode;
-    // Initial L1 resident load always bypasses the OS page cache (weights live in
-    // VRAM and need no host copy). Runtime overflow phases use direct I/O when
-    // pinned L2 is active so cold misses cannot bloat OS cache and evict L2.
-    const bool use_direct = (phase == ExpertUploadPhase::Load) ||
-                            direct_io_overflow_.load(std::memory_order_acquire);
     for (const auto& copy : copies) {
         const auto& src = copy.source;
         if (!copy.destination || !src.values || src.empty() || !src.block_bytes ||

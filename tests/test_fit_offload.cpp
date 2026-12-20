@@ -498,6 +498,11 @@ void unified_cost_planner_tests() {
                 "Pinned L2 floor must track OS comfort watermark when ram_reserve_mib is 0");
         require(compute_pin_l2_floor_bytes(8192, 4 * gib) == 8 * gib,
                 "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
+        require(fits_prefetched_window(5 * gib, 4 * gib, gib) &&
+                !fits_prefetched_window(5 * gib, 4 * gib, gib + 1) &&
+                !fits_prefetched_window(0, 4 * gib, gib) &&
+                !fits_prefetched_window(5 * gib, 8 * gib, gib),
+                "Mapped prefill must preserve the RAM floor and fall back when headroom is unknown");
         require(compute_pin_l2_borrow_cover(5000, 256) == 5000 - 512,
                 "Pinned L2 borrow cover must derive from 2*E rather than hardcoded 1500");
         require(compute_pin_l2_borrow_cover(5000, 256, 2 * mib, 512 * mib) == 5000 - (512 + 256),

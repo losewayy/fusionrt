@@ -857,7 +857,15 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
         flush_l2();
     }
     if (!uploads.empty()) {
-        pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
+        // prefetch_mmap_loop skips the first layer. For subsequent raw planes
+        // reuse the file mapping instead of reading the same ranges with direct I/O.
+        // Encoded source sizes need not fit the destination window.
+        const size_t bytes = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
+        if (job % layers_.size() != 0 && !layer.expert_store->has_encoded_planes() &&
+            pool.pinned_l2.can_stage_prefetched_window(bytes))
+            pool.readonly_cache->upload_prefetched(uploads, stream);
+        else
+            pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
     }
     FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), stream));
     // Query flushes pending WDDM submissions without waiting for the copy.

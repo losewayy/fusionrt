@@ -37,10 +37,11 @@ public:
         direct_io_overflow_.store(enabled, std::memory_order_release);
     }
     void upload(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase);
+    void upload_prefetched(std::span<const ExpertUpload>, cudaStream_t);
     void upload_resident(std::span<const ExpertUpload>, cudaStream_t, CpuWorkers&);
 
 private:
-    void upload_impl(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase, CpuWorkers*);
+    void upload_impl(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase, CpuWorkers*, bool use_direct);
     static constexpr size_t max_copies = 128;
     struct PackTask {
         PackedWeightSource source;
