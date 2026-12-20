@@ -42,6 +42,7 @@ public:
     };
 
     std::unique_ptr<Turn> enqueue();
+    void set_lifecycle(std::string_view state);
     JsonObject snapshot() const;
     void stream(SocketHandle fd, std::stop_token stop) const;
 
@@ -69,6 +70,7 @@ private:
     };
     JsonObject snapshot(std::optional<uint64_t>& seen, bool& busy, uint64_t& epoch) const;
     const std::string instance_ = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+    std::string lifecycle_ = "ready";
     mutable std::mutex mutex_;
     mutable std::condition_variable_any changed_;
     uint64_t last_id_ = 0, revision_ = 0, epoch_ = 0;

@@ -77,6 +77,7 @@ export type Placement = {
 }
 
 export type Health = {
+  lifecycle?: 'unloaded' | 'sleeping' | 'ready' | 'fatal_gpu_error'
   warmup_state?: 'idle' | 'warming' | 'complete' | 'error'
   warmup?: {
     pinned_l2_enabled: boolean
@@ -229,7 +230,12 @@ export const launcher = {
 
 export async function liveHealth() {
   const response = await fetch('/health', { signal: AbortSignal.timeout(5000) })
-  return response.ok ? await response.json() as Health : undefined
+  if (response.ok) return await response.json() as Health
+  if (response.status === 503) {
+    const health = await response.json() as Health
+    if (health.lifecycle === 'fatal_gpu_error') return health
+  }
+  return undefined
 }
 
 export function errorText(error: unknown) {

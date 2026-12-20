@@ -21,6 +21,9 @@
     <section>
       <h3>{t.engineStatus}</h3>
       <dl class="metric-list">
+        {#if health.lifecycle}
+          <div><dt>{t.status}</dt><dd>{{ ready: t.ready, sleeping: t.sleeping, unloaded: t.notLoaded, fatal_gpu_error: t.deviceError }[health.lifecycle]}</dd></div>
+        {/if}
         <div><dt>{t.modelSettings}</dt><dd>{health.model}</dd></div>
         <div><dt>{t.device}</dt><dd>{health.device ?? '--'}</dd></div>
         <div><dt>{t.backend}</dt><dd>{health.backend.toUpperCase()}</dd></div>

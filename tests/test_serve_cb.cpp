@@ -959,6 +959,11 @@ void test_idle_lifecycle() {
         check(raw.starts_with("HTTP/1.1 200"), "Expected /health 200: " + raw);
         return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object();
     };
+    auto telemetry_state = [&] {
+        const auto raw = http_call("GET", "/v1/telemetry", "");
+        return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object().at("lifecycle").as_string();
+    };
+    check(telemetry_state() == "unloaded", "Lazy telemetry must report unloaded without waking the model");
     const auto initial = get_health();
     check(initial.at("lifecycle").as_string() == "unloaded" &&
           !std::get<bool>(initial.at("loaded").val) && load_count == 0, "Server must start unloaded");
@@ -1023,9 +1028,11 @@ void test_idle_lifecycle() {
           "Counting must leave a sleeping model asleep");
     check(http_call("POST", text_route, R"({"prompt":"hi","n":2})").starts_with("HTTP/1.1 400") &&
           wake_count == 0, "Invalid generation options must leave a sleeping model asleep");
+    check(telemetry_state() == "sleeping", "Telemetry must observe idle sleep");
     const auto resumed = http_call("POST", text_route, text_body("hi", false));
     check(resumed.starts_with("HTTP/1.1 200") && wake_count == 1 && load_count == 1,
           "A request to the sleeping backend must wake it without reloading");
+    check(telemetry_state() == "ready", "Telemetry must reflect the resumed model");
 
     server.request_stop();
     server.join();

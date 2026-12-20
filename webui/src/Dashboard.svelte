@@ -66,8 +66,11 @@
     const close = subscribeTelemetry((next) => {
       const changed = feed.instance && feed.instance !== next.instance
       if (changed) health = undefined
-      if (next.status === 'online' && (changed || feed.status === 'reconnecting' ||
-          (feed.active.length && !next.active.length))) void refreshHealth()
+      const transitioned = next.lifecycle && next.lifecycle !== (feed.lifecycle ?? health?.lifecycle)
+      // Short requests can finish between two SSE snapshots without an active row.
+      const finished = feed.totals && next.totals && feed.totals.finished !== next.totals.finished
+      if (next.status === 'online' && (changed || transitioned || feed.status === 'reconnecting' ||
+          (!next.active.length && (feed.active.length || finished)))) void refreshHealth()
       feed = next
     })
     return () => {

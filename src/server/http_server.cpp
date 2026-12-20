@@ -712,6 +712,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         health["lifecycle"] = backend.lifecycle_state ? lifecycle_state_name(backend.lifecycle_state()) : "ready";
         std::lock_guard lock(health_mutex);
         snapshot = std::move(health);
+        if (!fatal_gpu_fault.load(std::memory_order_relaxed))
+            telemetry.set_lifecycle(snapshot.at("lifecycle").as_string());
     };
     refresh_health();
 
@@ -824,6 +826,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         if (fatal_gpu_fault.load(std::memory_order_relaxed)) return;
         fatal_gpu_message = e.what();
         fatal_gpu_fault.store(true, std::memory_order_release);
+        telemetry.set_lifecycle("fatal_gpu_error");
         std::clog << "ERR fatal GPU error latched: " << e.what() << '\n';
     };
     auto reject_faulted = [&](const Write& write, std::optional<agent::Protocol> protocol) {

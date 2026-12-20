@@ -21,6 +21,16 @@ void append_draft_window(JsonObject& out, const GenerationStats& stats) {
     out["draft_window_expected_tokens"] = stats.draft_window_expected_tokens;
 }
 
+void Telemetry::set_lifecycle(std::string_view state) {
+    std::lock_guard lock(mutex_);
+    if (lifecycle_ == state) return;
+    lifecycle_ = state;
+    // Sleeping and unloading have no completed request to wake idle SSE clients.
+    ++revision_;
+    ++epoch_;
+    changed_.notify_all();
+}
+
 std::unique_ptr<Telemetry::Turn> Telemetry::enqueue() {
     std::lock_guard lock(mutex_);
     auto row = active_.emplace(active_.end());
@@ -212,12 +222,14 @@ JsonObject Telemetry::Row::json(Time now) const {
 
 JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64_t& epoch) const {
     std::vector<Row> live, history;
+    std::string lifecycle;
     bool include;
     Totals totals;
     Time now;
     {
         std::lock_guard lock(mutex_);
         now = Clock::now();
+        lifecycle = lifecycle_;
         busy = !active_.empty();
         live.assign(active_.begin(), active_.end());
         include = seen != revision_;
@@ -228,7 +240,7 @@ JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64
     }
     JsonArray active;
     for (const auto& row : live) active.emplace_back(row.json(now));
-    JsonObject data{{"instance", instance_}, {"active", std::move(active)}};
+    JsonObject data{{"instance", instance_}, {"lifecycle", std::move(lifecycle)}, {"active", std::move(active)}};
     if (include) {
         JsonObject summary{{"completed", totals.completed}, {"finished", totals.finished},
                            {"prompt", totals.prompt}, {"cached", totals.cached}, {"generated", totals.generated}};

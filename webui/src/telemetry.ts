@@ -1,6 +1,6 @@
 import type { TurnUsage } from './history'
 import type { Copy } from './i18n'
-import type { Placement } from './runtime'
+import type { Health, Placement } from './runtime'
 
 export type RequestRow = {
   id: number
@@ -31,7 +31,7 @@ export type RequestRow = {
   vram_hit_routes?: number
 }
 
-type Frame = { totals?: { prompt: number; cached: number; completed: number; finished: number; generated: number; first_ms?: number; prefill?: number; decode?: number }; instance: string; active: RequestRow[]; recent?: RequestRow[] }
+type Frame = { lifecycle?: Health['lifecycle']; totals?: { prompt: number; cached: number; completed: number; finished: number; generated: number; first_ms?: number; prefill?: number; decode?: number }; instance: string; active: RequestRow[]; recent?: RequestRow[] }
 const sampleLimit = 600
 export type Point = { ms: number; rate: number; partial?: boolean }
 export type Curves = { prefill: Point[]; decode: Point[] }
@@ -75,7 +75,7 @@ export function updateFeed(previous: Feed, frame: Frame): Feed {
     }
   }
   const totals = frame.totals ?? (same ? previous.totals : undefined)
-  return { status: 'online', instance: frame.instance, active: frame.active, recent, curves, totals }
+  return { status: 'online', lifecycle: frame.lifecycle, instance: frame.instance, active: frame.active, recent, curves, totals }
 }
 
 export function subscribeTelemetry(receive: (feed: Feed) => void) {
