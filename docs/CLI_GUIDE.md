@@ -214,6 +214,7 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 | 要确认的问题 | 读取方式 |
 |---|---|
 | 草稿实际提出了多少候选？ | 查看 `spec_proposed`。大于 0 时才可用 `spec_accepted / spec_proposed` 计算接受率。短请求即使显示 `speculative_active: true`，也可能没有提案。 |
+| N-gram 已配置，为什么没有加速？ | 非流式响应的 `fusionrt_diagnostics.speculative_disabled_reason` 为 `no_proposals` 时，后端已启用 N-gram，但本次没有提出候选。若 `spec_proposed` 大于 0 且 `spec_accepted` 为 0，则候选全部被拒绝。 |
 | 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀。Vulkan 在首个输出后预填完整草稿提示，剩余输出空间不足两个词元时跳过这一步。 |
 | DFlash 2 能看到多少历史？ | 预填结束时，`draft_window_tokens` 表示实际可见的词元数，`draft_window_expected_tokens` 取提示长度与滑动窗口大小的较小值。重启后草稿可能只看到重新预填的尾段，后续解码会逐步补充历史。遥测流的 `recent` 也记录这两个字段，未使用草稿窗口时省略。 |
 

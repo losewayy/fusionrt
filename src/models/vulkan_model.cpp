@@ -264,7 +264,6 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         --batch_limit;
     const bool speculative = batch_limit > 1;
     GenerationStats spec_stats;
-    spec_stats.speculative_active = speculative;
     options.sampling.validate();
     const auto* json = options.json_constraint;
     const bool greedy = options.sampling.greedy() && !json;
@@ -622,7 +621,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 
     if (stats) {
-        if (sam_enabled) spec_stats.speculative_active = spec_stats.spec_proposed > 0;
+        spec_stats.finish_speculation(speculative, sam_enabled);
         *stats = spec_stats;
         stats->prompt_tokens = static_cast<int>(prompt_ids.size());
         stats->prefilled_tokens = prefilled;

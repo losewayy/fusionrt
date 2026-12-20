@@ -212,6 +212,11 @@ void test_vk_v3_speculation(VkContext& vk) {
     };
     GenerationOptions options;
     options.spec_ngram = 4;
+    GenerationStats short_stats;
+    target.generate_vulkan(vk, prompt, 2, &short_stats, false, 0, -1, options);
+    if (short_stats.speculative_active || short_stats.spec_proposed ||
+        short_stats.draft_fallback != DraftFallback::no_proposals)
+        throw std::runtime_error("Vulkan N-gram with no proposals must report the fallback");
     // One ordinary decode establishes the gate's AR cost before the first match.
     const auto anchor = prompt.size() + 2;
     const std::array<int32_t, 3> continuation{baseline[anchor],
@@ -225,10 +230,9 @@ void test_vk_v3_speculation(VkContext& vk) {
     const auto draft_stats = verify(options);
     if (draft_stats.draft_cached_tokens || draft_stats.draft_prefilled_tokens != static_cast<int>(prompt.size()))
         throw std::runtime_error("Vulkan cold draft prefill accounting mismatch");
-    GenerationStats short_stats;
     const auto pair = target.generate_vulkan(vk, prompt, 2, &short_stats, false, 0, -1, options);
     if (pair != target.generate_vulkan(vk, prompt, 2) || short_stats.spec_proposed ||
-        short_stats.draft_prefilled_tokens || short_stats.draft_prefill_ms)
+        short_stats.draft_fallback != DraftFallback::none || short_stats.draft_prefilled_tokens || short_stats.draft_prefill_ms)
         throw std::runtime_error("Vulkan draft should skip prefill without room for a proposal and bonus");
     if (draft_stats.spec_accepted >= draft_stats.spec_proposed)
         throw std::runtime_error("Draft fixture did not exercise recurrent rollback");

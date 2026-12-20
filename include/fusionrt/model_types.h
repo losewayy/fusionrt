@@ -234,7 +234,7 @@ inline void validate_token_ids(std::span<const int32_t> ids, size_t start, int v
     for (size_t i = 0; i < ids.size(); ++i) validate_token_id(ids[i], start + i, vocab_size);
 }
 
-enum class DraftFallback { none, context_limit, kv_capacity };
+enum class DraftFallback { none, context_limit, kv_capacity, no_proposals };
 
 // Existing small-M quantized decode kernels support up to eight rows.
 inline constexpr int kMaxFusedDecodeRows = 8;
@@ -262,6 +262,12 @@ struct GenerationStats {
     int draft_cached_tokens = 0, draft_prefilled_tokens = 0, draft_cutoff_position = 0;
     double draft_prefill_ms = 0.0;
     DraftFallback draft_fallback = DraftFallback::none;
+
+    void finish_speculation(bool enabled, bool ngram) {
+        speculative_active = enabled && (!ngram || spec_proposed > 0);
+        if (enabled && ngram && !spec_proposed) draft_fallback = DraftFallback::no_proposals;
+    }
+
     int diffusion_blocks = 0, diffusion_rounds = 0, diffusion_confident = 0, diffusion_fallbacks = 0;
     int diffusion_replay_rows = 0;
     double diffusion_preview_ms = 0.0, diffusion_sampling_ms = 0.0, diffusion_replay_ms = 0.0;

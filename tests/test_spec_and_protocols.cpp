@@ -1766,6 +1766,13 @@ void test_stage7a_speculative() {
             GenerationOptions options;
             options.spec_ngram = 4;
             GenerationStats stats;
+            // Two output tokens leave no room for a draft after the initial AR step.
+            for (int count : {1, 2}) {
+                target.generate_cuda(ctx, prompt, count, true, true, &stats, false, 0, -1, options);
+                if (stats.speculative_active || stats.spec_proposed ||
+                    stats.draft_fallback != (count == 1 ? DraftFallback::none : DraftFallback::no_proposals))
+                    throw std::runtime_error("CUDA N-gram eligibility and proposals must be reported separately");
+            }
             // Stream one token at a time so one AR measurement precedes the corpus match.
             options.on_token = [](int32_t) { return true; };
             const auto anchor = prompt.size() + 2;

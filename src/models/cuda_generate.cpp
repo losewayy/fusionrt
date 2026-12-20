@@ -1268,7 +1268,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->used_cuda_graph = used_cuda_graph;
         stats->cancelled = cancelled();
         stats->json_complete = json && grammar.complete();
-        stats->speculative_active = speculative && (!sam_enabled || spec_proposed > 0);
+        stats->finish_speculation(speculative, sam_enabled);
         stats->prefill_ms = prefill_ms;
         stats->decode_ms = decode_ms;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;
