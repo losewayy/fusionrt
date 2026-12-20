@@ -60,7 +60,8 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
 
 static Sampler::Distribution sampling_weights(const float* logits, int vocab_size,
                                                const std::vector<int32_t>& recent_tokens,
-                                               const SamplingParams& params, bool& draw_required) {
+                                               const SamplingParams& params, bool& draw_required,
+                                               std::span<const int32_t> row_ids = {}) {
     if (!logits || vocab_size <= 0) throw std::invalid_argument("Sampling requires logits");
     std::unordered_set<int32_t> repeats;
     if (params.repeat_penalty > 1.0f && params.repeat_last_n > 0) {
@@ -77,9 +78,12 @@ static Sampler::Distribution sampling_weights(const float* logits, int vocab_siz
         }
     }
     Sampler::Distribution candidates;
-    candidates.reserve(vocab_size);
-    for (int32_t id = 0; id < vocab_size; ++id) {
-        double score = logits[id];
+    const int rows = row_ids.empty() ? vocab_size : static_cast<int>(row_ids.size());
+    candidates.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        const int32_t id = row_ids.empty() ? row : row_ids[row];
+        if (id < 0 || id >= vocab_size) continue;
+        double score = logits[row];
         if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
         if (!seen.empty() && seen[id]) score -= params.presence_penalty;
         if (repeats.contains(id)) {
@@ -118,8 +122,21 @@ std::vector<int32_t> sample_independent_rows(CpuWorkers& workers, std::span<cons
 Sampler::Distribution Sampler::distribution(const float* logits, int vocab_size,
                                             const std::vector<int32_t>& recent_tokens,
                                             const SamplingParams& params) {
+    return distribution_for_rows(logits, vocab_size, {}, recent_tokens, {}, params);
+}
+
+Sampler::Distribution distribution_for_rows(const float* logits, int vocab, std::span<const int32_t> row_ids,
+                                          const std::vector<int32_t>& history, std::span<const int32_t> proposed,
+                                          const SamplingParams& params) {
+    // Apply the repeat window to the combined prefix, including this round's drafts.
+    std::vector<int32_t> merged;
+    if (!proposed.empty() && (params.repeat_penalty > 1 || params.presence_penalty != 0)) {
+        merged.reserve(history.size() + proposed.size());
+        merged.insert(merged.end(), history.begin(), history.end());
+        merged.insert(merged.end(), proposed.begin(), proposed.end());
+    }
     bool draw_required = false;
-    auto weights = sampling_weights(logits, vocab_size, recent_tokens, params, draw_required);
+    auto weights = sampling_weights(logits, vocab, merged.empty() ? history : merged, params, draw_required, row_ids);
     const double mass = std::accumulate(weights.begin(), weights.end(), 0.0,
         [](double sum, const auto& candidate) { return sum + candidate.first; });
     for (auto& candidate : weights) candidate.first /= mass;

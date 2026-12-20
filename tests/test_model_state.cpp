@@ -5,6 +5,7 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_session.h"
 #include "../src/models/cuda_weights.h"
+#include "../src/core/batch_sampling.h"
 #include "../src/core/unified_cost_planner.h"
 #include "../src/cuda/sequence/qsa_attention.h"
 
@@ -224,6 +225,36 @@ void test_wave3() {
         ir.nodes.back().inputs.pop_back();
         ir.nodes.front().weight_stage = 0;
         check(!prefix(), "Do not capture a prefix when the first layer streams");
+    }
+    {
+        // The draft head permutes target IDs and leaves a shortlist slot unused.
+        const float masked = -std::numeric_limits<float>::infinity();
+        const float full[] = {3, masked, 1, masked, 2};
+        const float draft[] = {2, 3, 1, 99};
+        const int32_t ids[] = {4, 0, 2, -1};
+        const int32_t proposed[] = {4};
+        SamplingParams p;
+        p.temperature = 1;
+        p.top_k = 0;
+        p.top_p = 1;
+        p.repeat_penalty = 2;
+        p.prompt_tokens = 1;
+        for (int window : {0, 1, 2, 3}) {
+            p.repeat_last_n = window;
+            for (float presence : {0.f, 0.5f}) {
+                p.presence_penalty = presence;
+                const auto expected = Sampler::distribution(full, 5, {0, 2, 4}, p);
+                check(distribution_for_rows(draft, 5, ids, {0, 2}, proposed, p) == expected &&
+                      distribution_for_rows(full, 5, {}, {0, 2}, proposed, p) == expected,
+                      "Draft penalties must use the combined history in target token space");
+            }
+        }
+        p.repeat_penalty = 1;
+        p.presence_penalty = 0;
+        p.top_k = 1;
+        const float tied[] = {3, 3, 1, 99};
+        check(distribution_for_rows(tied, 5, ids, {}, {}, p).front().second == 0,
+              "Break mapped draft ties by target ID and ignore unused slots");
     }
     const float logits[] = {3.0f, 2.0f, -4.0f};
     std::mt19937_64 rng(42);

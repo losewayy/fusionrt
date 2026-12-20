@@ -6,6 +6,7 @@
 #include "cuda_trunk_policy.h"
 #include "gdn_replay_records.h"
 #include "../cuda/sequence/flash_attention.h"
+#include "../core/batch_sampling.h"
 #include "../core/spec_cost.h"
 #include "fusionrt/sampler.h"
 
@@ -18,8 +19,6 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace fusionrt {
 
@@ -1238,7 +1237,6 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
                                      : mtp.output_rows(weights_.config().vocab_size);
     const auto& host_map = use_shortlist ? draft.shortlist_host : mtp.d2t_host;
     const int32_t* dev_map = (use_shortlist ? draft.shortlist_ids : mtp.d2t).ptr<int32_t>();
-    const bool has_map = !host_map.empty();
     Sampler::Distribution q;
     const bool repeat_gpu_ok = params.repeat_penalty <= 1.0f || params.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;
     if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && repeat_gpu_ok) {
@@ -1282,59 +1280,8 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
     } else {
         Tensor slice = dvocab == weights_.config().vocab_size ? work_.logits : work_.logits.slice_dim0(0, dvocab);
         auto host = ctx.download(slice);
-        if (!has_map) {
-            std::vector<int32_t> merged;
-            const auto* hist = &recent_tokens;
-            if (!extra_seen.empty()) {
-                merged = recent_tokens;
-                merged.insert(merged.end(), extra_seen.begin(), extra_seen.end());
-                hist = &merged;
-            }
-            q = Sampler::distribution(host.data<float>(), dvocab, *hist, params);
-        } else {
-            // Map draft logits to target IDs via d2t/shortlist on host for full-vocab fallback.
-            std::vector<float> scores(host.data<float>(), host.data<float>() + dvocab);
-            if (params.repeat_penalty != 1.0f || params.presence_penalty != 0.0f) {
-                std::unordered_map<int32_t, int> id_to_draft;
-                id_to_draft.reserve(static_cast<size_t>(dvocab));
-                for (int i = 0; i < dvocab; ++i) {
-                    const int32_t tid = host_map[static_cast<size_t>(i)];
-                    if (tid >= 0) id_to_draft[tid] = i;
-                }
-                auto apply_seen = [&](std::span<const int32_t> seq, bool repeat_win) {
-                    for (int32_t t : seq) {
-                        auto it = id_to_draft.find(t);
-                        if (it == id_to_draft.end()) continue;
-                        float& s = scores[static_cast<size_t>(it->second)];
-                        if (repeat_win && params.repeat_penalty != 1.0f)
-                            s = s > 0.f ? s / params.repeat_penalty : s * params.repeat_penalty;
-                        else if (!repeat_win && params.presence_penalty != 0.0f)
-                            s -= params.presence_penalty;
-                    }
-                };
-                if (params.presence_penalty != 0.0f) {
-                    const size_t p_off = std::min(recent_tokens.size(), params.prompt_tokens);
-                    std::unordered_set<int32_t> uniq(recent_tokens.begin() + p_off, recent_tokens.end());
-                    uniq.insert(extra_seen.begin(), extra_seen.end());
-                    std::vector<int32_t> uv(uniq.begin(), uniq.end());
-                    apply_seen(uv, false);
-                }
-                if (params.repeat_penalty != 1.0f) {
-                    const size_t n_rec = recent_tokens.size();
-                    const size_t win = static_cast<size_t>(std::max(0, params.repeat_last_n));
-                    const size_t start = n_rec > win ? n_rec - win : 0;
-                    std::unordered_set<int32_t> uniq(recent_tokens.begin() + start, recent_tokens.end());
-                    uniq.insert(extra_seen.begin(), extra_seen.end());
-                    std::vector<int32_t> uv(uniq.begin(), uniq.end());
-                    apply_seen(uv, true);
-                }
-            }
-            SamplingParams no_pen = params;
-            no_pen.repeat_penalty = 1.0f;
-            no_pen.presence_penalty = 0.0f;
-            q = Sampler::distribution(scores.data(), dvocab, {}, no_pen);
-            for (auto& [prob, id] : q) id = host_map[static_cast<size_t>(id)];
-        }
+        q = distribution_for_rows(host.data<float>(), weights_.config().vocab_size, host_map,
+                               recent_tokens, extra_seen, params);
     }
     const float confidence = q.empty() ? 0.0f : static_cast<float>(q.front().first);
     const int32_t proposal = Sampler::draw(q, rng);
