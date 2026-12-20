@@ -1956,7 +1956,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                 prefixed += seg;
                 seg = prefixed;
             }
-            for (const auto chunk : pretokenize_bpe(seg, pattern)) {
+            const auto encode_chunk = [&](std::string_view chunk) {
                 std::vector<std::string> syms;
                 syms.reserve(chunk.size());
                 for (unsigned char c : chunk) syms.push_back(b2u[c]);
@@ -1966,10 +1966,33 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                     for (const auto& symbol : syms) whole += symbol;
                     if (const auto it = token_to_id_.find(whole); it != token_to_id_.end()) {
                         ids.push_back(it->second);
-                        continue;
+                        return;
                     }
                 }
                 bpe_encode_symbols(std::move(syms));
+            };
+            // The complete pretokenized bytes determine the merge result.
+            // Views live only for this segment. Keep offsets across ids reallocations.
+            struct Piece {
+                std::string_view bytes;
+                size_t first, count;
+            };
+            const auto chunks = pretokenize_bpe(seg, pattern);
+            // Bound the lookup table by the segment's own byte size.
+            std::vector<Piece> recent(std::min(chunks.size(), seg.size() / sizeof(Piece)));
+            for (const auto chunk : chunks) {
+                if (recent.empty()) {
+                    encode_chunk(chunk);
+                    continue;
+                }
+                auto& piece = recent[std::hash<std::string_view>{}(chunk) % recent.size()];
+                if (piece.bytes == chunk) {
+                    for (size_t i = 0; i < piece.count; ++i) ids.push_back(ids[piece.first + i]);
+                } else {
+                    const auto first = ids.size();
+                    encode_chunk(chunk);
+                    piece = {chunk, first, ids.size() - first};
+                }
             }
         } else if (hf_pipeline_.enabled) {
             const auto& replacement = hf_pipeline_.space_replacement;

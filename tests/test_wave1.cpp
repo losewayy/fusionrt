@@ -113,6 +113,19 @@ void test_hf_qwen_tokenizer() {
                 "BPE must rescore adjacent pairs and discard stale overlapping merges");
     }
     {
+        auto regex = byte_level;
+        regex["use_regex"] = true;
+        const auto bpe = fixture.load(hf_fixture({"a", "b", "aa", "ab", "!", "1", "2"},
+            {"a a", "a b"}, regex));
+        std::string input;
+        std::vector<int32_t> expected;
+        for (int i = 0; i < 160; ++i) {
+            input += "aab!ab12";
+            expected.insert(expected.end(), {2, 1, 4, 3, 5, 6});
+        }
+        require(bpe.encode(input, false) == expected, "Repeated BPE chunks changed multi-token merges");
+    }
+    {
         // Raw markers split the input before NFC, even inside a longer normalized token.
         auto chat = hf_fixture({"x", "<t>", "<turn>", "x<t>", "\xc3\xa9", "\xc3\xb3"}, {}, byte_level,
             JsonArray{added_token(1, "<t>", true), added_token(2, "<turn>", true),
