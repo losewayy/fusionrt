@@ -67,7 +67,7 @@ Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler
 | 要确认的行为 | 查看位置 |
 |---|---|
 | 能否同时推进多个请求 | `scheduler_slots` 是调度槽数，大于 1 时 `continuous_batching` 为真。CUDA 开启投机解码、块扩散或 MoE 路由追踪时，服务串行调度。 |
-| 哪些请求一起解码了 | `fused_decode_enabled` 表示服务已注册融合解码路径。多槽请求日志中的 `fused_decode_steps` 大于 0 才能确认该请求参与过融合。只有一个请求就绪、带图输入或模型含 GDN 层时，都可能为 0。 |
+| 哪些请求一起解码了 | `fused_decode_enabled` 表示已加载模型支持融合且服务已启用该路径。懒加载前为假。查看响应的 `fusionrt_diagnostics.fused_decode_steps` 或 `/v1/telemetry` 已完成请求的同名字段，大于 0 表示该请求参与过融合。只有一个请求就绪、带图输入或模型含 GDN 层时，都可能为 0。 |
 | 重试时复用了多少 | 对照每次的 `cached_tokens` 和 `prefilled_tokens`。CUDA 在同级缓存槽都已有历史时，优先复用覆盖当前提示的空闲槽，避免重试挤掉其他会话。非 MTP 路径若能从检查点恢复完整提示的末尾 logits，会优先采用该结果，跳过从较短前缀开始的重算。普通注意力模型每槽仅为最近的提示保留一行 logits，存储不足时仍可重算最后一个词元。 |
 
 CUDA 多槽共用一个 KV 池。`--max-seq` 限制每条会话的长度，`--kv-vram-mb` 限制整个池的显存用量。预算自动且权重全部驻留时，引擎可用放置权重后剩余的显存增加池容量，最多为每槽容纳一条完整上下文。启动日志的 `pool_budget_bytes` 是上限，实际按需分配。用 `/health` 的 `kv_vram_budget_bytes` 和 `kv_reserved_bytes` 分别查看当前池的预算与已分配量。预算为零表示没有单独设限或模型尚未加载。

@@ -227,6 +227,7 @@ struct Completion {
         stats.used_cuda_graph |= next.used_cuda_graph;
         stats.spec_proposed += next.spec_proposed;
         stats.spec_accepted += next.spec_accepted;
+        stats.fused_decode_steps += next.fused_decode_steps;
         stats.speculative_active |= next.speculative_active;
         if (stats.draft_fallback == DraftFallback::no_proposals && stats.spec_proposed)
             stats.draft_fallback = DraftFallback::none;
@@ -281,6 +282,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
         data["aborted_reason"] = result.aborted_reason;
     }
     data["cuda_graph"] = stats.used_cuda_graph;
+    data["fused_decode_steps"] = stats.fused_decode_steps;
     if (stats.diffusion_blocks > 0) data["diffusion_rounds"] = stats.diffusion_rounds;
     if (speculation.draft && !image) {
         data["draft_cached_tokens"] = stats.draft_cached_tokens;
@@ -723,7 +725,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         health["speculative_mode"] = speculation.mode();
         health["continuous_batching"] = backend.slots > 1;
         health["scheduler_slots"] = backend.slots;
-        health["fused_decode_enabled"] = static_cast<bool>(backend.decode_round);
+        health.try_emplace("fused_decode_enabled", static_cast<bool>(backend.decode_round));
         health["lifecycle"] = backend.lifecycle_state ? lifecycle_state_name(backend.lifecycle_state()) : "ready";
         std::lock_guard lock(health_mutex);
         snapshot = std::move(health);
@@ -1205,6 +1207,8 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         auto health = http::health_body(model_name, model.config(), model.num_slots(), active_tokens, mem);
         health["loaded"] = loaded;
         health["sleeping"] = loaded && model.cuda_is_sleeping();
+        // Lazy startup registers a callback before the executor can check the architecture.
+        health["fused_decode_enabled"] = loaded && backend.decode_round && model.can_serve_cuda_decode_batch();
         if (loaded) health["graph_enabled"] = graph.value_or(model.recommended_cuda_graph());
         health["kv_dtype_requested"] = ctx.requested_kv_dtype() ? dtype_name(*ctx.requested_kv_dtype()) : "auto";
         health["kv_dtype"] = dtype_name(loaded ? model.cuda_kv_dtype() : ctx.kv_dtype());

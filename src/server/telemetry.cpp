@@ -201,6 +201,7 @@ JsonObject Telemetry::Row::json(Time now) const {
         out["spec_accepted"] = s.spec_accepted;
         append_draft_window(out, s);
         out["cuda_graph"] = graph;
+        out["fused_decode_steps"] = s.fused_decode_steps;
         if (s.total_expert_routes) {
             out["total_expert_routes"] = s.total_expert_routes;
             out["vram_hit_routes"] = s.vram_hit_routes;

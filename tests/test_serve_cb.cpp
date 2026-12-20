@@ -281,6 +281,7 @@ void test_telemetry() {
     stats.generated_tokens = 2;
     stats.decode_ms = 10;
     stats.decode_tok_per_s = 100;
+    stats.fused_decode_steps = 1;
     stats.prefill_ms = 20;
     stats.prefill_tok_per_s = 2500;
     turn->result(stats, 1);
@@ -290,6 +291,7 @@ void test_telemetry() {
     check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
           ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 9 &&
           !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
+    check(ended.at("fused_decode_steps").as_int() == 1, "History must report the actual number of fused steps");
     check(ended.at("draft_window_tokens").as_int() == 50 &&
           ended.at("draft_window_expected_tokens").as_int() == 120,
           "Draft coverage must remain independent of the target prefix hit");
@@ -767,6 +769,7 @@ void test_thinking_and_prefix_anchor() {
               "/v1/telemetry exposes effective per-request sampling and source");
         const auto off_json = JsonValue::parse(chat_off.substr(chat_off.find("\r\n\r\n") + 4)).as_object();
         const auto& diag = off_json.at("fusionrt_diagnostics").as_object();
+        check(diag.at("fused_decode_steps").as_int() == 0, "Scalar decode must report zero fused steps");
         check(diag.contains("cuda_graph") && !std::get<bool>(diag.at("cuda_graph").val),
               "Eager requests must report graph use independently of speculation");
         check(diag.contains("sampling") && diag.contains("template") &&
