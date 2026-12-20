@@ -1,4 +1,4 @@
-#include "fusionrt/json.h"
+#include "json_format.h"
 #include <charconv>
 #include <cctype>
 #include <cmath>
@@ -213,7 +213,22 @@ void escape_json_str(std::ostringstream& os, const std::string& s) {
     os << '"';
 }
 
-void dump_impl(std::ostringstream& os, const JsonValue& v, int indent, int depth) {
+void dump_impl(std::ostringstream& os, const JsonValue& v, const JsonFormat& fmt, size_t depth) {
+    const auto room = [&] {
+        const auto used = os.view().size();
+        if (used > fmt.max_bytes) throw std::length_error("JSON output limit exceeded");
+        return fmt.max_bytes - used;
+    };
+    const auto separator = [&](std::string_view text) {
+        if (text.size() > room()) throw std::length_error("JSON separator exceeds output limit");
+        os << text;
+    };
+    const auto newline = [&](size_t level) {
+        if (!fmt.indent) return;
+        os << '\n';
+        if (level && *fmt.indent > room() / level) throw std::length_error("JSON indent exceeds output limit");
+        os << std::string(level * *fmt.indent, ' ');
+    };
     if (v.is_null()) { os << "null"; return; }
     if (v.is_bool()) { os << (std::get<bool>(v.val) ? "true" : "false"); return; }
     if (v.is_int()) { os << std::get<int64_t>(v.val); return; }
@@ -232,11 +247,11 @@ void dump_impl(std::ostringstream& os, const JsonValue& v, int indent, int depth
         if (arr.empty()) { os << "[]"; return; }
         os << '[';
         for (size_t i = 0; i < arr.size(); ++i) {
-            if (i > 0) os << ',';
-            if (indent > 0) os << '\n' << std::string((depth + 1) * indent, ' ');
-            dump_impl(os, arr[i], indent, depth + 1);
+            if (i > 0) separator(fmt.item_separator);
+            newline(depth + 1);
+            dump_impl(os, arr[i], fmt, depth + 1);
         }
-        if (indent > 0) os << '\n' << std::string(depth * indent, ' ');
+        newline(depth);
         os << ']';
         return;
     }
@@ -246,13 +261,13 @@ void dump_impl(std::ostringstream& os, const JsonValue& v, int indent, int depth
         os << '{';
         size_t i = 0;
         for (const auto& [k, val] : obj) {
-            if (i++ > 0) os << ',';
-            if (indent > 0) os << '\n' << std::string((depth + 1) * indent, ' ');
+            if (i++ > 0) separator(fmt.item_separator);
+            newline(depth + 1);
             escape_json_str(os, k);
-            os << (indent > 0 ? ": " : ":");
-            dump_impl(os, val, indent, depth + 1);
+            separator(fmt.key_separator);
+            dump_impl(os, val, fmt, depth + 1);
         }
-        if (indent > 0) os << '\n' << std::string(depth * indent, ' ');
+        newline(depth);
         os << '}';
     }
 }
@@ -265,8 +280,14 @@ JsonValue JsonValue::parse(const std::string& text) {
 }
 
 std::string JsonValue::dump(int indent) const {
+    if (indent > 0) return format_json(*this, {static_cast<size_t>(indent), ",", ": "});
+    return format_json(*this, {std::nullopt, ",", ":"});
+}
+
+std::string format_json(const JsonValue& value, const JsonFormat& format) {
     std::ostringstream os;
-    dump_impl(os, *this, indent, 0);
+    dump_impl(os, value, format, 0);
+    if (os.view().size() > format.max_bytes) throw std::length_error("JSON output limit exceeded");
     return os.str();
 }
 

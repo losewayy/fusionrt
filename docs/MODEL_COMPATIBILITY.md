@@ -93,10 +93,11 @@ To avoid overstating coverage, the table below records what was actually tested 
 
 ## Jinja2 Chat Template Parity vs Official Hugging Face
 
-FusionRT's sandboxed C++20 Jinja2 engine ([jinja_template.cpp](../src/server/jinja_template.cpp)) was cross-checked directly against `transformers.utils.chat_template_utils.render_jinja_template` on multi-turn conversations containing system prompts, tool definitions, assistant reasoning, tool calls, and tool responses using the embedded templates extracted from 7 local checkpoints:
+The [Jinja evaluator](../src/server/jinja_template.cpp) uses the [Transformers chat template](https://github.com/huggingface/transformers/blob/main/src/transformers/utils/chat_template_utils.py) default JSON spacing for tool definitions and arguments. Templates can request compact output with `tojson(separators=(',', ':'))`. HTTP serialization keeps its own formatting.
 
-- `gemma-4-E2B` (18.6 KB template with macros): exact byte-for-byte match.
-- `Qwen3-0.6B`, `Qwen3.5-2B`, `Qwen3.8-27B`, `Qwen3VL-4B`, `Clover-35B`, `Qwen4-35B`: structurally identical (every special token, role boundary, `<think>`, `<tools>`, `<tool_call>`, `<tool_response>` matches byte-for-byte; only `|tojson` compact vs spaced JSON key ordering differs).
+A multi-turn fixture with a system message, a tool schema, Chinese arguments and a tool result matched Transformers byte for byte on seven embedded GGUF templates (Qwen3-0.6B, Qwen3.5-2B, Qwen3VL-4B, Qwen4-35B, Qwen3.8-27B, Gemma-4-E2B and Clover-35B). The comparison used the same sorted object keys on both sides. FusionRT stores objects in key order, so different input key ordering in Python can still change prompt bytes.
+
+Use `--chat-template jinja` to run the embedded template explicitly. Auto selection can choose a native formatter. The comparison covers the Jinja evaluator only.
 
 ---
 

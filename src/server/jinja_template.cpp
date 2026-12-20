@@ -1,4 +1,5 @@
 #include "jinja_template.h"
+#include "../core/json_format.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1260,11 +1261,29 @@ private:
             return Value::from_json(JsonValue(int64_t{0}));
         }
         if (name == "tojson") {
-            int indent = 0;
-            if (!args.pos.empty() && args.pos[0].is_int()) indent = static_cast<int>(args.pos[0].json.as_int());
-            else if (auto it = args.kw.find("indent"); it != args.kw.end() && it->second.is_int())
-                indent = static_cast<int>(it->second.json.as_int());
-            return Value::from_json(JsonValue(v.to_json_copy().dump(indent)));
+            // Transformers uses Python json.dumps defaults. Its first positional
+            // argument after the value is ensure_ascii, followed by indent and separators.
+            const auto arg = [&](const char* key, size_t pos) -> const JsonValue* {
+                if (auto it = args.kw.find(key); it != args.kw.end()) return &it->second.json;
+                return args.pos.size() > pos ? &args.pos[pos].json : nullptr;
+            };
+            JsonFormat fmt{std::nullopt, ", ", ": ", kMaxOutputBytes};
+            if (const auto* indent = arg("indent", 1); indent && indent->is_int()) {
+                fmt.indent = static_cast<size_t>(std::max<int64_t>(0, indent->as_int()));
+                fmt.item_separator = ",";
+            }
+            if (const auto* sep = arg("separators", 2); sep && !sep->is_null()) {
+                if (!sep->is_array() || sep->as_array().size() != 2 ||
+                    !sep->as_array()[0].is_string() || !sep->as_array()[1].is_string())
+                    throw JinjaError("tojson separators must be a pair of strings");
+                fmt.item_separator = sep->as_array()[0].as_string();
+                fmt.key_separator = sep->as_array()[1].as_string();
+            }
+            try {
+                return Value::from_json(JsonValue(format_json(v.to_json_copy(), fmt)));
+            } catch (const std::length_error& e) {
+                throw JinjaError(e.what());
+            }
         }
         if (name == "items" || name == "dictsort") {
             if (!v.is_object()) return Value::from_json(JsonValue(JsonArray{}));

@@ -1285,8 +1285,24 @@ declaration:{{ t.function.name }}{{ fmt_val(t.function.parameters) }}
                 {"clear_thinking", true},
             };
             const auto out = render_jinja_template(ds_glm_tmpl, ctx);
-            check(out == "[user:u1]a1[user:u2]<think>new</think>a2[CALL:fn={\"k\":1}]",
+            check(out == "[user:u1]a1[user:u2]<think>new</think>a2[CALL:fn={\"k\": 1}]",
                   "DeepSeek/GLM Jinja template strips old reasoning, keeps post-last-user reasoning, and handles generation+tojson");
+        }
+
+        {
+            const JsonObject ctx{{"args", JsonObject{{"cities", JsonArray{"深圳", "a,b:c"}}, {"ok", true}}}};
+            const auto compact = R"({"cities":["深圳","a,b:c"],"ok":true})";
+            check(render_jinja_template("{{ args | tojson }}", ctx) == R"({"cities": ["深圳", "a,b:c"], "ok": true})",
+                  "HF default JSON separators must preserve Unicode and punctuation inside values");
+            check(render_jinja_template("{{ args | tojson(separators=(',', ':')) }}", ctx) == compact &&
+                  ctx.at("args").dump(0) == compact, "Explicit compact template and HTTP JSON");
+            check(render_jinja_template("{{ args | tojson(false, 2) }}", ctx) == ctx.at("args").dump(2) &&
+                  render_jinja_template("{{ [1, 2] | tojson(indent=0) }}", ctx) == "[\n1,\n2\n]",
+                  "Jinja JSON indentation must distinguish zero from unspecified");
+            bool rejected = false;
+            try { (void)render_jinja_template("{{ args | tojson(indent=2147483647) }}", ctx); }
+            catch (const JinjaError&) { rejected = true; }
+            check(rejected, "Template JSON indentation must respect the output budget");
         }
 
         // 3f. Llama3/Mistral/Phi Jinja features: strftime_now, slice messages[1:], selectattr/rejectattr/map/join,
