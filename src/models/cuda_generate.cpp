@@ -1170,7 +1170,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 executor_->commit_mtp_rows(ctx, *verify, std::span(input).first(pos - start),
                                           start, pending_mtp_kv_written, use_fused);
             }
-            if (provider && running && kept > start) {
+            // A reusable target saves the final verified prefix even after EOS or a
+            // length stop. Keep the draft at the same frontier for the next turn.
+            if (provider && (running || reuse) && kept > start) {
                 provider->commit(ctx, start, kept - start,
                                  std::span<const int32_t>(input).first(static_cast<size_t>(kept - start)));
             }
