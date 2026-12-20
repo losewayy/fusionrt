@@ -313,7 +313,7 @@ void test_decode_logits(CudaContext& ctx, DType dtype) {
     }
 }
 
-void test_served_batch(CudaContext& ctx, DType dtype, int width) {
+void test_served_batch(CudaContext& ctx, DType dtype, int width, bool mixed = false) {
     auto rewind = ctx.weight_arena().scoped_rewind();
     const auto cfg = decode_config(dtype);
     FusionModel model(cfg);
@@ -330,12 +330,21 @@ void test_served_batch(CudaContext& ctx, DType dtype, int width) {
         auto& prompt = prompts[row];
         prompt.resize(lengths[row % lengths.size()]);
         for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * (3 + row) + 11 * row) % cfg.vocab_size;
-        expected[row] = model.generate_cuda(ctx, prompt, steps, true, false);
+        GenerationOptions options;
+        if (mixed && row != 0) {
+            auto& sampling = options.sampling;
+            sampling.temperature = 0.7f;
+            sampling.top_k = row == 1 ? 20 : 0;
+            sampling.repeat_penalty = row == 1 ? 1.0f : 1.1f;
+            sampling.presence_penalty = 0.5f;
+            sampling.prompt_tokens = prompt.size();
+            sampling.seed = 42 + row;
+        }
+        expected[row] = model.generate_cuda(ctx, prompt, steps, true, false, nullptr, false, 0, -1, options);
         followups[row] = expected[row];
         followups[row].push_back((row + 59) % cfg.vocab_size);
         cold[row] = model.generate_cuda(ctx, followups[row], 2, true, false);
         outputs[row] = prompt;
-        GenerationOptions options;
         options.reuse_prefix = true;
         options.on_token = [&, row](int32_t token) {
             outputs[row].push_back(token);
@@ -444,6 +453,7 @@ int main() {
             test_decode_logits(ctx, dtype);
         test_sam_verify_decode_math(ctx);
         for (int width = 2; width <= 8; ++width) test_served_batch(ctx, DType::Q4_A, width);
+        test_served_batch(ctx, DType::Q4_A, 4, true);
         std::cout << "[PASS] Fused CUDA decode through serving (M=2..8), exact component logits, "
                      "SAM rollback, paged append/CoW and prefill/attention parity\n";
         return 0;

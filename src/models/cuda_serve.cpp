@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "../core/cpu_moe.h"
 #include "cuda_presence_mask.h"
 #include "cuda_prefill_progress.h"
 #include "multimodal_positions.h"
@@ -364,6 +365,8 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(greedy_ids.data(), ids.ptr(), greedy_count * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, ctx.stream()));
         }
+        std::array<int, kMaxFusedDecodeRows> cpu_rows{};
+        int cpu_count = 0;
         int max_batch_k = 0;
         for (int i = 0; i < count; ++i) {
             auto& turn = *turns[i];
@@ -371,6 +374,8 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             if (turn.gpu_topk()) {
                 topk_k[i] = std::min(cfg_.vocab_size, turn.options.sampling.top_k);
                 max_batch_k = std::max(max_batch_k, topk_k[i]);
+            } else if (!turn.json_active()) {
+                cpu_rows[cpu_count++] = i;
             }
         }
         if (max_batch_k > 0) {
@@ -393,15 +398,34 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             }
         }
         ctx.synchronize();
+        // Each turn owns its history and RNG. Keep CUDA calls and grammar probes
+        // on the serving thread, and only parallelize independent host samplers.
+        if (cpu_count > 1) {
+            std::array<HostTensor, kMaxFusedDecodeRows> host;
+            for (int j = 0; j < cpu_count; ++j)
+                host[j] = ctx.download(logits.slice_dim0(cpu_rows[j], 1));
+            ctx.cpu_workers().run(cpu_count, [&](int64_t begin, int64_t end) {
+                for (auto j = begin; j < end; ++j) {
+                    auto& turn = *turns[cpu_rows[j]];
+                    try {
+                        turn.fused_token = turn.sample_cpu(host[j].data<float>(), cfg_.vocab_size);
+                    } catch (...) {
+                        turn.fused_error = std::current_exception();
+                    }
+                }
+            });
+        }
         const double forward_ms = elapsed_ms(start);
         for (int i = 0, next = 0; i < count; ++i) {
             auto& turn = *turns[i];
+            if (turn.fused_error) continue;
             const auto sample = Clock::now();
             try {
                 const auto row = logits.slice_dim0(i, 1);
                 const int32_t greedy_tok = turn.greedy() ? greedy_ids[next++] : -1;
                 int32_t token = -1;
-                if (turn.should_force_think_close()) token = turn.options.think_close_id;
+                if (turn.fused_token) token = *turn.fused_token;
+                else if (turn.should_force_think_close()) token = turn.options.think_close_id;
                 else if (turn.greedy()) token = greedy_tok;
                 else if (topk_k[i] > 0) {
                     token = Sampler::sample_topk({topk_scores[i].data(), static_cast<size_t>(topk_k[i])},
