@@ -1151,7 +1151,7 @@ size_t previous_utf8(std::string_view text, size_t end) {
     return read_utf8(text, start).size == end - start ? start : end - 1;
 }
 
-enum class BpePattern { gpt2, qwen, qwen_with_marks, llama, smollm, deepseek, tekken, none };
+enum class BpePattern { gpt2, qwen, qwen_with_marks, llama, smollm, deepseek, tekken, o200k, none };
 
 const JsonValue& field(const JsonObject& obj, const char* key) {
     static const JsonValue missing;
@@ -1311,11 +1311,12 @@ std::vector<std::string_view> pretokenize_bpe(std::string_view text, BpePattern 
     chars.push_back({0, text.size(), Category::other});
     const size_t n = chars.size() - 1;
     const bool deepseek = pattern == BpePattern::deepseek;
-    const bool tekken = pattern == BpePattern::tekken;
+    const bool o200k = pattern == BpePattern::o200k;
+    const bool tekken = o200k || pattern == BpePattern::tekken;
     const bool gpt2 = pattern == BpePattern::gpt2 || pattern == BpePattern::smollm;
     const bool smollm = pattern == BpePattern::smollm;
     const bool marks = pattern == BpePattern::qwen_with_marks || deepseek || tekken;
-    const size_t digit_width = (pattern == BpePattern::llama || deepseek) ? 3 :
+    const size_t digit_width = (pattern == BpePattern::llama || deepseek || o200k) ? 3 :
                                pattern == BpePattern::gpt2 ? n : 1;
     const auto is_letter = [&](size_t i) {
         return letter(chars[i].category) || (marks && chars[i].category == Category::mark);
@@ -1347,25 +1348,27 @@ std::vector<std::string_view> pretokenize_bpe(std::string_view text, BpePattern 
         while (lower(end)) ++end;
         return end;
     };
+    const auto contraction_end = [&](size_t i) {
+        if (chars[i].cp != '\'') return i;
+        for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
+            if (suffix.size() >= n - i) continue;
+            size_t j = 0;
+            for (; j < suffix.size(); ++j) {
+                auto c = chars[i + j + 1].cp;
+                if (!gpt2 && c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (c != static_cast<unsigned char>(suffix[j])) break;
+            }
+            if (j == suffix.size()) {
+                return i + j + 1;
+            }
+        }
+        return i;
+    };
     std::vector<std::string_view> chunks;
     for (size_t i = 0; i < n;) {
         const size_t start = i;
         const auto cp = chars[i].cp;
-        if (cp == '\'' && !deepseek && !tekken) {
-            for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
-                if (suffix.size() >= n - i) continue;
-                size_t j = 0;
-                for (; j < suffix.size(); ++j) {
-                    auto c = chars[i + j + 1].cp;
-                    if (!gpt2 && c >= 'A' && c <= 'Z') c += 'a' - 'A';
-                    if (c != static_cast<unsigned char>(suffix[j])) break;
-                }
-                if (j == suffix.size()) {
-                    i += j + 1;
-                    break;
-                }
-            }
-        }
+        if (!deepseek && !tekken) i = contraction_end(i);
         if (i == start) {
             const bool prefix = gpt2 ? cp == ' ' :
                 !is_newline(i) && !letter(chars[i].category) &&
@@ -1381,7 +1384,10 @@ std::vector<std::string_view> pretokenize_bpe(std::string_view text, BpePattern 
             } else if (is_letter(i) || (prefix && is_letter(i + 1) && !is_cjk(i + 1) &&
                                        !(deepseek && is_number(i)))) {
                 if (!is_letter(i)) ++i;
-                if (tekken) i = match_tekken_letters(i);
+                if (tekken) {
+                    i = match_tekken_letters(i);
+                    if (o200k) i = contraction_end(i);
+                }
                 else do { ++i; } while (is_letter(i) && !is_cjk(i));
             } else if (is_number(i) || (pattern == BpePattern::gpt2 && cp == ' ' && is_number(i + 1))) {
                 if (!is_number(i)) ++i;
@@ -1753,7 +1759,10 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
             const bool qwen_marks = has_regex(R"([\p{L}\p{M}])");
             if (has_regex(R"(\p{N}{1,3})") && splits.size() > 1 &&
                 (has_regex(R"(\u4e00)") || has_regex("\xE4\xB8\x80"))) loaded.pretokenizer_ = "deepseek-v3";
-            else if (has_regex(R"(\p{Lu})") && has_regex(R"(\p{Ll})")) loaded.pretokenizer_ = "tekken";
+            else if (has_regex(R"(\p{Lu})") && has_regex(R"(\p{Ll})")) {
+                // o200k attaches contractions to case-sensitive words and groups digits in threes.
+                loaded.pretokenizer_ = has_regex(R"(\p{N}{1,3})") && has_regex("(?i:'s") ? "o200k" : "tekken";
+            }
             else if ((digits && byte_regex) || has_regex(R"( ?\p{L}+)")) loaded.pretokenizer_ = "smollm";
             else if (qwen4) loaded.pretokenizer_ = "qwen4";
             else if (qwen35 || (qwen_marks && loaded.chat_template_.find("'<think>\\n'") != std::string::npos))
@@ -1947,6 +1956,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                                   pretokenizer_ == "qwen-marks") ? BpePattern::qwen_with_marks :
                                  pretokenizer_ == "smollm" ? BpePattern::smollm :
                                  pretokenizer_ == "deepseek-v3" ? BpePattern::deepseek :
+                                 pretokenizer_ == "o200k" ? BpePattern::o200k :
                                  pretokenizer_ == "tekken" ? BpePattern::tekken :
                                  pretokenizer_ == "raw-byte" ? BpePattern::none :
                                  pretokenizer_ == "qwen2" ? BpePattern::qwen : BpePattern::gpt2;
@@ -2198,6 +2208,12 @@ bool BpeTokenizer::is_end_of_generation(int32_t id) const {
     return id >= 0 && (id == eos_id_ || std::find(end_ids_.begin(), end_ids_.end(), id) != end_ids_.end());
 }
 
+bool BpeTokenizer::recipient_template() const {
+    return chat_template_.find("<|start|>assistant to=") != std::string::npos &&
+           chat_template_.find("<|eot|>") != std::string::npos &&
+           chat_template_.find("<|eom|>") != std::string::npos;
+}
+
 ChatFormat BpeTokenizer::chat_format() const {
     if (chat_format_override_) return *chat_format_override_;
     const bool has_tmpl = !chat_template_.empty();
@@ -2211,7 +2227,7 @@ ChatFormat BpeTokenizer::chat_format() const {
         if ((pretokenizer_ == "gemma4" || tmpl_has("<|turn>")) && has_tok("<|turn>") && has_tok("<turn|>"))
             return ChatFormat::turn;
         // Recipient-addressed templates share Harmony's start/message tokens but not its channels.
-        if (tmpl_has("<|start|>assistant to=") && tmpl_has("<|eot|>") && tmpl_has("<|eom|>"))
+        if (recipient_template())
             return ChatFormat::jinja;
         if (tmpl_has("<|start|>") && tmpl_has("<|message|>")) return ChatFormat::harmony;
         if (tmpl_has("[gMASK]") && tmpl_has("<|user|>")) return ChatFormat::glm;

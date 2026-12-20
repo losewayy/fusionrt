@@ -319,6 +319,14 @@ void test_hf_tokenizer_pipelines() {
     const auto nemo = fixture.load(tekken);
     require(ids_are(nemo, "CamelCase", {"Camel", "Case"}) && nemo.chat_template_kind() == ChatTemplateKind::generic,
             "Mistral Tekken case boundaries must not be treated as Qwen4");
+
+    auto o200k = hf_fixture({"User", "User'S", "123", "4", "1234"}, {},
+        JsonObject{{"type", "Sequence"}, {"pretokenizers", JsonArray{
+            regex_split(R"([\p{Lu}]*[\p{Ll}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3})"),
+            byte_level}}});
+    std::get<JsonObject>(o200k.at("model").val)["ignore_merges"] = true;
+    require(ids_are(fixture.load(o200k), "User'S1234", {"User'S", "123", "4"}),
+            "o200k joins contractions and splits numbers into groups of three");
 }
 
 void test_http_response_pipe_budget() {

@@ -100,6 +100,7 @@ public:
                gpt2_byte_bpe_ == other.gpt2_byte_bpe_ && sentencepiece_ == other.sentencepiece_;
     }
     const ModelSamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
+    bool recipient_template() const;
     ChatFormat chat_format() const;
     ChatTemplateKind chat_template_kind() const;
     ChatTemplateSource chat_template_source() const { return chat_template_source_; }

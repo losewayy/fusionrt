@@ -89,6 +89,20 @@ inline const char* tool_syntax_name(ToolSyntax s) {
     return "tagged_json";
 }
 
+// Inspect decoded tokens before UTF-8 buffering, stop matching or removal of special tokens.
+// The template prefills the first assistant role. Only a complete public header opens output.
+class RecipientFilter {
+public:
+    explicit RecipientFilter(bool enabled) : state_(enabled ? State::header : State::plain) {}
+    bool visible(std::string_view piece);
+    bool in_self() const { return state_ == State::self; }
+
+private:
+    enum class State { plain, header, self, hidden, visible };
+    State state_;
+    std::string header_;
+};
+
 struct AgentPrompt {
     std::string text;
     std::string call_prefix;

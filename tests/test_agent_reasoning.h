@@ -461,6 +461,18 @@ inline void test_native_reasoning() {
             "{{ '<|start|>assistant to=self<|message|><|eom|><|eot|>' }}", {});
         check(recipient_tok.chat_format() == ChatFormat::jinja,
               "Recipient-addressed templates keep embedded Jinja instead of Harmony");
+        RecipientFilter recipients(recipient_tok.recipient_template());
+        std::string visible;
+        for (const auto piece : {" to", "=self", "<|message|>", "private", "<|start|>", "assistant to=user",
+                                 "<|message|>", "still private", "<|eom|>", "<|start|>", "assistant to=unknown",
+                                 "<|message|>", "discard", "<|eom|>", "<|start|>", "assistant", " to=commentary",
+                                 "<|message|>", "progress", "<|eom|>", "<|start|>", "assistant", " to", "=user",
+                                 "<|message|>", "Paris", "<|eot|>", "discard"})
+            if (recipients.visible(piece)) visible += piece;
+        check(visible == "progressParis", "Only complete public recipient messages reach the output");
+        RecipientFilter direct(true);
+        check(!direct.visible(" to=user") && !direct.visible("<|message|>") && direct.visible("ok") &&
+              RecipientFilter(false).visible("raw"), "Direct answer and raw text remain visible");
         const auto har_tok = make_tok("gptoss", "", "", {"<|start|>", "<|message|>", "<|channel|>", "<|end|>", "<|return|>"});
         check(har_tok.chat_format() == ChatFormat::harmony &&
               reasoning_capabilities(har_tok).at("efforts").dump(0) == R"(["low","medium","high"])",

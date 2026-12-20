@@ -286,6 +286,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
                        const agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
                        StallWatchdog* watchdog = nullptr) {
+    agent::RecipientFilter recipients(parser && tokenizer.recipient_template());
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     bool connected = true;
@@ -355,6 +356,11 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                 last_token_id = id;
                 identical_run = 1;
             }
+        }
+        if (!recipients.visible(piece)) {
+            if (recipients.in_self() && piece != "<|message|>") ++completion.reasoning_tokens;
+            maybe_keepalive();
+            return connected && !cancelled.load(std::memory_order_relaxed);
         }
         const bool was_thought = parser && parser->in_thought();
         connected = emit(stop.push(utf8.push(piece)));

@@ -107,6 +107,8 @@ At `2a05c89`, `BpeTokenizer::encode(text, false)` matched the reference token ID
 | Qwen3.5-2B GGUF Q4_K_M | llama.cpp b13467 | 192,500 |
 | Qwen4-35B-A3B-NVFP4 `tokenizer-compat/tokenizer.json` | Hugging Face `tokenizers` 0.23.3 | 192,500 |
 
+Muse Glimmer 1.5 30B NVFP4 uses the o200k split pattern. Its original `tokenizer.json` matched Hugging Face `tokenizers` 0.23.3 on the same 1,879 inputs (158,793 IDs). A separate single-turn check matched all 150 prompt IDs including BOS.
+
 To isolate a tokenizer mismatch, compare the same UTF-8 bytes before chat formatting. Keep special-token parsing enabled and disable automatic BOS insertion. For GGUF, pipe the exact bytes without a trailing newline to `llama-tokenize -m MODEL.gguf --stdin --ids --no-bos --no-escape`. For JSON, use `Tokenizer.from_file(path).encode(text, add_special_tokens=False).ids`. Compare the full ID sequence. Equal token counts alone can hide different merges. Check template rendering and automatic special-token insertion separately.
 
 ---
@@ -137,7 +139,7 @@ The `gemma3_window`, `olmo3_window` and `gpt_oss_window` cases cover periodic fu
 
 The `smollm3_nope` and `llama4_nope` cases omit the per-layer rotary mask and its interval. Both default to skipping rotary embeddings every fourth layer. With sliding attention enabled, SmolLM3 defaults to windowing only those layers. Llama 4 defaults to chunked attention on rotary layers and full attention elsewhere. The `llama4_mask` case verifies that explicit attention types can override this pattern independently of rotary embeddings.
 
-For [Muse Glimmer 1.5 30B NVFP4](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-NVFP4), load the original sharded Safetensors directory with `run --backend cuda --chatml --no-mmproj --kv-dtype f16`. The tiny Transformers comparison crosses the sliding window. The real test checked a short text completion and EOS on a 12 GB GPU. It used FusionRT's activation and KV paths. Exact QAT numerics, vision, tools and speculative decoding remain unverified.
+For [Muse Glimmer 1.5 30B NVFP4](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-NVFP4), load the original sharded Safetensors directory with `run --backend cuda --chatml --no-mmproj --kv-dtype f16`. The embedded template selects recipient-addressed messages. In text chat, only `user` and `commentary` message bodies are displayed. CUDA `run --chatml` omits the raw ID dump for this template because it includes private messages. The tiny Transformers comparison crosses the sliding window. The real test checked a short text completion and EOS on a 12 GB GPU. It used FusionRT's activation and KV paths. Exact QAT numerics, vision, tools and speculative decoding remain unverified.
 
 The Safetensors cases `glm4_defaults` and `glm4_moe_defaults` omit both the rotary fraction and RMSNorm epsilon. Following [Glm4Config](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4/configuration_glm4.py) and [Glm4MoeConfig](https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm4_moe/configuration_glm4_moe.py), both rotate half of each head. RMSNorm defaults to `1.5625e-7` for dense GLM-4 and `1e-5` for GLM-4 MoE. Explicit values take precedence. GLM-4 MoE Lite uses its own MLA dimensions.
 

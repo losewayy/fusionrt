@@ -1073,6 +1073,27 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     return prompt;
 }
 
+bool RecipientFilter::visible(std::string_view piece) {
+    if (state_ == State::plain) return true;
+    if (piece == "<|eom|>" || piece == "<|eot|>") {
+        state_ = State::hidden;
+    } else if (piece == "<|start|>" && state_ != State::self) {
+        header_.clear();
+        state_ = State::header;
+    } else if (state_ == State::header) {
+        if (piece == "<|message|>") {
+            std::string_view recipient = header_;
+            if (recipient.starts_with("assistant")) recipient.remove_prefix(sizeof("assistant") - 1);
+            if (recipient == " to=user" || recipient == " to=commentary") state_ = State::visible;
+            else if (recipient == " to=self") state_ = State::self;
+            else state_ = State::hidden;
+        } else if (header_.size() + piece.size() <= std::string_view("assistant to=commentary").size()) {
+            header_ += piece;
+        } else state_ = State::hidden;
+    } else return state_ == State::visible;
+    return false;
+}
+
 ToolParser::ToolParser(const AgentRequest& request, const AgentPrompt& prompt, TextSink text, CallSink call, TextSink thought)
     : request_(request), text_(std::move(text)), call_(std::move(call)), thought_(std::move(thought)),
       mode_(prompt.open_thought ? Mode::thought : Mode::text), injected_(prompt.call_prefix.size()), syntax_(prompt.tool_syntax),

@@ -810,6 +810,7 @@ int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& t
             continue;
         }
         Utf8StreamDecoder utf8;
+        agent::RecipientFilter recipients(tok.recipient_template());
         std::string answer;
         auto emit = [&](const std::string& text) {
             answer += text;
@@ -822,7 +823,8 @@ int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& t
         options.warn_on_graph_fallback = graph.value_or(false);
         options.on_token = [&](int32_t id) {
             if (stop_on_eos && tok.is_end_of_generation(id)) return false;
-            emit(utf8.push(tok.decode_token(id)));
+            const auto piece = tok.decode_token(id);
+            if (recipients.visible(piece)) emit(utf8.push(piece));
             return true;
         };
         model.generate_cuda(ctx, prompt, steps, use_fused, graph.value_or(model.recommended_cuda_graph()),
@@ -2432,6 +2434,8 @@ int cmd_run(int argc, char** argv) {
         }
         OpTrace op_trace;
         LayerTrace trace;
+        const bool addressed = tok.recipient_template() && final_prompt.ends_with("<|start|>assistant");
+        agent::RecipientFilter recipients(addressed);
         Utf8StreamDecoder utf8;
         std::optional<JsonConstraint> constraint;
         if (json_grammar) constraint.emplace(tok, model.config().vocab_size);
@@ -2484,7 +2488,10 @@ int cmd_run(int argc, char** argv) {
                     if (trace_moe) ctx.moe_timing = &moe_timing;
                 }
                 if (stop_on_eos && tok.is_end_of_generation(id)) return false;
-                if (stream) std::cerr << utf8.push(tok.decode_token(id)) << std::flush;
+                if (stream) {
+                    const auto piece = tok.decode_token(id);
+                    if (recipients.visible(piece)) std::cerr << utf8.push(piece) << std::flush;
+                }
                 return true;
             };
         }
@@ -2546,10 +2553,16 @@ int cmd_run(int argc, char** argv) {
             }
         }
         std::cout << '\n';
-        std::cout << "output_ids:";
-        for (int32_t id : out_ids) std::cout << " " << id;
-        std::cout << "\n";
+        if (!addressed) {
+            std::cout << "output_ids:";
+            for (int32_t id : out_ids) std::cout << " " << id;
+            std::cout << "\n";
+        }
         std::vector<int32_t> gen_only(out_ids.begin() + static_cast<std::ptrdiff_t>(prompt_ids.size()), out_ids.end());
+        if (addressed) {
+            agent::RecipientFilter output(true);
+            std::erase_if(gen_only, [&](int32_t id) { return !output.visible(tok.decode_token(id)); });
+        }
         const auto output_text = tok.decode(gen_only);
         if (constraint) (void)JsonValue::parse(output_text);
         std::cout << "output_text: " << output_text << "\n";
