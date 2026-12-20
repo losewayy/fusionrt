@@ -215,6 +215,30 @@ struct Completion {
     std::string stop_sequence;
     std::string aborted_reason;
     std::vector<int32_t> emitted_tokens;
+
+    void append_reasoning_retry(const Completion& retry) {
+        const auto& next = retry.stats;
+        // Each pass gets its first token from prefill. The injected closing
+        // token counts towards the output budget but took no decode step.
+        const int steps = std::max(0, stats.generated_tokens - 1) + std::max(0, next.generated_tokens - 1);
+        stats.generated_tokens += 1 + next.generated_tokens;
+        stats.decode_ms += next.decode_ms;
+        stats.decode_tok_per_s = stats.decode_ms > 0 ? steps * 1000.0 / stats.decode_ms : 0;
+        stats.used_cuda_graph |= next.used_cuda_graph;
+        stats.spec_proposed += next.spec_proposed;
+        stats.spec_accepted += next.spec_accepted;
+        stats.speculative_active |= next.speculative_active;
+        if (stats.draft_fallback == DraftFallback::no_proposals && stats.spec_proposed)
+            stats.draft_fallback = DraftFallback::none;
+        stats.total_expert_routes += next.total_expert_routes;
+        stats.vram_hit_routes += next.vram_hit_routes;
+        stats.pcie_hit_routes += next.pcie_hit_routes;
+        stats.cpu_fallback_routes += next.cpu_fallback_routes;
+        reasoning_tokens += retry.reasoning_tokens;
+        finish = retry.finish;
+        stop_sequence = retry.stop_sequence;
+        if (!retry.aborted_reason.empty()) aborted_reason = retry.aborted_reason;
+    }
 };
 
 int validate_output_budget(const ServeBackend& backend, const agent::GenerationParams& params, int context, size_t prompt) {
@@ -284,7 +308,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
                        agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
-                       StallWatchdog* watchdog = nullptr) {
+                       StallWatchdog* watchdog = nullptr, bool continuation = false) {
     agent::RecipientFilter recipients(parser && tokenizer.recipient_template(), parser);
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
@@ -313,15 +337,15 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.open_thought = open_thought;
     opts.prefix_anchor_tokens = prefix_anchor_tokens;
     opts.spec_tokenizer = &tokenizer;
-    turn.prefill(static_cast<int>(prompt.size()));
+    if (!continuation) turn.prefill(static_cast<int>(prompt.size()));
     if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(prompt.size()));
     opts.on_prefill_progress = [&](int cached, int done, double partial) {
-        turn.progress(cached, done, partial);
+        if (!continuation) turn.progress(cached, done, partial);
         if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(done));
         maybe_keepalive();
     };
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
-        turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
+        if (!continuation) turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
         if (watchdog) watchdog->beat("decode", static_cast<int64_t>(input_tokens));
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
@@ -387,7 +411,6 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
         }
     } else backend.generate(prompt, limit, completion.stats, opts);
     const auto& stats = completion.stats;
-    turn.result(stats, completion.reasoning_tokens);
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
               << " cached_tokens=" << completion.cached_tokens
               << " prefill_ms=" << stats.prefill_ms << " decode_ms=" << stats.decode_ms
@@ -458,6 +481,7 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
         }
         throw ReportedStreamError(e.what());
     }
+    turn.result(completion.stats, completion.reasoning_tokens);
     if (!connected || completion.finish == agent::Finish::cancelled) co_return;
     const bool stopped = completion.finish == agent::Finish::stop || completion.finish == agent::Finish::stop_sequence;
     auto payload = response({{"finish_reason", stopped ? "stop" : "length"},
@@ -537,12 +561,11 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
             }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
             (!constraint || rendered.open_thought) ? &parser : nullptr, sse_keepalive, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
-        if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         // Reasoning close recovery: if the model emitted EOS inside an unclosed
         // thinking block with zero answer/tool output, close reasoning in place
-        // and continue once from the live KV cache (no re-prefill).
+        // and continue once with the closed reasoning appended to the prompt.
         const int remaining_after_thought = limit - completion.stats.generated_tokens;
-        if (!constraint && completion.finish == agent::Finish::stop && parser.in_thought() &&
+        if (response.connected() && !constraint && completion.finish == agent::Finish::stop && parser.in_thought() &&
             !emitted_answer && rendered.think_close_id >= 0 && remaining_after_thought >= 2 &&
             !cancelled.load(std::memory_order_relaxed)) {
             std::vector<int32_t> retry_prompt;
@@ -560,19 +583,12 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     return response.connected();
                 }, nullptr, embeds, speculation, cancelled, faulted, retry_comp, turn, {},
                 system_prefix_tokens, false, rendered.think_close_id,
-                &parser, sse_keepalive, watchdog);
+                &parser, sse_keepalive, watchdog, /*continuation=*/true);
             for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
-            if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
-            completion.stats.generated_tokens += 1 + retry_comp.stats.generated_tokens;
-            completion.stats.decode_ms += retry_comp.stats.decode_ms;
-            completion.stats.used_cuda_graph |= retry_comp.stats.used_cuda_graph;
-            completion.stats.spec_proposed += retry_comp.stats.spec_proposed;
-            completion.stats.spec_accepted += retry_comp.stats.spec_accepted;
-            completion.reasoning_tokens += retry_comp.reasoning_tokens;
-            completion.finish = retry_comp.finish;
-            completion.stop_sequence = retry_comp.stop_sequence;
-            if (!retry_comp.aborted_reason.empty()) completion.aborted_reason = retry_comp.aborted_reason;
+            completion.append_reasoning_retry(retry_comp);
         }
+        turn.result(completion.stats, completion.reasoning_tokens);
+        if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&
             !response.result().has_calls() &&

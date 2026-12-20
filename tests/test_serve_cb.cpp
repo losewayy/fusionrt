@@ -663,6 +663,14 @@ void test_thinking_and_prefix_anchor() {
                 if (!opts.on_token(id)) return;
             }
         };
+        if (captured.size() == 5 || captured.size() == 6) {
+            stats.decode_ms = captured.size() == 5 ? 20 : 30;
+            stats.total_expert_routes = 10;
+            stats.vram_hit_routes = 10;
+            stats.spec_proposed = captured.size() == 5 ? 0 : 3;
+            stats.spec_accepted = captured.size() == 5 ? 0 : 2;
+            stats.finish_speculation(true, true);
+        }
         stats.used_cuda_graph = captured.size() == 6;  // Only the continuation replays a graph.
         if (opts.open_thought) {
             emit_seq(think_tokens);
@@ -792,6 +800,18 @@ void test_thinking_and_prefix_anchor() {
     check(saw_usage && plain_stream.find("[DONE]") != std::string::npos, "Missing final text usage or DONE");
     {
         const auto cr_json = JsonValue::parse(close_retry.substr(close_retry.find("\r\n\r\n") + 4)).as_object();
+        const auto snapshot = JsonValue::parse(telemetry_raw.substr(telemetry_raw.find("\r\n\r\n") + 4));
+        const auto& row = snapshot.as_object().at("recent").as_array().front().as_object();
+        const auto& usage = cr_json.at("usage").as_object();
+        check(row.at("prompt_tokens").as_int() == usage.at("prompt_tokens").as_int() &&
+              row.at("generated_tokens").as_int() == usage.at("completion_tokens").as_int() &&
+              row.at("reasoning_tokens").as_int() == expected_think_tokens,
+              "Reasoning continuation must keep original input and combined output usage");
+        check(row.at("decode_ms").as_double() == 50 && row.at("total_expert_routes").as_int() == 20 &&
+              row.at("vram_hit_routes").as_int() == 20, "Reasoning continuation lost first-pass work");
+        const auto& diag = cr_json.at("fusionrt_diagnostics").as_object();
+        check(std::get<bool>(diag.at("speculative_active").val) && diag.at("spec_proposed").as_int() == 3 &&
+              diag.at("speculative_disabled_reason").as_string().empty(), "Retry proposals supersede no_proposals");
         check(std::get<bool>(cr_json.at("fusionrt_diagnostics").as_object().at("cuda_graph").val),
               "Reasoning retry must preserve graph use across both passes");
         const auto& cr_msg = cr_json.at("choices").as_array().front().as_object().at("message").as_object();
