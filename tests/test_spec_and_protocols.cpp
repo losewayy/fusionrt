@@ -1061,6 +1061,38 @@ static void test_model_behavior_and_jinja_edge_cases() {
         const auto mis_tok = make_family_tok("mistral", "tekken", "[INST] [/INST] [TOOL_CALLS]",
             {"<pad>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
              "[THINK]", "[/THINK]", "[TOOL_CALLS]"});
+        {
+            // Same function, non-lexical IDs, opposite completion order.
+            auto parallel = parse(R"({"input":[
+                {"role":"user","content":"Find both codes"},
+                {"type":"function_call","name":"lookup","call_id":"z","arguments":"{\"city\":\"Paris\"}"},
+                {"type":"function_call","name":"lookup","call_id":"a","arguments":"{\"city\":\"Tokyo\"}"},
+                {"type":"function_call_output","call_id":"a","output":"JADE"},
+                {"type":"function_call_output","call_id":"z","output":"COBALT"}
+            ]})", Protocol::responses);
+            auto serial = parallel;
+            std::swap(serial.messages[2], serial.messages[3]);
+            for (const auto* tok : {&gemma_tok, &dsv4_tok, &llama3_tok, &mis_tok}) {
+                const auto text = render_prompt(parallel, *tok).text;
+                check(text == render_prompt(serial, *tok).text && text.find("COBALT") < text.find("JADE") &&
+                      text.find("JADE") != std::string::npos,
+                      "Native tool results must follow call order regardless of completion order");
+            }
+            BpeTokenizer tok;
+            tok.init_byte_fallback();
+            auto& second = std::get<ToolResult>(parallel.messages[2].content.front());
+            auto& first = std::get<ToolResult>(parallel.messages[3].content.front());
+            second.images.push_back({0, {}});
+            first.images.push_back({0, {}});
+            const auto rendered = render_prompt(parallel, tok);
+            check(rendered.images == std::vector<const Image*>{&first.images[0].image, &second.images[0].image},
+                  "Parallel result images must move with their corresponding tool text");
+            parallel.messages.insert(parallel.messages.begin() + 3, Message{Role::user, {std::string("intervening")}});
+            const auto separated = render_prompt(parallel, tok);
+            check(separated.text.find("JADE") < separated.text.find("intervening") &&
+                  separated.text.find("intervening") < separated.text.find("COBALT"),
+                  "Tool results must not be reordered across user text");
+        }
         const auto mis_req = parse(R"({
             "messages":[{"role":"user","content":"Do two calls"}],
             "tools":[

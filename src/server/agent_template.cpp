@@ -695,9 +695,10 @@ std::string qwen4_assistant(const Message& msg, bool strip_thought) {
     return body + calls;
 }
 
-// Qwen4 restores consecutive tool results to the order of the preceding
-// calls. Reorder references before rendering to keep images with their text.
-std::vector<const ToolResult*> qwen4_results(const AgentRequest& req) {
+// Native calls omit their IDs, so adjacent parallel results must follow
+// call order. Move references to keep attachments and errors with the text.
+// Jinja templates receive the original messages with explicit IDs.
+std::vector<const ToolResult*> native_tool_results(const AgentRequest& req) {
     std::vector<const ToolResult*> results;
     std::map<std::string_view, size_t> order;
     size_t first = 0;
@@ -846,7 +847,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     }
     if (!qwen4 && !qwen38 && !instructions.empty() && !llama_tools_in_user) append_system(instructions);
     if (has_system) messages.push_back({"system", std::move(system)});
-    const auto ordered_results = qwen4 ? qwen4_results(req) : std::vector<const ToolResult*>{};
+    const auto ordered_results = native_tool_results(req);
     size_t result_index = 0;
     bool last_was_result = false;
     const bool strip_old_thoughts = req.generation.preserve_thinking.has_value() && !*req.generation.preserve_thinking;
@@ -962,13 +963,13 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                     content += dump_call(*call, prompt.tool_syntax);
                 }
                 pending = true;
-            } else if (const auto* result = std::get_if<ToolResult>(&block)) {
+            } else if (std::holds_alternative<ToolResult>(block)) {
                 if (prompt.tool_syntax == ToolSyntax::deepseek && content.find(ds_calls_open) != std::string::npos &&
                     !content.ends_with(ds_calls_close)) {
                     content += ds_calls_close;
                 }
                 flush();
-                if (qwen4) result = ordered_results.at(result_index++);
+                const auto* result = ordered_results.at(result_index++);
                 if (!result->images.empty() && (prompt.tool_syntax == ToolSyntax::gemma4 ||
                     prompt.tool_syntax == ToolSyntax::deepseek || prompt.tool_syntax == ToolSyntax::mistral))
                     throw std::invalid_argument("This tool response format does not support images");
