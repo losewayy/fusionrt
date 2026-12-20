@@ -171,6 +171,6 @@ Check `different_values` and `max_abs` across the final vocabulary row. A differ
 
 Backends (`cuda_loader.cpp`, `vulkan_weights.cpp`, `vulkan_dispatch.cpp`, `model_graph.cpp`) now read explicit per-layer capabilities (`geglu`, `v_norm`, `attention_scale`, `query_heads`, `kv_heads`, `head_dim`, `rope_theta`, `rotary_dims`, `rope_factors`, `sliding_window`, `gated_q_attn`, `mla`, `post_attn_norm`, `post_ffn_norm`) instead of switching on `model_architecture` strings. To onboard a new model built from existing primitives:
 
-1. Map its config fields and tensor names in `src/models/model_loader.cpp` (reusing `unit_offset_norm_host`, `compute_gqa_rope_factors`, and `normalize_hf_model_arch`).
+1. Map config fields and tensor names in [gguf_model_loader.cpp](../src/models/gguf_model_loader.cpp) or [safetensors_model_loader.cpp](../src/models/safetensors_model_loader.cpp). Both loaders share GDN validation, RoPE factors and checkpoint scale checks in [model_loader.cpp](../src/models/model_loader.cpp). Keep format-specific conventions such as HF architecture names and unit-offset norms in the corresponding loader.
 2. Add a tiny/real-dim spec in `scripts/verify_models.py` and run `python scripts/verify_models.py --scale all --cases <case_name>`.
 3. Update the table above with the actual verification tier and any remaining gaps.

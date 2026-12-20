@@ -306,6 +306,8 @@ set(FUSIONRT_SOURCES
     src/io/tokenizer.cpp
     src/io/spec_corpus.cpp
     src/models/model_loader.cpp
+    src/models/gguf_model_loader.cpp
+    src/models/safetensors_model_loader.cpp
     src/models/dflash2_weights.cpp
     src/models/dflash2_selector.cpp
     src/models/expert_store.cpp
