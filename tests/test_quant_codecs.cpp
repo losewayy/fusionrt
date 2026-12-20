@@ -548,6 +548,34 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
                     act.ptr<float>(), K, I, 2, resident, ctx.stream(), 0, false, nullptr, nullptr, nullptr, 1,
                     &arena);
                 const auto q8_host = ctx.download(moe_out);
+                if (f.type == DType::IQ4_NL && resident == 2) {
+                    // One row fits exactly, but aligning the two Q8 buffers separately
+                    // would exceed the arena. Repeated rows also exercise chunk offsets.
+                    CudaArena tight;
+                    tight.init((K + 2 * I) / 32 * sizeof(BlockQ8_1));
+                    for (int rows : {1, 3}) {
+                        HostTensor indices({rows, 2}, DType::I32), weights({rows, 2}, DType::F32);
+                        for (int r = 0; r < rows; ++r) {
+                            indices.data<int32_t>()[2 * r] = r % 2;
+                            indices.data<int32_t>()[2 * r + 1] = 1 - r % 2;
+                            weights.data<float>()[2 * r] = (r + 1) * 0.25f;
+                            weights.data<float>()[2 * r + 1] = 1.f - weights.data<float>()[2 * r];
+                        }
+                        auto ids_gpu = ctx.upload(indices, false), weights_gpu = ctx.upload(weights, false);
+                        auto intermediate = arena.alloc_tensor({rows, 2, I}, DType::F32);
+                        auto output = arena.alloc_tensor({rows, K}, DType::F32);
+                        auto run = [&](CudaArena& workspace) {
+                            cuda_ops::moe_indexed_swiglu_gemv(dx.ptr<float>(), ids_gpu.ptr<int32_t>(), dg.ptr(), f.type,
+                                du.ptr(), f.type, dd.ptr(), f.type, weights_gpu.ptr<float>(), output.ptr<float>(),
+                                intermediate.ptr<float>(), K, I, 2, resident, ctx.stream(), 0, false,
+                                nullptr, nullptr, nullptr, rows, &workspace);
+                            return ctx.download(output).storage;
+                        };
+                        const auto expected = run(arena);
+                        if (run(tight) != expected || tight.used() != 0)
+                            throw std::runtime_error("Indexed MoE changed Q8_1 math under scratch pressure");
+                    }
+                }
                 std::vector<float> q8_mixed(q8_host.data<float>(), q8_host.data<float>() + K);
                 if (resident < 2) {
                     std::vector<float> cold(K);
@@ -1648,7 +1676,7 @@ void test_quant_and_io() {
         BpeTokenizer gtok;
         if (!gtok.load_from_gguf(ggf)) throw std::runtime_error("GPT2 tokenizer load failed");
         auto gids = gtok.encode("<|im_start|>hello o<|im_end|>", true);
-        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,鑷搊=5,<|im_end|>=8
+        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,臓o=5,<|im_end|>=8
         std::vector<int32_t> expect_gids = {7, 0, 1, 6, 3, 5, 8};
         if (gids != expect_gids) {
             throw std::runtime_error("GPT2 byte BPE encode mismatch");

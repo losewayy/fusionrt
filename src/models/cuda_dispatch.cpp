@@ -11,6 +11,7 @@
 #include "expert_store.h"
 #include "../cuda/byte_interval.h"
 #include "../cuda/epilogue/elementwise_ops.h"
+#include "../cuda/epilogue/moe_q8_workspace.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
 #include "cuda_weights.h"
@@ -1596,12 +1597,13 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             }
 #endif
             auto batch_scratch = arena.scoped_rewind();
-            Tensor scratch_inter = cuda_scratch(ctx, {K, I});
-            const auto row_bytes = scratch_inter.nbytes();
-            const auto start = detail::checked_align_up(arena.used(), size_t{256});
-            const size_t fit = start <= arena.capacity() ? (arena.capacity() - start) / row_bytes : 0;
+            const auto row_bytes = static_cast<size_t>(K) * I * sizeof(float);
+            const auto q8_bytes = ctx.cpu_moe_q8() && !expert_opts.active()
+                ? cuda_ops::indexed_moe_q8_row_bytes(gate.dtype, up.data ? up.dtype : gate.dtype, down.dtype, H, I, K) : 0;
+            const auto start = detail::checked_align_up(arena.used(), CudaArena::default_alignment);
+            const size_t fit = start <= arena.capacity() ? (arena.capacity() - start) / (row_bytes + q8_bytes) : 0;
             const int batch = static_cast<int>(std::max(size_t{1}, std::min({fit, size_t{65535}, static_cast<size_t>(M)})));
-            float* inter = batch > 1 ? static_cast<float*>(arena.alloc(batch * row_bytes)) : scratch_inter.ptr<float>();
+            auto* inter = static_cast<float*>(arena.alloc(batch * row_bytes));
             for (int row = 0; row < M; row += batch) {
                 const auto hidden_offset = static_cast<size_t>(row) * H;
                 const auto route_offset = static_cast<size_t>(row) * K;

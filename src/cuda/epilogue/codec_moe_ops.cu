@@ -1,6 +1,7 @@
 #include "epilogue_common.cuh"
 #include "fusionrt/cuda/epilogue_kernels.h"
 #include "q8_1_store.cuh"
+#include "moe_q8_workspace.h"
 #include "../matmul/packed_gemv_basis.cuh"
 #include "../matmul/weight_tiles.cuh"
 #include "fusionrt/weight_codec.h"
@@ -1402,6 +1403,13 @@ void dispatch_moe_down_q8_1(
     }
 }
 
+size_t indexed_moe_q8_row_bytes(DType gate, DType up, DType down, int hidden, int inter, int top_k) {
+    if (top_k <= 0 || top_k > 32 || gate != up || !supports_moe_q8_1(gate) || !supports_moe_q8_1(down) ||
+        hidden <= 0 || hidden % dtype_block_size(gate) || hidden % 32 ||
+        inter <= 0 || inter % dtype_block_size(down) || inter % 32) return 0;
+    return (hidden / 32 + static_cast<size_t>(top_k) * (inter / 32)) * sizeof(BlockQ8_1);
+}
+
 void moe_indexed_swiglu_gemv(
     const float* x, const int* topk_idx, const void* gate_w, DType gate_type,
     const void* up_w, DType up_type, const void* down_w, DType down_type,
@@ -1412,28 +1420,34 @@ void moe_indexed_swiglu_gemv(
 {
     if (rows <= 0 || rows > 65535) throw std::invalid_argument("Invalid indexed MoE batch size");
     const bool custom_ops = expert_opts.active();
-    const bool up_matches = !up_w || up_type == gate_type;
-    if (!custom_ops && arena && top_k > 0 && top_k <= 32 && up_matches &&
-        supports_moe_q8_1(gate_type) && supports_moe_q8_1(down_type) &&
-        hidden > 0 && hidden % dtype_block_size(gate_type) == 0 && hidden % 32 == 0 &&
-        inter > 0 && inter % dtype_block_size(down_type) == 0 && inter % 32 == 0) {
-        const size_t x_q8_bytes = static_cast<size_t>(rows) * (hidden / 32) * sizeof(BlockQ8_1);
-        const size_t inter_q8_bytes = static_cast<size_t>(rows) * top_k * (inter / 32) * sizeof(BlockQ8_1);
-        if (detail::checked_align_up(arena->used(), size_t{256}) + x_q8_bytes + inter_q8_bytes <= arena->capacity()) {
+    const auto row_bytes = !custom_ops && arena
+        ? indexed_moe_q8_row_bytes(gate_type, up_w ? up_type : gate_type, down_type, hidden, inter, top_k) : 0;
+    if (row_bytes) {
+        const auto start = detail::checked_align_up(arena->used(), alignof(BlockQ8_1));
+        const size_t fit = start <= arena->capacity() ? (arena->capacity() - start) / row_bytes : 0;
+        if (fit) {
             auto rewind = arena->scoped_rewind();
-            void* x_q8 = arena->alloc(x_q8_bytes);
-            void* inter_q8 = arena->alloc(inter_q8_bytes);
-            // Mixed execution must round the reciprocal the same way as the CPU expert.
-            quantize_x_q8_1_impl<true>(x, nullptr, nullptr, nullptr, x_q8, rows, hidden, 0.0f, stream, false);
-            dispatch_moe_gate_up_q8_1(gate_type, static_cast<const BlockQ8_1*>(x_q8), topk_idx,
-                static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), scratch_inter,
-                hidden, inter, top_k, resident, first_expert, geglu, gate_scale, up_scale,
-                expert_to_slot, rows, stream);
-            quantize_x_q8_1_impl<true>(
-                scratch_inter, nullptr, nullptr, nullptr, inter_q8, rows * top_k, inter, 0.0f, stream, false);
-            dispatch_moe_down_q8_1(down_type, static_cast<const BlockQ8_1*>(inter_q8), topk_idx,
-                static_cast<const uint8_t*>(down_w), topk_weight, out,
-                hidden, inter, top_k, resident, first_expert, expert_to_slot, rows, stream);
+            const int batch = static_cast<int>(std::min<size_t>(fit, rows));
+            // One allocation keeps both arrays naturally aligned without padding
+            // between them. Reuse it on the same stream for partial batches.
+            auto* x_q8 = static_cast<BlockQ8_1*>(arena->alloc(batch * row_bytes, alignof(BlockQ8_1)));
+            auto* inter_q8 = x_q8 + static_cast<size_t>(batch) * (hidden / 32);
+            for (int first = 0; first < rows; first += batch) {
+                const int count = std::min(batch, rows - first);
+                const auto h = static_cast<size_t>(first) * hidden;
+                const auto r = static_cast<size_t>(first) * top_k;
+                float* act = scratch_inter + r * inter;
+                // Use the CPU expert's reciprocal rounding on both projections.
+                quantize_x_q8_1_impl<true>(x + h, nullptr, nullptr, nullptr, x_q8, count, hidden, 0.0f, stream, false);
+                dispatch_moe_gate_up_q8_1(gate_type, x_q8, topk_idx + r,
+                    static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), act,
+                    hidden, inter, top_k, resident, first_expert, geglu, gate_scale, up_scale,
+                    expert_to_slot, count, stream);
+                quantize_x_q8_1_impl<true>(act, nullptr, nullptr, nullptr, inter_q8, count * top_k, inter, 0.0f, stream, false);
+                dispatch_moe_down_q8_1(down_type, inter_q8, topk_idx + r,
+                    static_cast<const uint8_t*>(down_w), topk_weight + r, out + h,
+                    hidden, inter, top_k, resident, first_expert, expert_to_slot, count, stream);
+            }
             return;
         }
     }
