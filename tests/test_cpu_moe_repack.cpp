@@ -11,6 +11,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string_view>
 
@@ -43,7 +44,7 @@ HostTensor fixture(std::initializer_list<int64_t> shape, DType type, std::mt1993
             raw[offset + 1] = static_cast<uint8_t>(bits >> 8);
         };
         half(type == DType::Q3_K ? 108 : 0);
-        if (type == DType::Q4_K) half(2);
+        if (type == DType::Q4_K || type == DType::Q5_K) half(2);
     }
     return weights;
 }
@@ -213,20 +214,13 @@ void test_gemm(CpuWorkers& workers, std::mt19937& rng, DType type) {
     });
 }
 
-void test_layer(CpuWorkers& workers, std::mt19937& rng, bool fused, bool mapped_slots) {
+void test_layer(CpuWorkers& workers, std::mt19937& rng, bool fused, bool mapped_slots,
+                DType gate_type, DType up_type, DType down_type) {
     constexpr int hidden = 512, inter = 256, experts = 4, top_k = 3;
     const int host_first = mapped_slots ? 0 : 1;
-    auto gate = fixture({experts - host_first, fused ? 2 * inter : inter, hidden}, DType::IQ3_XXS, rng);
-    auto up = fused ? HostTensor{} : fixture({experts - host_first, inter, hidden}, DType::Q4_K, rng);
-    auto down = fixture({experts - host_first, hidden, inter}, DType::IQ4_XS, rng);
-    CpuMoePreparedWeights decode{cpu_moe_prepare_weight(workers, gate), cpu_moe_prepare_weight(workers, up),
-                               cpu_moe_prepare_weight(workers, down)};
-    constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
-    CpuMoePreparedWeights tuned{cpu_moe_prepare_weight(workers, gate, policy), cpu_moe_prepare_weight(workers, up, policy),
-                              cpu_moe_prepare_weight(workers, down, policy)};
-    CpuMoePreparedWeights mixed = decode;
-    mixed.gate.pack_prefill = false;
-    mixed.down.pack_decode = false;
+    auto gate = fixture({experts - host_first, fused ? 2 * inter : inter, hidden}, gate_type, rng);
+    auto up = fused ? HostTensor{} : fixture({experts - host_first, inter, hidden}, up_type, rng);
+    auto down = fixture({experts - host_first, hidden, inter}, down_type, rng);
     constexpr int max_m = 64;
     constexpr int32_t mapping[] = {-1, -1, 0, -1};
     std::array<int32_t, max_m * top_k> ids{};
@@ -242,17 +236,43 @@ void test_layer(CpuWorkers& workers, std::mt19937& rng, bool fused, bool mapped_
     std::vector<float> x(max_m * hidden), out(x.size()), reference(x.size());
     fill_activations(x, rng);
     CpuMoeWorkspace work;
-    for (int rows : {1, 2, 4, 16, 64}) {
-        for (auto mode : {CpuMoeMode::ParallelQ8, CpuMoeMode::ParallelF32}) {
+    for (auto mode : {CpuMoeMode::ParallelQ8, CpuMoeMode::ParallelF32, CpuMoeMode::ParallelQ8_1}) {
+        // Also offer prepared Q8 weights to the FP32 fallback to exercise its bypass.
+        const auto layout = mode == CpuMoeMode::ParallelF32 ? CpuMoeMode::ParallelQ8 : mode;
+        const auto prepare = [&](CpuMoeRepackPolicy policy) {
+            return CpuMoePreparedWeights{cpu_moe_prepare_weight(workers, gate, policy, layout),
+                                         cpu_moe_prepare_weight(workers, up, policy, layout),
+                                         cpu_moe_prepare_weight(workers, down, policy, layout)};
+        };
+        auto packed = prepare(CpuMoeRepackPolicy::Always);
+        auto tuned = prepare(CpuMoeRepackPolicy::IfFaster);
+        auto mixed = packed;
+        mixed.gate.pack_prefill = false;
+        mixed.down.pack_decode = false;
+        for (int rows : {1, 2, 4, 16, 64}) {
             const auto run = [&](const CpuMoePreparedWeights* repacked, float* y) {
+                std::fill_n(y, rows * hidden, std::numeric_limits<float>::quiet_NaN());
                 return cpu_moe_accumulate_layer(&workers, work, gate, up, down, ids.data(), routes.data(), 1, host_first,
                     rows, top_k, x.data(), y, mode, false, nullptr, nullptr, mapped_slots ? mapping : nullptr, repacked);
             };
             const int expected_count = run(nullptr, reference.data());
             require(expected_count >= 2, "missing cold routes in fixture");
-            for (const auto* prepared : {&decode, &mixed, &tuned}) {
+            for (const auto* prepared : {&packed, &mixed, &tuned}) {
                 require(run(prepared, out.data()) == expected_count, "repacked routing differs");
-                for (int i = 0; i < rows * hidden; ++i) equal(out[i], reference[i]);
+                // The first cold job uses expert zero in the mapped fixture.
+                if (mapped_slots && mode == CpuMoeMode::ParallelQ8_1) {
+                    require(!work.jobs.empty(), "missing Q8_1 projection jobs");
+                    const auto& job = work.jobs.front();
+                    const auto first = [&](const auto& plane, const HostTensor& raw) {
+                        return plane.use_packed(rows == 1) ? plane.row(0) : raw.bytes().data();
+                    };
+                    require(job.gate == first(prepared->gate, gate) && job.up == first(prepared->up, up) &&
+                            job.down == first(prepared->down, down), "incorrect Q8_1 projection layout");
+                }
+                for (int i = 0; i < rows * hidden; ++i) {
+                    require(std::isfinite(reference[i]), "non-finite GGUF reference");
+                    equal(out[i], reference[i]);
+                }
             }
         }
     }
@@ -702,8 +722,10 @@ int main(int argc, char** argv) {
         test_mapped_nvfp4_chunks(rng);
         test_block_nvfp4_chunks(rng);
         test_decode_pipeline(rng);
-        test_layer(workers, rng, true, false);
-        test_layer(workers, rng, false, true);
+        test_layer(workers, rng, true, false, DType::IQ3_XXS, DType::IQ3_XXS, DType::IQ4_XS);
+        test_layer(workers, rng, false, true, DType::IQ3_XXS, DType::Q4_K, DType::IQ4_XS);
+        test_layer(workers, rng, false, true, DType::IQ3_XXS, DType::IQ3_XXS, DType::IQ3_S);
+        test_layer(workers, rng, false, true, DType::IQ4_XS, DType::IQ4_XS, DType::Q5_K);
         test_partial_l2_gguf_fallback(workers, rng);
         std::cout << "CPU repack parity: AVX2=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Avx2) != nullptr)
                   << " VNNI=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Vnni) != nullptr)
