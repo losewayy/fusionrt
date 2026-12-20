@@ -1,4 +1,6 @@
 #include "fusionrt/sampler.h"
+#include "batch_sampling.h"
+#include "cpu_moe.h"
 #include "fusionrt/json.h"
 #include "fusionrt/tokenizer.h"
 
@@ -86,6 +88,31 @@ static Sampler::Distribution sampling_weights(const float* logits, int vocab_siz
         candidates.emplace_back(score, id);
     }
     return finalize_candidates(std::move(candidates), params, draw_required);
+}
+
+std::vector<int32_t> sample_independent_rows(CpuWorkers& workers, std::span<const float* const> rows,
+                                              int vocab, const SamplingParams& params, std::mt19937_64& rng) {
+    struct Prepared {
+        Sampler::Distribution weights;
+        bool draw;
+    };
+    std::vector<int32_t> ids(rows.size());
+    // Bound temporary distributions by worker count, not block width.
+    const size_t batch = std::min<size_t>(rows.size(), workers.count());
+    for (size_t first = 0; first < rows.size(); first += batch) {
+        const size_t count = std::min(batch, rows.size() - first);
+        std::vector<Prepared> ready(count);
+        workers.run(count, [&](int64_t begin, int64_t end) {
+            for (auto i = begin; i < end; ++i)
+                ready[i].weights = sampling_weights(rows[first + i], vocab, {}, params, ready[i].draw);
+        });
+        // A singleton before nucleus filtering consumes no random number.
+        for (size_t i = 0; i < count; ++i) {
+            const auto& row = ready[i];
+            ids[first + i] = row.draw ? Sampler::draw(row.weights, rng) : row.weights.front().second;
+        }
+    }
+    return ids;
 }
 
 Sampler::Distribution Sampler::distribution(const float* logits, int vocab_size,

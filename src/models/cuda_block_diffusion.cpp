@@ -2,6 +2,7 @@
 #include "cuda_executor.h"
 #include "cuda_prefill_progress.h"
 #include "../core/block_diffusion.h"
+#include "../core/batch_sampling.h"
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -100,6 +101,7 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
     std::vector<DiffusionCandidate> candidates(width);
     std::vector<int32_t> block(width), seen;
     std::vector<bool> has_seen(cfg_.vocab_size, false);
+    std::vector<const float*> unresolved;
     std::vector<float> logits;
     if (max_new_tokens && !result.cancelled && !cancelled()) logits.resize(static_cast<size_t>(width) * cfg_.vocab_size);
     const auto is_eos = [=](int32_t id) { return stop_eos >= 0 && (id == stop_eos || id == bd.alternate_eos); };
@@ -125,6 +127,7 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
             result.diffusion_preview_ms += elapsed_ms(preview_start);
             const auto sample_start = Clock::now();
             if (cancelled()) break;
+            unresolved.clear();
             const int close = bd.think_end_token;
             const bool bias_close = close >= 0 && !has_seen[close] &&
                 std::find(block.begin(), block.end(), close) == block.end();
@@ -144,9 +147,16 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
                     if (bd.alternate_eos >= 0 && bd.alternate_eos != stop_eos) row[bd.alternate_eos] += ramp;
                 }
                 if (bias_close) row[close] += penalty_ramp(pos, 4096, 4096, 10.0f);
+                unresolved.push_back(row);
+            }
+            std::vector<int32_t> sampled;
+            if (sampling.temperature > 0)
+                sampled = sample_independent_rows(ctx.cpu_workers(), unresolved, cfg_.vocab_size, sampling, rng);
+            for (size_t j = 0; j < unresolved.size(); ++j) {
+                const auto* row = unresolved[j];
+                const auto i = (row - logits.data()) / cfg_.vocab_size;
                 const auto max_id = Sampler::argmax(row, cfg_.vocab_size);
-                const auto choice = sampling.temperature > 0 ?
-                    Sampler::sample(row, cfg_.vocab_size, {}, sampling, rng) : max_id;
+                const auto choice = sampled.empty() ? max_id : sampled[j];
                 candidates[i] = {choice, diffusion_candidate_probability({row, static_cast<size_t>(cfg_.vocab_size)},
                                                                           choice, row[max_id])};
             }

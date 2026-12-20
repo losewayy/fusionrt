@@ -1,6 +1,8 @@
 #include "test_support.h"
 #include <bit>
 #include "../src/core/block_diffusion.h"
+#include "../src/core/batch_sampling.h"
+#include "../src/core/cpu_moe.h"
 #include "../src/models/clover_loader.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/cuda/sequence/block_diffusion.h"
@@ -147,6 +149,25 @@ void test_block_diffusion_cpu() {
             "Diffusion fallback resolves the earliest maximum-confidence slot");
     const std::array<float, 3> logits{0.f, 0.f, -std::numeric_limits<float>::infinity()};
     require(diffusion_candidate_probability(logits, 0, 0.f) == .5f, "Diffusion confidence is unfiltered");
+
+    {
+        CpuWorkers workers(2);
+        const float masked = -std::numeric_limits<float>::infinity();
+        const float one[]{masked, 1.f, masked}, many[]{3.f, 1.f, 3.f};
+        const float* rows[]{many, one, logits.data(), many, one};
+        for (int k : {0, 1, 2}) {
+            SamplingParams params;
+            params.temperature = .8f;
+            params.top_k = k;
+            std::mt19937_64 serial(42), parallel(42);
+            for (int round = 0; round < 8; ++round) {
+                const auto got = sample_independent_rows(workers, rows, 3, params, parallel);
+                for (size_t i = 0; i < got.size(); ++i)
+                    require(got[i] == Sampler::sample(rows[i], 3, {}, params, serial), "Parallel sampling changed token ID");
+                require(serial == parallel, "Parallel sampling changed RNG consumption");
+            }
+        }
+    }
 
     const FixtureDir dir;
     write_clover_fixture(dir, true);
