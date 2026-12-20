@@ -549,10 +549,10 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
                     &arena);
                 const auto q8_host = ctx.download(moe_out);
                 if (f.type == DType::IQ4_NL && resident == 2) {
-                    // One row fits exactly, but aligning the two Q8 buffers separately
-                    // would exceed the arena. Repeated rows also exercise chunk offsets.
+                    // Only the larger projection fits. Gate/up finishes reading its
+                    // input before the down projection needs its activation.
                     CudaArena tight;
-                    tight.init((K + 2 * I) / 32 * sizeof(BlockQ8_1));
+                    tight.init(std::max(K, 2 * I) / 32 * sizeof(BlockQ8_1));
                     for (int rows : {1, 3}) {
                         HostTensor indices({rows, 2}, DType::I32), weights({rows, 2}, DType::F32);
                         for (int r = 0; r < rows; ++r) {

@@ -1407,7 +1407,7 @@ size_t indexed_moe_q8_row_bytes(DType gate, DType up, DType down, int hidden, in
     if (top_k <= 0 || top_k > 32 || gate != up || !supports_moe_q8_1(gate) || !supports_moe_q8_1(down) ||
         hidden <= 0 || hidden % dtype_block_size(gate) || hidden % 32 ||
         inter <= 0 || inter % dtype_block_size(down) || inter % 32) return 0;
-    return (hidden / 32 + static_cast<size_t>(top_k) * (inter / 32)) * sizeof(BlockQ8_1);
+    return std::max<size_t>(hidden / 32, static_cast<size_t>(top_k) * (inter / 32)) * sizeof(BlockQ8_1);
 }
 
 void moe_indexed_swiglu_gemv(
@@ -1428,23 +1428,22 @@ void moe_indexed_swiglu_gemv(
         if (fit) {
             auto rewind = arena->scoped_rewind();
             const int batch = static_cast<int>(std::min<size_t>(fit, rows));
-            // One allocation keeps both arrays naturally aligned without padding
-            // between them. Reuse it on the same stream for partial batches.
-            auto* x_q8 = static_cast<BlockQ8_1*>(arena->alloc(batch * row_bytes, alignof(BlockQ8_1)));
-            auto* inter_q8 = x_q8 + static_cast<size_t>(batch) * (hidden / 32);
+            // Gate/up consumes the quantized input before the same stream
+            // quantizes its float result for down. Only one buffer is live.
+            auto* q8 = static_cast<BlockQ8_1*>(arena->alloc(batch * row_bytes, alignof(BlockQ8_1)));
             for (int first = 0; first < rows; first += batch) {
                 const int count = std::min(batch, rows - first);
                 const auto h = static_cast<size_t>(first) * hidden;
                 const auto r = static_cast<size_t>(first) * top_k;
                 float* act = scratch_inter + r * inter;
                 // Use the CPU expert's reciprocal rounding on both projections.
-                quantize_x_q8_1_impl<true>(x + h, nullptr, nullptr, nullptr, x_q8, count, hidden, 0.0f, stream, false);
-                dispatch_moe_gate_up_q8_1(gate_type, x_q8, topk_idx + r,
+                quantize_x_q8_1_impl<true>(x + h, nullptr, nullptr, nullptr, q8, count, hidden, 0.0f, stream, false);
+                dispatch_moe_gate_up_q8_1(gate_type, q8, topk_idx + r,
                     static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), act,
                     hidden, inter, top_k, resident, first_expert, geglu, gate_scale, up_scale,
                     expert_to_slot, count, stream);
-                quantize_x_q8_1_impl<true>(act, nullptr, nullptr, nullptr, inter_q8, count * top_k, inter, 0.0f, stream, false);
-                dispatch_moe_down_q8_1(down_type, inter_q8, topk_idx + r,
+                quantize_x_q8_1_impl<true>(act, nullptr, nullptr, nullptr, q8, count * top_k, inter, 0.0f, stream, false);
+                dispatch_moe_down_q8_1(down_type, q8, topk_idx + r,
                     static_cast<const uint8_t*>(down_w), topk_weight + r, out + h,
                     hidden, inter, top_k, resident, first_expert, expert_to_slot, count, stream);
             }
