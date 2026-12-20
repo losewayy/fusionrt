@@ -6,6 +6,7 @@
 #include <chrono>
 #include <iostream>
 #include <limits>
+#include <utility>
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -90,8 +91,11 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
         result.cancelled = true;
 
     auto sampling = options.sampling;
-    const float repetition = sampling.repeat_penalty == 1.0f ? bd.repetition_penalty : sampling.repeat_penalty;
-    sampling.repeat_penalty = 1.0f;  // Apply to logits before both confidence and candidate selection.
+    // CLI and server resolve model defaults before generation. Zero presence
+    // and unit repetition are valid explicit overrides. Apply both once to
+    // the logits used for confidence and sampling.
+    const float presence = std::exchange(sampling.presence_penalty, 0.0f);
+    const float repetition = std::exchange(sampling.repeat_penalty, 1.0f);
     std::mt19937_64 rng(sampling.seed);
     std::vector<DiffusionCandidate> candidates(width);
     std::vector<int32_t> block(width), seen;
@@ -130,7 +134,7 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
                 row[bd.mask_token] = -std::numeric_limits<float>::infinity();
                 for (const int id : seen) {
                     float& logit = row[id];
-                    logit -= bd.presence_penalty;
+                    logit -= presence;
                     logit = logit < 0 ? logit * repetition : logit / repetition;
                 }
                 const int pos = result.generated_tokens + i + 1;

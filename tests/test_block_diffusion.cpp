@@ -56,6 +56,8 @@ void write_clover_fixture(const FixtureDir& dir, bool inline_preview) {
     Weights weights{{"token_embd.weight", filled({vocab, H}, 1.f)},
                     {"output_norm.weight", filled({H}, 1.f)}, {"output.weight", filled({vocab, H})}};
     std::fill_n(weights.back().second.data<float>() + 2 * H, H, 2.0f);
+    // Runner-up trails token 2 by about one logit after the output norm.
+    std::fill_n(weights.back().second.data<float>() + 3 * H, H, 1.97f);
     for (int i = 0; i < 2; ++i) {
         const auto p = "blk." + std::to_string(i) + ".";
         auto add = [&](const char* name, std::initializer_list<int64_t> shape, float value = 0.f) {
@@ -354,6 +356,16 @@ void test_block_diffusion_cuda(CudaContext& ctx) {
     const auto eos = model.generate_cuda(ctx, prompt, 5, true, false, &stats, false, 0, 2, options);
     require(eos == std::vector<int32_t>({1, 2, 3, 2}) && emitted.empty() &&
             stats.diffusion_rounds == 4 && stats.diffusion_replay_rows == 0, "Diffusion EOS stops after full block resolution");
+    options.on_token = {};
+    const auto continuation = [&](float presence, float repetition) {
+        options.sampling.presence_penalty = presence;
+        options.sampling.repeat_penalty = repetition;
+        return model.generate_cuda(ctx, prompt, 5, true, false, nullptr, false, 0, -1, options);
+    };
+    auto penalized = out;
+    penalized.back() = 3;
+    require(continuation(1.5f, 1.f) == penalized && continuation(0.f, 1.05f) == penalized &&
+            continuation(0.f, 1.f) == out, "Diffusion penalties must respect request overrides on the next block");
     require(model.generate_cuda(ctx, prompt, 5) == ar, "Block preview must not change subsequent AR generation");
     std::cout << "  [PASS] CUDA Clover generation, replay, and autoregressive isolation\n";
 }
