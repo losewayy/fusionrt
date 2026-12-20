@@ -1224,7 +1224,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         if (reuse) {
             if (pos > prompt_len) {
                 // After speculative rollback, the last verify logit can belong to a discarded row.
-                executor_->save_prefix_checkpoint(ctx, pos,
+                executor_->save_decode_checkpoint(ctx, pos,
                     (native_mtp || provider) && speculative ? nullptr : &executor_->logits());
             }
             sessions_->retain_tokens({tokens.data(), static_cast<size_t>(pos)}, use_fused, images);

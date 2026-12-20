@@ -333,7 +333,7 @@ void test_prompt_retries(CudaContext& ctx) {
     run(2);
     // Both slots include generated tokens. Retrying the newer prompt must not
     // evict the older one to make a second copy of the same prompt.
-    require(run(2) == 1 && run(1) == 1, "Retry evicted an unrelated cached prompt");
+    require(run(2) == 0 && run(1) == 0, "Retry evicted an unrelated cached prompt");
 }
 
 void test_served_batch(CudaContext& ctx, DType dtype, int width, bool mixed = false) {

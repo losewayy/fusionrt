@@ -1365,7 +1365,8 @@ bool CudaSessionManager::is_canonical_prompt_checkpoint(int tokens) const {
 void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits,
                                               const Tensor& mtp_hidden, bool pinned, bool canonical_prompt) {
     auto& slot = active();
-    if (tokens <= 0 || (!needs_checkpoint(slot) && !mtp_hidden.data)) return;
+    const bool logits_only = !needs_checkpoint(slot) && !mtp_hidden.data;
+    if (tokens <= 0 || (logits_only && !logits)) return;
     const auto& q4 = weights_.config().qwen4exp;
     if (q4.enabled() && slot.qwen4exp.committed_tokens != tokens) return;
     if (mtp_hidden.data && slot.mtp_kv_valid_len < tokens) return;
@@ -1388,6 +1389,12 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
     constexpr size_t max_checkpoints = 12;
     constexpr size_t max_pinned_checkpoints = 2;
     auto& checkpoints = slot.checkpoints;
+    // KV-only slots need just the latest prompt row. Never displace recurrent
+    // or MTP state to make room for an optional retry.
+    if (logits_only) {
+        std::erase_if(checkpoints, [](const auto& entry) { return !entry.snapshot->mtp_hidden_bytes; });
+        if (checkpoints.size() >= max_checkpoints) return;
+    }
     checkpoints.reserve(max_checkpoints + 1);
     const bool keep_pinned = pinned || std::any_of(checkpoints.begin(), checkpoints.end(),
         [=](const auto& entry) { return entry.tokens == tokens && entry.pinned; });
@@ -1431,7 +1438,7 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         snapshot->data.reset(device_dst);
         copy_snapshot(device_dst, cudaMemcpyDeviceToDevice);
     } else if (payload_bytes) {
-        auto* host_dst = allocate_host_checkpoint(*snapshot, &slot);
+        auto* host_dst = allocate_host_checkpoint(*snapshot, logits_only ? nullptr : &slot);
         if (!host_dst) return;
         copy_snapshot(host_dst, cudaMemcpyDeviceToHost);
         ctx.synchronize();
@@ -1589,6 +1596,17 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             }
         } else if (!needs_checkpoint(layout)) {
             candidate.prefix = image_prefix_boundary(images, std::min(common, length - !state_only));
+            // Replaying the last token with decode math can change both its
+            // logits and its quantized KV. Restore the original row on an exact hit.
+            if (allow_cached_logits && common == length) {
+                for (const auto& checkpoint : checkpoints) {
+                    if (checkpoint.tokens != length || !complete(checkpoint) ||
+                        !exact_logits(*checkpoint.snapshot)) continue;
+                    candidate.prefix = length;
+                    candidate.snapshot = checkpoint.snapshot;
+                    break;
+                }
+            }
         } else if (append && (common < length || state_only)) {
             candidate.prefix = common;
         } else {

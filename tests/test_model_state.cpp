@@ -94,6 +94,10 @@ CudaReviewTestAccess::CheckpointAllocator& CudaReviewTestAccess::checkpoint_allo
 size_t& CudaReviewTestAccess::checkpoint_reserve_override(FusionModel& model) {
     return model.sessions_->checkpoint_vram_reserve_override_;
 }
+void CudaReviewTestAccess::disable_checkpoint_storage(FusionModel& model) {
+    model.sessions_->allocate_checkpoint_ = [](void**, size_t) { return cudaErrorMemoryAllocation; };
+    model.sessions_->host_checkpoint_budget_bytes_ = 0;
+}
 CudaGraphExec& CudaReviewTestAccess::graph(FusionModel& model) { return model.executor_->work_.decode_graph; }
 }  // namespace fusionrt
 #endif
@@ -467,7 +471,7 @@ void test_wave3() {
     const std::vector<int32_t> repeated{1, 2, 5, 6, 7};
     const auto first_logits = tied.prefill_cached_cuda(ctx, repeated);
     const auto repeat = tied.prefill_cached_cuda(ctx, repeated, true, &prefilled);
-    check(prefilled == 1 && repeat == first_logits, "Dense exact repeat should replay one token with identical logits");
+    check(prefilled == 0 && repeat == first_logits, "Dense exact repeat should restore the original logits");
     ctx.weight_arena().reset();
     std::erase_if(weights, [](const auto& row) { return row.first.ends_with(".bias"); });
     FusionModel unbiased(HybridModelConfig{});
@@ -533,6 +537,22 @@ void test_cuda_session_slots() {
     hybrid.num_layers = 4;
     const auto mark = ctx.weight_arena().mark();
     int prefilled = 0;
+
+    ctx.set_kv_dtype(DType::NVFP4);
+    for (bool allow_checkpoint : {false, true}) {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(cfg);
+        model.init_synthetic(ctx);
+        if (!allow_checkpoint) CudaReviewTestAccess::disable_checkpoint_storage(model);
+        std::vector<int32_t> prompt(kKvPageTokens + 1, 1);
+        const auto first = model.prefill_cached_cuda(ctx, prompt);
+        const auto retry = model.prefill_cached_cuda(ctx, prompt, true, &prefilled);
+        if (prefilled != (allow_checkpoint ? 0 : 1) || (allow_checkpoint && first != retry))
+            throw std::runtime_error("Dense retry must restore exact logits or replay when storage is unavailable");
+        prompt.back() = 2;
+        model.prefill_cached_cuda(ctx, prompt, true, &prefilled);
+        if (prefilled != 1) throw std::runtime_error("Changed last token reused stale logits");
+    }
 
     auto verify_dense_fork = [&] {
         FusionModel model(cfg);
@@ -687,7 +707,7 @@ void test_cuda_session_slots() {
             throw std::runtime_error("LRU eviction must return unreferenced pages to the free list");
         }
         model.prefill_cached_cuda(ctx, a, true, &prefilled);
-        if (prefilled != 1) throw std::runtime_error("LRU eviction must keep the most recently used slot");
+        if (prefilled != 0) throw std::runtime_error("LRU eviction must keep the most recently used slot");
         model.prefill_cached_cuda(ctx, b, true, &prefilled);
         const auto reused = model.cuda_cache_memory();
         if (prefilled != 150 || reused.kv_pages != 5 || reused.kv_reserved_bytes != before.kv_reserved_bytes) {

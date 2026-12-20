@@ -51,6 +51,9 @@ public:
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false,
                                 bool canonical_prompt = false);
+    void save_decode_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits) {
+        if (capture_mtp_hidden_ || sessions_.needs_checkpoint()) save_prefix_checkpoint(ctx, tokens, logits);
+    }
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
     std::vector<CudaPrefixImage> prefix_images(CudaContext&, std::span<const InputEmbedding>) const;

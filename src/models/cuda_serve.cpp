@@ -146,7 +146,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 if (keep && turn.pos > stats.prompt_tokens) {
                     // Fused rows have no recurrent/NextN checkpoint. The scalar
                     // workspace logits may belong to an unrelated request.
-                    if (!fused_step) executor_->save_prefix_checkpoint(ctx, turn.pos, &executor_->logits());
+                    if (!fused_step) executor_->save_decode_checkpoint(ctx, turn.pos, &executor_->logits());
                     sessions_->retain_tokens(std::span(turn.tokens).first(turn.pos), true, *turn.images);
                 } else if (cancelled && turn.reuse()) {
                     const int limit = turn.prefilling ? turn.pos : stats.prompt_tokens;
