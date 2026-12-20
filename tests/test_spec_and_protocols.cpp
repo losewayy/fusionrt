@@ -2204,6 +2204,24 @@ void test_stage7b_images_and_protocols() {
     const auto decoded16 = decode_image_base64(png16);
     if (decoded16.width != 1 || decoded16.height != 1 || decoded16.rgb.size() != 3)
         throw std::runtime_error("WIC did not decode a valid 16-bit PNG");
+    // Uncompressed grayscale TIFF with six distinct pixels and IFD orientation.
+    const std::array<std::string_view, 8> oriented{
+        "123456", "214365", "654321", "563412", "135246", "531642", "642531", "246135"};
+    for (uint8_t tag = 1; tag <= oriented.size(); ++tag) {
+        const std::vector<uint8_t> tiff{
+            'I','I',42,0,8,0,0,0, 10,0,
+            0,1,3,0,1,0,0,0,2,0,0,0,    1,1,3,0,1,0,0,0,3,0,0,0,
+            2,1,3,0,1,0,0,0,8,0,0,0,    3,1,3,0,1,0,0,0,1,0,0,0,
+            6,1,3,0,1,0,0,0,1,0,0,0,    17,1,4,0,1,0,0,0,134,0,0,0,
+            18,1,3,0,1,0,0,0,tag,0,0,0, 21,1,3,0,1,0,0,0,1,0,0,0,
+            22,1,4,0,1,0,0,0,3,0,0,0,   23,1,4,0,1,0,0,0,6,0,0,0,
+            0,0,0,0, '1','2','3','4','5','6'};
+        const auto decoded = decode_image(tiff);
+        std::string pixels;
+        for (size_t i = 0; i < decoded.rgb.size(); i += 3) pixels += static_cast<char>(decoded.rgb[i]);
+        if (pixels != oriented[tag - 1] || decoded.width != (tag < 5 ? 2 : 3) || decoded.height != (tag < 5 ? 3 : 2))
+            throw std::runtime_error("WIC image orientation " + std::to_string(tag) + " yielded " + pixels);
+    }
 #else
     reject_png(png16, "Unsupported PNG bit depth or interlacing");
 #endif

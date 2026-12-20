@@ -406,6 +406,30 @@ struct ComPtr {
     explicit operator bool() const { return p != nullptr; }
 };
 
+WICBitmapTransformOptions image_orientation(IWICBitmapFrameDecode* frame) {
+    ComPtr<IWICMetadataQueryReader> reader;
+    if (FAILED(frame->GetMetadataQueryReader(reader.put()))) return WICBitmapTransformRotate0;
+    // EXIF orientation (IFD tag 274) lives under APP1 in JPEG and directly
+    // under the frame in TIFF. Missing and unknown values keep the raster.
+    for (const auto path : {L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}"}) {
+        PROPVARIANT value{};
+        const auto hr = reader->GetMetadataByName(path, &value);
+        const auto tag = SUCCEEDED(hr) && value.vt == VT_UI2 ? value.uiVal : 0;
+        PropVariantClear(&value);
+        switch (tag) {
+        case 2: return WICBitmapTransformFlipHorizontal;
+        case 3: return WICBitmapTransformRotate180;
+        case 4: return WICBitmapTransformFlipVertical;
+        // WIC applies the flip before the clockwise rotation.
+        case 5: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipVertical);
+        case 6: return WICBitmapTransformRotate90;
+        case 7: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+        case 8: return WICBitmapTransformRotate270;
+        }
+    }
+    return WICBitmapTransformRotate0;
+}
+
 std::optional<Image> decode_wic(Bytes bytes) {
     if (bytes.size() > static_cast<size_t>(UINT32_MAX)) return std::nullopt;
     const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -443,6 +467,13 @@ std::optional<Image> decode_wic(Bytes bytes) {
         source = scaler.p;
         w = scaled_w;
         h = scaled_h;
+    }
+    ComPtr<IWICBitmapFlipRotator> oriented;
+    if (const auto transform = image_orientation(frame.p); transform != WICBitmapTransformRotate0) {
+        if (FAILED(factory->CreateBitmapFlipRotator(oriented.put())) ||
+            FAILED(oriented->Initialize(source, transform)) || FAILED(oriented->GetSize(&w, &h)))
+            invalid("Could not apply image orientation with WIC");
+        source = oriented.p;
     }
     ComPtr<IWICFormatConverter> conv;
     if (FAILED(factory->CreateFormatConverter(conv.put()))) return std::nullopt;
