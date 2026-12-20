@@ -20,7 +20,7 @@ static_assert(Codec::kBlockSize == kLanes * 4);
 
 __global__ void pack_rows(const float4* x, BlockQ8_1* packed, int size) {
     const int v = blockIdx.x * blockDim.x + threadIdx.x;
-    if (v < size / 4) store_q8_1x4<true, false, true>(x[v], packed + v / 8);
+    if (v < size / 4) store_q8_1x4<true>(x[v], packed + v / 8);
 }
 
 // A thread owns both nibbles of each byte of one physical word. Their
@@ -144,7 +144,7 @@ __device__ __forceinline__ void project_ranks(const RankedMoe& p, const int* ran
         if (threadIdx.x < kGroup / 4) {
             #pragma unroll
             for (int j = 0; j < Count; ++j)
-                store_q8_1x4<true, false, true>(values[j][threadIdx.x],
+                store_q8_1x4<true>(values[j][threadIdx.x],
                     act + ranks[j] * (intermediate / kGroup) + blockIdx.x);
         }
     } else {
@@ -264,7 +264,7 @@ void project_single_gate(RankedMoe p, const BlockQ8_1* input, BlockQ8_1* act) {
         gate[i] = moe_math::silu_up(gate[i], up[i]);
         __syncwarp();
         if (i < kGroup / 4)
-            store_q8_1x4<true, false, true>(plane[0][i], act + rank * (columns / kGroup) + blockIdx.x);
+            store_q8_1x4<true>(plane[0][i], act + rank * (columns / kGroup) + blockIdx.x);
     }
 }
 

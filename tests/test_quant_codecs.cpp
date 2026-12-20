@@ -450,7 +450,44 @@ static void test_cuda_cold_codec_batch(CudaContext& ctx) {
 #include "test_cuda_streamed_experts.inc"
 #include "test_moe_window.h"
 
+static void test_indexed_moe_tiny_activation(CudaContext& ctx) {
+    // With unit weights each projection sums 32 copies of 2^-66. SiLU rounds
+    // to half the gate, so the product is 2^-123 and 127 / peak overflows.
+    constexpr int width = 32;
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+    HostTensor ones({width, width}, DType::Q8_0);
+    for (int i = 0; i < width; ++i) {
+        auto& block = ones.data<BlockQ8_0>()[i];
+        block.d = fp32_to_fp16(1.f);
+        std::fill_n(block.qs, width, 1);
+    }
+    const auto weights = ctx.upload(ones, false);
+    const auto route = ctx.upload(model_io::make_ones_f32({1}), false);
+    HostTensor id({1}, DType::I32);
+    id.data<int32_t>()[0] = 0;
+    const auto index = ctx.upload(id, false);
+    // Include the neighboring power of two with a finite reciprocal.
+    for (float value : {0x1p-65f, 0x1p-66f}) {
+        HostTensor input({1, width}, DType::F32);
+        std::fill_n(input.data<float>(), width, value);
+        const auto x = ctx.upload(input, false);
+        const auto act = arena.alloc_tensor({1, width}, DType::F32);
+        const auto out = arena.alloc_tensor({1, width}, DType::F32);
+        cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), index.ptr<int32_t>(), weights.ptr(), DType::Q8_0,
+            weights.ptr(), DType::Q8_0, weights.ptr(), DType::Q8_0, route.ptr<float>(), out.ptr<float>(),
+            act.ptr<float>(), width, width, 1, 1, ctx.stream(), 0, false, nullptr, nullptr, nullptr, 1, &arena);
+        const auto result = ctx.download(out);
+        const float gate = value * width;
+        const float expected = ((gate * 0.5f * gate) * (1.f / 127.f)) * (127 * width);
+        for (int i = 0; i < width; ++i)
+            if (result.data<float>()[i] != expected)
+                throw std::runtime_error("Indexed MoE lost a finite Q8_1 activation near reciprocal overflow");
+    }
+}
+
 void test_cuda_weight_codecs(CudaContext& ctx) {
+    test_indexed_moe_tiny_activation(ctx);
     test_cuda_cold_codec_batch(ctx);
     test_cuda_streamed_codec_experts(ctx);
     test_cuda_moe_window(ctx);

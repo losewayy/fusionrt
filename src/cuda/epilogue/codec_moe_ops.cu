@@ -722,7 +722,7 @@ __device__ __forceinline__ float4 quant_residual(const float* x, const float* re
     return v;
 }
 
-template<bool Aligned, bool Normalize, bool ExactReciprocal = false>
+template<bool Aligned, bool Normalize, bool MatchCpu = false>
 __device__ __forceinline__ void emit_quant_x(float4 v, const float* norm, float* res_out,
                                              BlockQ8_1* out, int i, float inv) {
     if (res_out) {
@@ -738,7 +738,7 @@ __device__ __forceinline__ void emit_quant_x(float4 v, const float* norm, float*
         const float4 w = load_quant_input<Aligned>(norm, i);
         v = make_float4(v.x * inv * w.x, v.y * inv * w.y, v.z * inv * w.z, v.w * inv * w.w);
     }
-    store_q8_1x4<ExactReciprocal>(v, out + i / 8);
+    store_q8_1x4<MatchCpu>(v, out + i / 8);
 }
 
 // Keep the 256-thread RMS reduction and the order within each float4.
@@ -814,14 +814,14 @@ __global__ void k_quantize_x_q8_1_decode_norm(const float* x, const float* res_b
     }
 }
 
-template<bool Aligned, bool ExactReciprocal>
+template<bool Aligned, bool MatchCpu>
 __global__ void k_quantize_x_q8_1_pointwise(const float* x, const float* res, float* res_out,
                                             BlockQ8_1* out, int K, bool add_zero) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= K / 4) return;
     const auto row = static_cast<int64_t>(blockIdx.y) * K;
     const float4 v = quant_residual<Aligned>(x + row, res ? res + row : nullptr, i, add_zero);
-    emit_quant_x<Aligned, false, ExactReciprocal>(
+    emit_quant_x<Aligned, false, MatchCpu>(
         v, nullptr, res_out ? res_out + row : nullptr, out + row / 32, i, 1.f);
 }
 
@@ -883,7 +883,7 @@ void gemma_ple_gate_q8_1(const float* gate, const float* inputs, void* out,
         k_ple_gate_q8_1<false><<<grid, threads, 0, stream>>>(gate, inputs, static_cast<BlockQ8_1*>(out), width, input_stride);
 }
 
-template<bool ExactReciprocal = false>
+template<bool MatchCpu = false>
 static void quantize_x_q8_1_impl(const float* x, const float* res_b, const float* norm_w, float* res_out,
                                  void* q8_out, int M, int K, float eps, cudaStream_t stream, bool decode_rows) {
     auto* out = static_cast<BlockQ8_1*>(q8_out);
@@ -910,7 +910,7 @@ static void quantize_x_q8_1_impl(const float* x, const float* res_b, const float
             for (int first = 0; first < M;) {
                 const int rows = std::min(65535, M - first);
                 const auto offset = static_cast<int64_t>(first) * K;
-                k_quantize_x_q8_1_pointwise<Aligned, ExactReciprocal><<<dim3(tiles, rows), threads, 0, stream>>>(
+                k_quantize_x_q8_1_pointwise<Aligned, MatchCpu><<<dim3(tiles, rows), threads, 0, stream>>>(
                     x + offset, res_b ? res_b + offset : nullptr, res_out ? res_out + offset : nullptr,
                     out + offset / 32, K, add_zero);
                 first += rows;
@@ -1002,7 +1002,7 @@ void moe_indexed_swiglu_gemv(
                 const auto h = static_cast<size_t>(first) * hidden;
                 const auto r = static_cast<size_t>(first) * top_k;
                 float* act = scratch_inter + r * inter;
-                // Use the CPU expert's reciprocal rounding on both projections.
+                // Match CPU reciprocal rounding and overflow handling on both projections.
                 quantize_x_q8_1_impl<true>(x + h, nullptr, nullptr, nullptr, q8, count, hidden, 0.0f, stream, false);
                 dispatch_moe_gate_up_q8_1(gate_type, q8, topk_idx + r,
                     static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), act,
