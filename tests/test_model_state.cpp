@@ -1266,15 +1266,45 @@ void test_cuda_session_slots() {
             const auto alternate = dtype == DType::F16 ? DType::F32 : DType::F16;
             replay(archive_cfg, seed, alternate);
             if (cached) throw std::runtime_error("Disk cache accepted changed KV dtype");
-            for (const auto& item : std::filesystem::directory_iterator(persistent)) {
-                if (item.path().extension() != ".frtkv") continue;
-                std::fstream corrupt(item.path(), std::ios::binary | std::ios::in | std::ios::out);
-                corrupt.seekg(-5, std::ios::end);
-                char b = 0;
-                corrupt.get(b);
-                corrupt.seekp(-5, std::ios::end);
-                corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
+            const auto corrupt_snapshots = [](const auto& directory) {
+                for (const auto& item : std::filesystem::directory_iterator(directory)) {
+                    if (item.path().extension() != ".frtkv") continue;
+                    std::fstream corrupt(item.path(), std::ios::binary | std::ios::in | std::ios::out);
+                    corrupt.seekg(-5, std::ios::end);
+                    char b = 0;
+                    corrupt.get(b);
+                    corrupt.seekp(-5, std::ios::end);
+                    corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
+                }
+            };
+            // A bad exact match must not hide the valid shorter recurrent checkpoint.
+            const auto mixed = root / "mixed";
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                ctx.set_kv_dtype(dtype);
+                FusionModel model(archive_cfg);
+                model.configure_kv_disk_cache(mixed, 64 * mib, 1024);
+                model.init_synthetic(ctx, seed);
+                turn(model, again, 2);
+                model.flush_kv_disk_cache(ctx);
             }
+            corrupt_snapshots(mixed);
+            for (const auto& item : std::filesystem::directory_iterator(persistent))
+                if (item.path().extension() == ".frtkv")
+                    std::filesystem::copy_file(item.path(), mixed / item.path().filename());
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(archive_cfg);
+                model.configure_kv_disk_cache(mixed, 64 * mib, 1024);
+                model.init_synthetic(ctx, seed);
+                const auto recovered = turn(model, again, 2, &cached);
+                const auto stats = model.cuda_cache_memory().disk_prefix;
+                if (recovered != reference || cached != expected || stats.attempts != 2 || stats.hits != 1 ||
+                    stats.restored_tokens != static_cast<uint64_t>(expected))
+                    throw std::runtime_error("Corrupted longer snapshot masked a valid shorter prefix");
+            }
+            std::filesystem::remove_all(mixed);
+            corrupt_snapshots(persistent);
             const auto fallback = replay(archive_cfg, seed, dtype, true);
             if (cached || fallback != reference) throw std::runtime_error("Corrupted disk cache did not recompute");
             // Verify NVFP4 KV + GDN recurrent snapshot round-trips bit-exactly via persistent disk cache.

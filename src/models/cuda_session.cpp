@@ -1652,56 +1652,73 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     if (kv_disk_cache_ && model_disk_identity_ && images.empty() && length > best.prefix) {
         kv_disk_cache_->update_index_after_write(false);
         const auto key = disk_key(use_fused);
-        std::optional<KvDiskCache::Entry> disk_hit;
-        int disk_common = best.prefix;
-        for (const auto& entry : kv_disk_cache_->entries()) {
-            if (entry.key != key || entry.tokens.size() < kv_disk_cache_->min_tokens()) continue;
-            const auto matched = std::mismatch(prompt.begin(), prompt.end(), entry.tokens.begin(), entry.tokens.end());
-            int common = static_cast<int>(matched.first - prompt.begin());
-            if (needs_checkpoint(active()) || mtp_hidden) {
-                // A shared chat template alone cannot restore recurrent state.
-                // Rank by a usable checkpoint before discarding the live slot.
-                int usable = 0;
-                for (const auto& endpoint : entry.endpoints) {
-                    const int at = static_cast<int>(endpoint.tokens);
-                    if (at <= usable || at > common ||
-                        (mtp_hidden && endpoint.tokens > entry.mtp_valid)) continue;
-                    if (at == length && !state_only &&
-                        (!allow_cached_logits || !logits.data || endpoint.logits != logits.nbytes())) continue;
-                    usable = at;
+        bool prepared = false;
+        for (;;) {
+            const KvDiskCache::Entry* match = nullptr;
+            int disk_common = best.prefix;
+            for (const auto& entry : kv_disk_cache_->entries()) {
+                if (entry.key != key || entry.tokens.size() < kv_disk_cache_->min_tokens()) continue;
+                const auto matched = std::mismatch(prompt.begin(), prompt.end(), entry.tokens.begin(), entry.tokens.end());
+                int common = static_cast<int>(matched.first - prompt.begin());
+                if (needs_checkpoint(active()) || mtp_hidden) {
+                    // A shared chat template alone cannot restore recurrent state.
+                    // Rank by a usable checkpoint before discarding the live slot.
+                    int usable = 0;
+                    for (const auto& endpoint : entry.endpoints) {
+                        const int at = static_cast<int>(endpoint.tokens);
+                        if (at <= usable || at > common ||
+                            (mtp_hidden && endpoint.tokens > entry.mtp_valid)) continue;
+                        if (at == length && !state_only &&
+                            (!allow_cached_logits || !logits.data || endpoint.logits != logits.nbytes())) continue;
+                        usable = at;
+                    }
+                    common = usable;
                 }
-                common = usable;
+                if (common > disk_common || (match && common == disk_common && entry.bytes < match->bytes)) {
+                    disk_common = common;
+                    match = &entry;
+                }
             }
-            if (common > disk_common) {
-                disk_common = common;
-                disk_hit = entry;
-            }
-        }
-        if (disk_hit) {
-            // Import uses the destination's layer tables. Unpublished or corrupt page data
-            // is dropped before inference sees it; the normal cold path follows on failure.
+            if (!match) break;
+            // Archiving the destination can refresh the index. Keep the selected
+            // entry alive and release the destination only on the first try.
+            const auto disk_hit = *match;
             auto& destination = active();
-            if (cuda_slots_.size() == 1 && secondary_cache_slot_enabled_ &&
-                destination.cached_tokens.size() >= kProtectedPrefixTokens)
-                archive_slot(ctx, destination, mtp_hidden != nullptr, 0);
-            cuda_kv_pool_.truncate(destination.pages, 0);
-            clear_cuda_history();
-            spill_orphaned_archive_pages(ctx);
-            best = {};
-            ++disk_prefix_.attempts;
-            if (auto restored = load_disk_archive(ctx, destination, *disk_hit, disk_common)) {
-                const auto index = archived_slots_.size();
-                restored->cached_fused = use_fused;
-                evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
-                    use_fused, restored->last_used, restored->pages, restored->checkpoints,
-                    restored->mtp_kv_valid_len, destination);
-                if (best.prefix) {
-                    archived_slots_.push_back(std::move(*restored));
-                    imported_prefix = true;
-                } else cuda_kv_pool_.truncate(restored->pages, 0);
-            } else {
-                kv_disk_cache_->forget(disk_hit->path);
+            if (!prepared) {
+                if (cuda_slots_.size() == 1 && secondary_cache_slot_enabled_ &&
+                    destination.cached_tokens.size() >= kProtectedPrefixTokens)
+                    archive_slot(ctx, destination, mtp_hidden != nullptr, 0);
+                cuda_kv_pool_.truncate(destination.pages, 0);
+                clear_cuda_history();
+                spill_orphaned_archive_pages(ctx);
+                best = {};
+                prepared = true;
             }
+            ++disk_prefix_.attempts;
+            std::optional<ArchivedSlot> restored;
+            try {
+                restored = load_disk_archive(ctx, destination, disk_hit, disk_common);
+            } catch (const std::exception& e) {
+                // A resource failure does not establish that the file is bad.
+                std::clog << "KV disk cache restore: " << e.what() << '\n';
+                break;
+            }
+            if (!restored) {
+                // Failed reads and invalid snapshots have already released their
+                // pages. Remove only the index entry, then try the next prefix.
+                kv_disk_cache_->forget(disk_hit.path);
+                continue;
+            }
+            const auto index = archived_slots_.size();
+            restored->cached_fused = use_fused;
+            evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
+                use_fused, restored->last_used, restored->pages, restored->checkpoints,
+                restored->mtp_kv_valid_len, destination);
+            if (best.prefix) {
+                archived_slots_.push_back(std::move(*restored));
+                imported_prefix = true;
+            } else cuda_kv_pool_.truncate(restored->pages, 0);
+            break;
         }
     }
 

@@ -291,10 +291,9 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
         loaded.last_used = ++slot_clock_;
         kv_disk_cache_->mark_used(entry.path);
         return loaded;
-    } catch (const std::exception& e) {
+    } catch (...) {
         cuda_kv_pool_.truncate(loaded.pages, 0);
-        std::clog << "KV disk cache restore: " << e.what() << '\n';
-        return {};
+        throw;
     }
 }
 
