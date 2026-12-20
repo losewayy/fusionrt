@@ -807,21 +807,27 @@ std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const 
     // Charge whole independent sequences, even if prefix pages happen to be shared.
     // Host spill can store idle prefixes; an active attention page table needs device pages.
     if (budget && bytes && pages + leased_pages_ > budget / bytes) return std::nullopt;
-    const auto victim_rank = [](const CudaSession& s) {
-        return std::pair(s.cached_tokens.size() >= kProtectedPrefixTokens, s.last_used);
-    };
     const auto end = cuda_slots_.size();
     size_t target = end, append = end;
+    std::tuple<bool, bool, bool, uint64_t> best_rank{};
     for (size_t i = 0; i < end; ++i) {
         const auto& slot = cuda_slots_[i];
         if (slot && slot->leased_pages) continue;
-        if (target == end || (cuda_slots_[target] && (!slot || victim_rank(*slot) < victim_rank(*cuda_slots_[target]))))
+        const size_t cached = slot ? slot->cached_tokens.size() : 0;
+        const size_t common = cached && slot->cached_fused
+            ? matching_cuda_prefix(reusable_prompt, images, slot->cached_tokens, slot->cached_images) : 0;
+        // A retry matches the prompt but not the previous answer. With no free
+        // slot, replace that answer before evicting another prompt of the same
+        // protection class. prepare_prefix still validates all KV/checkpoints.
+        const bool retry = common && common == reusable_prompt.size();
+        const auto rank = std::tuple(cached != 0, cached >= kProtectedPrefixTokens, !retry,
+                                     slot ? slot->last_used : 0);
+        if (target == end || rank < best_rank) {
             target = i;
-        // Prefer in-place continuation on an idle slot; otherwise prepare_prefix
-        // can still fork the best partial prefix (including from a leased slot).
-        if (slot && slot->cached_fused && !slot->cached_tokens.empty() &&
-            matching_cuda_prefix(reusable_prompt, images, slot->cached_tokens, slot->cached_images) ==
-                static_cast<int>(slot->cached_tokens.size()) &&
+            best_rank = rank;
+        }
+        // Prefer an in-place continuation, which can retain live recurrent state.
+        if (cached && common == cached &&
             (append == end || std::pair(slot->cached_tokens.size(), slot->last_used) >
                               std::pair(cuda_slots_[append]->cached_tokens.size(), cuda_slots_[append]->last_used)))
             append = i;

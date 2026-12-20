@@ -313,6 +313,29 @@ void test_decode_logits(CudaContext& ctx, DType dtype) {
     }
 }
 
+void test_prompt_retries(CudaContext& ctx) {
+    auto rewind = ctx.weight_arena().scoped_rewind();
+    FusionModel model(decode_config(DType::Q4_A));
+    model.set_num_slots(2);
+    model.init_synthetic(ctx, 307);
+    const auto run = [&](int32_t id) {
+        const std::vector<int32_t> prompt{11, 12, id, 14, 15};
+        GenerationStats stats;
+        GenerationOptions options;
+        options.reuse_prefix = true;
+        options.on_token = [](int32_t) { return true; };
+        auto turn = model.serve_cuda_steps(ctx, prompt, 3, false, stats, options);
+        for (auto progress = turn(); progress != GenerationProgress::done; progress = turn())
+            require(progress == GenerationProgress::more, "Unexpected wait for an idle slot");
+        return stats.prefilled_tokens;
+    };
+    run(1);
+    run(2);
+    // Both slots include generated tokens. Retrying the newer prompt must not
+    // evict the older one to make a second copy of the same prompt.
+    require(run(2) == 1 && run(1) == 1, "Retry evicted an unrelated cached prompt");
+}
+
 void test_served_batch(CudaContext& ctx, DType dtype, int width, bool mixed = false) {
     auto rewind = ctx.weight_arena().scoped_rewind();
     const auto cfg = decode_config(dtype);
@@ -454,6 +477,7 @@ int main() {
         test_sam_verify_decode_math(ctx);
         for (int width = 2; width <= 8; ++width) test_served_batch(ctx, DType::Q4_A, width);
         test_served_batch(ctx, DType::Q4_A, 4, true);
+        test_prompt_retries(ctx);
         std::cout << "[PASS] Fused CUDA decode through serving (M=2..8), exact component logits, "
                      "SAM rollback, paged append/CoW and prefill/attention parity\n";
         return 0;
