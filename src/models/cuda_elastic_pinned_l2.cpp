@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <syncstream>
 #include <utility>
 
 #ifdef _WIN32
@@ -417,11 +418,12 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
 
     if (!stop.stop_requested() && cursor > 0) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::clog << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
-                  << " pinned_mib=" << ((cursor * unit) >> 20)
-                  << " bg_pack_ms=" << ms
-                  << " direct_io_planes=" << direct_io_planes.load(std::memory_order_relaxed)
-                  << " fallback_planes=" << fallback_planes.load(std::memory_order_relaxed) << '\n';
+        // Multiple pools can finish together. Keep each worker's counters on one line.
+        std::osyncstream(std::clog) << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
+                                    << " pinned_mib=" << ((cursor * unit) >> 20)
+                                    << " bg_pack_ms=" << ms
+                                    << " direct_io_planes=" << direct_io_planes.load(std::memory_order_relaxed)
+                                    << " fallback_planes=" << fallback_planes.load(std::memory_order_relaxed) << '\n';
     }
 }
 
