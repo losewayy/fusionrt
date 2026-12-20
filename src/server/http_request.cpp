@@ -8,6 +8,12 @@
 
 namespace fusionrt::http {
 
+std::optional<agent::Protocol> count_protocol(std::string_view path) {
+    if (path == "/v1/messages/count_tokens") return agent::Protocol::messages;
+    if (path == "/v1/responses/input_tokens") return agent::Protocol::responses;
+    return {};
+}
+
 RequestHead parse_request_head(std::string_view text, std::optional<agent::Protocol>& protocol) {
     RequestHead request;
     std::istringstream headers{std::string(text)};
@@ -19,7 +25,7 @@ RequestHead parse_request_head(std::string_view text, std::optional<agent::Proto
         throw std::invalid_argument("Expected an HTTP/1.0 or HTTP/1.1 request");
     }
     request.path.resize(std::min(request.path.find('?'), request.path.size()));
-    protocol.reset();
+    protocol = count_protocol(request.path);
     if (request.path == "/v1/chat/completions") protocol = agent::Protocol::chat;
     else if (request.path == "/v1/responses") protocol = agent::Protocol::responses;
     else if (request.path == "/v1/messages") protocol = agent::Protocol::messages;
@@ -73,10 +79,10 @@ JsonObject health_body(const std::string& model, const HybridModelConfig& cfg, i
             {"host_ssm_bytes", static_cast<int64_t>(cache.host_ssm_bytes)}};
 }
 
-std::vector<int32_t> encode_prompt(const BpeTokenizer& tokenizer, const std::string& text, int context) {
+std::vector<int32_t> encode_prompt(const BpeTokenizer& tokenizer, const std::string& text, std::optional<int> context) {
     auto prompt = tokenizer.encode(text);
     if (prompt.empty()) prompt.push_back(tokenizer.bos_id() >= 0 ? tokenizer.bos_id() : 0);
-    if (prompt.size() >= static_cast<size_t>(context)) throw prompt_context_error(prompt.size(), context);
+    if (context && prompt.size() >= static_cast<size_t>(*context)) throw prompt_context_error(prompt.size(), *context);
     return prompt;
 }
 

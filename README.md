@@ -44,6 +44,8 @@ CUDA `serve --lazy` defers loading weights until the first inference request pas
 
 On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes across restarts. Allow idle unload to finish before stopping the server. Resend the full history after restart and check `disk_prefix.hits` and `disk_prefix.restored_tokens` in `GET /health`. In-memory reuse also contributes to the request log’s `cached_tokens`.
 
+To size a text request before trimming history, send its body to `POST /v1/messages/count_tokens` or `POST /v1/responses/input_tokens`. Both return `input_tokens` without loading the model. See [input counting](docs/CLI_GUIDE.md#生成前计算输入长度) for cache accounting.
+
 For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
 
 Check `fusionrt_diagnostics` on the response or the stream event carrying `finish_reason`. A positive `spec_proposed` confirms the draft actually proposed tokens. With `--draft-model`, compare `draft_cached_tokens` and `draft_prefilled_tokens` to see how much prompt work the draft repeated. Vulkan can reuse the target prefix while the external draft still processes the entire prompt. See [request diagnostics](docs/CLI_GUIDE.md#请求级前缀复用) for the timing and DFlash 2 fields.

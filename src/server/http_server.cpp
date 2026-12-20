@@ -634,7 +634,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     // Preserve KV prefix cache when Agent clients shuffle identical tool definitions across turns.
     std::mutex tool_order_mutex;
     std::list<std::pair<std::vector<std::string>, std::vector<std::string>>> tool_order_lru;
-    auto stabilize_tools = [&](std::vector<agent::ToolDef>& tools) {
+    auto stabilize_tools = [&](std::vector<agent::ToolDef>& tools, bool remember) {
         if (tools.size() < 2) return;
         std::vector<std::string> sorted_names;
         sorted_names.reserve(tools.size());
@@ -644,7 +644,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         for (auto it = tool_order_lru.begin(); it != tool_order_lru.end(); ++it) {
             if (it->first == sorted_names) {
                 const auto canonical = it->second;
-                tool_order_lru.splice(tool_order_lru.begin(), tool_order_lru, it);
+                if (remember) tool_order_lru.splice(tool_order_lru.begin(), tool_order_lru, it);
                 std::vector<agent::ToolDef> reordered;
                 reordered.reserve(tools.size());
                 for (const auto& name : canonical) {
@@ -657,6 +657,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 return;
             }
         }
+        if (!remember) return;
         std::vector<std::string> order;
         order.reserve(tools.size());
         for (const auto& t : tools) order.push_back(t.name);
@@ -686,8 +687,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     };
     refresh_health();
 
-    auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
-                    const std::atomic_bool& cancelled, Telemetry::Turn& turn) -> InferenceTask {
+    const auto parse_body = [](Request& req) {
         JsonValue parsed = [&] {
             try {
                 return JsonValue::parse(req.body);
@@ -696,8 +696,20 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
         }();
         std::string{}.swap(req.body);
-        req.reservation.release();
         if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
+        return parsed;
+    };
+    const auto prepare_agent = [&](const JsonObject& obj, agent::Protocol protocol, bool counting) {
+        auto input = agent::parse_request(obj, protocol, vision && !counting);
+        stabilize_tools(input.tools, !counting);
+        auto rendered = agent::render_prompt(input, tokenizer, preset_images, &backend.behavior);
+        return std::pair{std::move(input), std::move(rendered)};
+    };
+
+    auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
+                    const std::atomic_bool& cancelled, Telemetry::Turn& turn) -> InferenceTask {
+        auto parsed = parse_body(req);
+        req.reservation.release();
         const auto& obj = parsed.as_object();
         // Validate the request before waking a sleeping or unloaded model.
         // The available context and speculation policy can change on load.
@@ -707,9 +719,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                              backend.active_speculation ? backend.active_speculation() : speculation};
         };
         if (protocol) {
-            auto input = agent::parse_request(obj, *protocol, vision);
-            stabilize_tools(input.tools);
-            const auto rendered = agent::render_prompt(input, tokenizer, preset_images, &backend.behavior);
+            auto [input, rendered] = prepare_agent(obj, *protocol, false);
             const auto sampling_res = agent::apply_sampling_defaults(input.generation.sampling, obj, rendered,
                                                                      tokenizer.sampling_defaults(), &backend.behavior);
             const auto sampling_json = sampling_res.to_json(input.generation.sampling);
@@ -918,6 +928,16 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 reply(write, "200 OK", JsonObject{{"object", "list"}, {"data", JsonArray{JsonObject{
                       {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"},
                       {"reasoning", reasoning}, {"behavior", behavior}}}}});
+            } else if (req->method == "POST" && http::count_protocol(req->path)) {
+                // Size even over-context requests before clients trim history.
+                // Never enter the inference queue or wake a lazy model.
+                if (!preset_images.empty()) throw std::invalid_argument("Token counting requires a text-only prompt");
+                const auto parsed = parse_body(*req);
+                const auto prepared = prepare_agent(parsed.as_object(), *protocol, true);
+                const auto ids = http::encode_prompt(tokenizer, prepared.second.text);
+                JsonObject result{{"input_tokens", static_cast<int64_t>(ids.size())}};
+                if (*protocol == agent::Protocol::responses) result["object"] = "response.input_tokens";
+                reply(write, "200 OK", result);
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
                 if (fatal_gpu_fault.load(std::memory_order_acquire)) {
                     error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);

@@ -45,6 +45,12 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 
 Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示实际格式。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 分别统计当前格式的 KV 容量和原始预留字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
 
+#### 生成前计算输入长度
+
+将文本请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`，读取响应顶层的 `input_tokens`。沿用生成时的系统提示、消息历史、工具定义和思考设置，服务会用本地模型的模板和分词器计算完整提示长度。超过当前上下文也能计数，方便客户端决定要裁掉多少历史。
+
+计数不进入推理队列，不会加载或唤醒模型。当前只支持文本，带图片或配置了预置图片时返回 400。计数包含可复用前缀。核对实际用量时，Responses 直接看 `usage.input_tokens`，Messages 要加上 `usage.cache_read_input_tokens`。
+
 #### 每轮最多调用一个工具
 
 默认允许模型在一轮里提出多个工具调用。需要按顺序执行时，在 `/v1/chat/completions` 或 `/v1/responses` 请求中设置 `"parallel_tool_calls": false`。`/v1/messages` 使用 `"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}`。

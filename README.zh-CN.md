@@ -44,6 +44,8 @@ CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，
 
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 
+裁剪会话历史前，可以将文本请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`。两个接口均返回 `input_tokens`，无需加载模型。缓存用量的核对方法见[生成前计算输入长度](docs/CLI_GUIDE.md#生成前计算输入长度)。
+
 使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
 
 查看响应或流中带 `finish_reason` 的事件里的 `fusionrt_diagnostics`。只有 `spec_proposed` 大于 0 才能确认草稿实际提出了候选。使用 `--draft-model` 时，查看 `draft_cached_tokens` 和 `draft_prefilled_tokens` 可区分草稿复用量与重算量。Vulkan 主模型即使命中前缀，独立草稿仍可能重算整个提示。耗时与 DFlash 2 窗口字段见[请求级前缀复用](docs/CLI_GUIDE.md#请求级前缀复用)。

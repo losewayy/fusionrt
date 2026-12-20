@@ -568,8 +568,12 @@ void test_thinking_and_prefix_anchor() {
 
     const auto chat_off = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"none","max_tokens":32})");
     const auto chat_min_sse = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"minimal","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}})");
-    const auto resp_low = post("/v1/responses", R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32})");
-    const auto msg_budget = post("/v1/messages", R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})");
+    const std::string resp_low_body = R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32})";
+    const auto resp_low_count = post("/v1/responses/input_tokens", resp_low_body);
+    const auto resp_low = post("/v1/responses", resp_low_body);
+    const std::string msg_budget_body = R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})";
+    const auto msg_budget_count = post("/v1/messages/count_tokens", msg_budget_body);
+    const auto msg_budget = post("/v1/messages", msg_budget_body);
     const auto close_retry = post(chat_route, R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"low","max_tokens":64})");
     const auto telemetry_raw = get("/v1/telemetry");
     const auto plain = post(text_route, R"({"prompt":"A repeated prefix for usage","max_tokens":32})");
@@ -675,6 +679,10 @@ void test_thinking_and_prefix_anchor() {
           "Responses HTTP usage must report cached_tokens and real reasoning_tokens");
     const auto msg_obj = parse_http_json(msg_budget);
     const auto& msg_usage = msg_obj.at("usage").as_object();
+    check(parse_http_json(msg_budget_count).at("input_tokens").as_int() ==
+              msg_usage.at("input_tokens").as_int() + msg_usage.at("cache_read_input_tokens").as_int() &&
+          parse_http_json(resp_low_count).at("input_tokens").as_int() == resp_usage.at("input_tokens").as_int(),
+          "Token counts must match rendered generation prompts including cached input");
     check(msg_obj.at("stop_reason").as_string() == "end_turn" &&
           msg_usage.at("cache_read_input_tokens").as_int() == 12 &&
           msg_usage.at("input_tokens").as_int() > 0,
@@ -798,9 +806,29 @@ void test_idle_lifecycle() {
     check(load_count == 0 && get_health().at("lifecycle").as_string() == "unloaded",
           "Invalid requests must leave a lazy model unloaded");
 
+    const auto count = [&](std::string_view route, const std::string& body) {
+        const auto raw = http_call("POST", route, body);
+        check(raw.starts_with("HTTP/1.1 200"), "Expected prompt count without loading: " + raw);
+        return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object();
+    };
+    const std::string long_input(cfg.dense.max_seq_len + 1, 'x');
+    const auto counted = count("/v1/responses/input_tokens", R"({"input":")" + long_input + R"("})");
+    check(counted.at("object").as_string() == "response.input_tokens" &&
+          counted.at("input_tokens").as_int() > cfg.dense.max_seq_len,
+          "Clients must be able to size an over-context prompt before truncating");
+    const std::string messages = R"({"system":"Sys","messages":[{"role":"user","content":"Hi"}]})";
+    const auto msg_count = count("/v1/messages/count_tokens?beta=true", messages);
+    const auto bad_count = http_call("POST", "/v1/messages/count_tokens", R"({"messages":[]})");
+    check(msg_count.at("input_tokens").as_int() > 2 && bad_count.starts_with("HTTP/1.1 400") &&
+          bad_count.find(R"("type":"error")") != std::string::npos && load_count == 0,
+          "Messages count must render the template, preserve protocol errors and avoid lazy loading");
+
     const auto first = http_call("POST", text_route, text_body("hi", false));
     check(first.starts_with("HTTP/1.1 200") && load_count == 1, "First request must lazy-load model");
     check(asleep.wait_for(3s) == std::future_status::ready, "Idle server never called the sleep hook");
+    check(count("/v1/messages/count_tokens", messages).at("input_tokens").as_int() ==
+              msg_count.at("input_tokens").as_int() && wake_count == 0,
+          "Counting must leave a sleeping model asleep");
     check(http_call("POST", text_route, R"({"prompt":"hi","n":2})").starts_with("HTTP/1.1 400") &&
           wake_count == 0, "Invalid generation options must leave a sleeping model asleep");
     const auto resumed = http_call("POST", text_route, text_body("hi", false));
