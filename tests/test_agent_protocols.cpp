@@ -998,6 +998,29 @@ declaration:{{ t.function.name }}{{ fmt_val(t.function.parameters) }}
             check(rejected, "Template JSON indentation must respect the output budget");
         }
 
+        {
+            const auto guarded = render_jinja_template(
+                "{% set today = current_date | default(strftime_now('today') if strftime_now is defined else none) %}"
+                "{{ today }}|{{ 'ok' if raise_exception is defined and missing is undefined else 'bad' }}", {});
+            check(guarded == "today|ok", "Jinja detects optional helpers without invoking them");
+            check(render_jinja_template(
+                "{% macro greet() %}hello{% endmacro %}"
+                "{% set clock = strftime_now %}"
+                "{{ greet() if greet is callable and clock is not none else 'bad' }} {{ clock('today') }}", {})
+                == "hello today", "Jinja macros and helper aliases are callable");
+            check(render_jinja_template(
+                "{% set clock = strftime_now %}{% macro strftime_now() %}local{% endmacro %}"
+                "{{ strftime_now() }} {{ clock('builtin') }}", {}) == "local builtin",
+                "Macro bindings preserve earlier helper aliases");
+            bool rejected_string = false;
+            try { (void)render_jinja_template("{{ clock('today') }}", {{"clock", "strftime_now"}}); }
+            catch (const JinjaError&) { rejected_string = true; }
+            check(rejected_string, "Jinja input strings cannot become helper references");
+            check(render_jinja_template(
+                "{% set strftime_now = none %}{{ 'ok' if strftime_now is none and strftime_now is not callable else 'bad' }}",
+                {}) == "ok", "Jinja local bindings shadow builtins");
+        }
+
         // 3f. Llama3/Mistral/Phi Jinja features: strftime_now, slice messages[1:], selectattr/rejectattr/map/join,
         //     block {% set %}, default(boolean=true), break/continue, and raise_exception error propagation.
         {

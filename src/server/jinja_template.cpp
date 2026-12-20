@@ -24,17 +24,25 @@ constexpr size_t kMaxEvalStepsCap = 50000000;
 constexpr size_t kMaxRangeLen = 1048576;
 constexpr size_t kMaxOutputBytes = 64 * 1024 * 1024;
 
+struct MacroDef;
+
 struct Value {
     JsonValue json;
     bool defined = true;
+    bool callable = false;  // Only the evaluator can bind a function name.
     std::shared_ptr<JsonObject> ns;  // Mutable Jinja namespace(...) reference.
+
+    const MacroDef* macro = nullptr;  // The parsed template owns macros throughout evaluation.
 
     static Value undef() {
         Value v;
         v.defined = false;
         return v;
     }
-    static Value from_json(JsonValue j) { return Value{std::move(j), true, {}}; }
+    static Value from_json(JsonValue j) { return Value{std::move(j), true, false, {}}; }
+    static Value function(const std::string& name, const MacroDef* macro = nullptr) {
+        return Value{JsonValue(name), true, true, {}, macro};
+    }
     static Value make_ns(JsonObject obj) {
         Value v;
         v.ns = std::make_shared<JsonObject>(std::move(obj));
@@ -44,7 +52,7 @@ struct Value {
     bool is_bool() const { return defined && !ns && json.is_bool(); }
     bool is_int() const { return defined && !ns && json.is_int(); }
     bool is_number() const { return defined && !ns && json.is_number(); }
-    bool is_string() const { return defined && !ns && json.is_string(); }
+    bool is_string() const { return defined && !callable && !ns && json.is_string(); }
     bool is_array() const { return defined && !ns && json.is_array(); }
     bool is_object() const { return defined && (ns != nullptr || json.is_object()); }
     const JsonObject& as_object() const { return ns ? *ns : json.as_object(); }
@@ -85,6 +93,7 @@ bool values_equal(const Value& a, const Value& b, int depth = 0) {
     if (depth >= kMaxAstDepth) throw JinjaError("Value equality nesting limit exceeded in Jinja template");
     if (!a.defined && !b.defined) return true;
     if (!a.defined || !b.defined) return false;
+    if (a.callable || b.callable) return a.callable && b.callable && a.macro == b.macro && a.json.as_string() == b.json.as_string();
     if (a.is_null() && b.is_null()) return true;
     if (a.is_bool() && b.is_bool()) return std::get<bool>(a.json.val) == std::get<bool>(b.json.val);
     if (a.is_number() && b.is_number()) return a.json.as_double() == b.json.as_double();
@@ -612,7 +621,6 @@ NodeList parse_nodes(const std::vector<RawPart>& parts, size_t& idx,
 // ============================================================================
 struct Env {
     std::vector<std::map<std::string, Value>> scopes;
-    std::map<std::string, std::shared_ptr<MacroDef>> macros;
     size_t steps = 0;
     size_t max_steps = kMinEvalSteps;
     int depth = 0;
@@ -1019,7 +1027,10 @@ private:
             if (name == "none" || name == "None") return Value::from_json(JsonValue(nullptr));
             if (cur().kind == TokKind::lparen) {
                 CallArgs args = parse_call_args();
-                return eval_ ? call_global(name, args) : Value::undef();
+                if (!eval_) return Value::undef();
+                const auto fn = env_.lookup(name);
+                if (!fn.callable) throw JinjaError("Unknown or non-callable Jinja function: " + name);
+                return fn.macro ? call_macro(*fn.macro, args) : call_global(fn.json.as_string(), args);
             }
             return eval_ ? env_.lookup(name) : Value::undef();
         }
@@ -1118,6 +1129,7 @@ private:
     }
 
     static bool apply_test(const Value& v, std::string_view name, const CallArgs& args) {
+        if (name == "callable") return v.callable;
         if (name == "defined") return v.defined;
         if (name == "undefined") return !v.defined;
         if (name == "none") return v.defined && v.is_null();
@@ -1479,24 +1491,24 @@ private:
             const size_t n = std::strftime(buf, sizeof(buf), fmt.c_str(), &tm);
             return Value::from_json(JsonValue(std::string(buf, n)));
         }
-        if (auto it = env_.macros.find(name); it != env_.macros.end()) {
-            const auto& m = *it->second;
-            if (env_.depth >= kMaxEvalDepth) throw JinjaError("Macro recursion limit exceeded in Jinja template");
-            ++env_.depth;
-            env_.scopes.emplace_back();
-            for (size_t i = 0; i < m.params.size(); ++i) {
-                if (i < args.pos.size()) env_.set_local(m.params[i], args.pos[i]);
-                else if (auto kw = args.kw.find(m.params[i]); kw != args.kw.end()) env_.set_local(m.params[i], kw->second);
-                else if (!m.default_exprs[i].empty()) env_.set_local(m.params[i], eval_expr(m.default_exprs[i], env_));
-                else env_.set_local(m.params[i], Value::undef());
-            }
-            std::string rendered;
-            exec_nodes(m.body, env_, rendered);
-            env_.scopes.pop_back();
-            --env_.depth;
-            return Value::from_json(JsonValue(std::move(rendered)));
-        }
         throw JinjaError("Unknown function/macro in Jinja template: " + name);
+    }
+
+    Value call_macro(const MacroDef& m, const CallArgs& args) {
+        if (env_.depth >= kMaxEvalDepth) throw JinjaError("Macro recursion limit exceeded in Jinja template");
+        ++env_.depth;
+        env_.scopes.emplace_back();
+        for (size_t i = 0; i < m.params.size(); ++i) {
+            if (i < args.pos.size()) env_.set_local(m.params[i], args.pos[i]);
+            else if (auto kw = args.kw.find(m.params[i]); kw != args.kw.end()) env_.set_local(m.params[i], kw->second);
+            else if (!m.default_exprs[i].empty()) env_.set_local(m.params[i], eval_expr(m.default_exprs[i], env_));
+            else env_.set_local(m.params[i], Value::undef());
+        }
+        std::string rendered;
+        exec_nodes(m.body, env_, rendered);
+        env_.scopes.pop_back();
+        --env_.depth;
+        return Value::from_json(JsonValue(std::move(rendered)));
     }
 
     std::vector<Token> toks_;
@@ -1600,7 +1612,7 @@ void exec_nodes(const NodeList& nodes, Env& env, std::string& out) {
                 break;
             }
             case Node::Kind::macro:
-                env.macros[node->macro->name] = node->macro;
+                env.set_local(node->macro->name, Value::function(node->macro->name, node->macro.get()));
                 break;
             case Node::Kind::break_stmt:
                 env.hit_break = true;
@@ -1649,6 +1661,8 @@ std::string render_jinja_template(std::string_view source, const JsonObject& con
     const size_t scaled = work > kMaxEvalStepsCap / 64 ? kMaxEvalStepsCap : work * 64;
     env.max_steps = std::clamp(scaled, kMinEvalSteps, kMaxEvalStepsCap);
     env.scopes.emplace_back();
+    for (const char* name : {"namespace", "raise_exception", "len", "range", "strftime_now"})
+        env.set_local(name, Value::function(name));
     for (const auto& [k, v] : context) env.set_local(k, Value::from_json(v));
     std::string out;
     exec_nodes(ast, env, out);
