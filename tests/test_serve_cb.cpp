@@ -81,6 +81,8 @@ public:
                         return P::more;
                     }
                 }
+                if (turn->pos == 1 && turn->name == "GPU-FAULT")
+                    throw std::runtime_error("CUDA error: an illegal memory access was encountered");
                 if (turn->pos >= turn->tokens.size() || stats.generated_tokens >= limit) return P::done;
                 int32_t token = turn->tokens[turn->pos++];
                 if (batched) {
@@ -332,6 +334,37 @@ void test_telemetry() {
     check(read(feed, "\"phase\":\"failed\"").find("\"phase\":\"failed\"") != std::string::npos,
           "Failure not reflected in telemetry");
     fixture.finish(1); // Shutdown must interrupt the still-connected SSE client.
+}
+
+void test_stream_device_fault() {
+    for (const auto route : {text_route, chat_route}) {
+        Fixture fixture(1, {{"GPU-FAULT", {"xy", true}}, {"pending", {"ok"}}});
+        auto ordinary = fixture.send_request(route, route == text_route ? text_body("unknown", true) :
+            R"({"messages":[{"role":"user","content":"unknown"}],"stream":true,"max_tokens":16})");
+        check(read(ordinary).find("Unknown fixture prompt") != std::string::npos, "Missing recoverable stream error");
+        auto fault = fixture.send_request(route, route == text_route ? text_body("GPU-FAULT", true) :
+            R"({"messages":[{"role":"user","content":"GPU-FAULT"}],"stream":true,"max_tokens":16})");
+        fixture.await("start:GPU-FAULT");
+        auto feed = fixture.send_request("/v1/telemetry/stream", {});
+        read(feed, "\"generated_tokens\":1");
+        auto queued = fixture.send_request(text_route, text_body("pending", false));
+        check(read(feed, "\"phase\":\"queued\"").find("\"phase\":\"queued\"") != std::string::npos,
+              "Request did not queue before GPU fault");
+        fixture.release("GPU-FAULT");
+        const auto stream = read(fault);
+        check(stream.find("illegal memory access") != std::string::npos && stream.rfind("HTTP/1.1") == 0,
+              "Stream must report the device failure without a second HTTP response");
+        auto health = fixture.send_request("/health", {});
+        const auto snapshot = read(health);
+        check(snapshot.starts_with("HTTP/1.1 503") &&
+              snapshot.find("\"lifecycle\":\"fatal_gpu_error\"") != std::string::npos &&
+              snapshot.find("\"service_ready\":false") != std::string::npos, "Stream device fault left service ready");
+        auto next = fixture.send_request(text_route, text_body("pending", false));
+        check(read(queued).starts_with("HTTP/1.1 503") && read(next).starts_with("HTTP/1.1 503"),
+              "Fatal device failure must reject queued and new requests");
+        fixture.absent("prepare:pending");
+        fixture.finish(1);
+    }
 }
 
 void test_single_tool_request() {
@@ -890,6 +923,7 @@ int main() {
     try {
         [[maybe_unused]] SocketRuntime sockets;
         test_telemetry();
+        test_stream_device_fault();
         test_stall_watchdog();
         test_single_tool_request();
         test_interleaving();

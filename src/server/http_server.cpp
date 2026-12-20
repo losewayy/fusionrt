@@ -396,6 +396,12 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     if (constraint) completion.finish = stats.json_complete ? agent::Finish::stop : agent::Finish::length;
 }
 
+// The stream has already sent its protocol-specific error. Propagate it to
+// the worker for device fault handling without writing another HTTP reply.
+struct ReportedStreamError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
               int context, Telemetry::Turn& turn, std::span<const InputEmbedding> embeds,
@@ -427,11 +433,10 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
     } catch (const std::exception& e) {
         if (!params.stream) throw;
-        turn.finish("failed");
         if (connected && event(JsonObject{{"error", JsonObject{{"message", e.what()}, {"type", "server_error"}}}})) {
             send_event(write, "", "[DONE]");
         }
-        co_return;
+        throw ReportedStreamError(e.what());
     }
     if (!connected || completion.finish == agent::Finish::cancelled) co_return;
     const bool stopped = completion.finish == agent::Finish::stop || completion.finish == agent::Finish::stop_sequence;
@@ -567,8 +572,8 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         if (!request.generation.stream) reply(write, "200 OK", response.body(), turn.id());
     } catch (const std::exception& e) {
         if (!request.generation.stream) throw;
-        turn.finish("failed");
         response.error(e.what());
+        throw ReportedStreamError(e.what());
     }
 }
 
@@ -784,6 +789,19 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
     };
+    auto latch_device_fault = [&](const std::exception& e) {
+        if (!StallWatchdog::is_fatal_device_error(e.what())) return;
+        std::lock_guard lock(health_mutex);
+        if (fatal_gpu_fault.load(std::memory_order_relaxed)) return;
+        fatal_gpu_message = e.what();
+        fatal_gpu_fault.store(true, std::memory_order_release);
+        std::clog << "ERR fatal GPU error latched: " << e.what() << '\n';
+    };
+    auto reject_faulted = [&](const Write& write, std::optional<agent::Protocol> protocol) {
+        if (!fatal_gpu_fault.load(std::memory_order_acquire)) return false;
+        error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);
+        return true;
+    };
     auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
                        std::unique_ptr<Telemetry::Turn> turn) -> InferenceTask {
         const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
@@ -793,6 +811,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             ~WatchdogScope() { dog.end(); }
         } guard(watchdog, turn->id());
         try {
+            // A queued request may have passed the HTTP check before another turn failed.
+            if (reject_faulted(enqueue, protocol)) {
+                turn->finish("failed");
+                co_return;
+            }
             turn->prepare();
             auto task = post(enqueue, req, protocol, pipe->cancelled, *turn);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
@@ -801,19 +824,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 try { backend.on_turn_complete(); } catch (...) {}
             }
             co_return;
+        } catch (const ReportedStreamError& e) {
+            latch_device_fault(e);
         } catch (const PromptContextError& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
         } catch (const std::invalid_argument& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol);
         } catch (const std::exception& e) {
-            if (StallWatchdog::is_fatal_device_error(e.what())) {
-                {
-                    std::lock_guard lock(health_mutex);
-                    fatal_gpu_message = e.what();
-                }
-                fatal_gpu_fault.store(true, std::memory_order_release);
-                std::clog << "ERR fatal GPU error latched: " << e.what() << '\n';
-            }
+            latch_device_fault(e);
             error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
         turn->finish("failed");
@@ -943,9 +961,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 if (*protocol == agent::Protocol::responses) result["object"] = "response.input_tokens";
                 reply(write, "200 OK", result);
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
-                if (fatal_gpu_fault.load(std::memory_order_acquire)) {
-                    error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);
-                } else {
+                if (!reject_faulted(write, protocol)) {
                     auto pipe = std::make_shared<ResponsePipe>();
                     const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
                     if (queued) {
