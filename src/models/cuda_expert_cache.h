@@ -2,16 +2,17 @@
 
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/packed_weight_source.h"
-#include "../io/direct_mapped_reader.h"
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <vector>
 #include <mutex>
 #include <span>
 
 namespace fusionrt {
 
+class DirectMappedReader;
 class ExpertStore;
 
 struct ExpertUpload {
@@ -70,7 +71,7 @@ private:
 
     CudaContext& ctx_;
     CUcontext context_;
-    DirectMappedReader direct_reader_;
+    std::unique_ptr<DirectMappedReader> direct_reader_;
     std::atomic<bool> direct_io_overflow_{false};
     std::vector<std::shared_ptr<const ExpertStore>> sources_;
     std::mutex mutex_;

@@ -1,5 +1,6 @@
 #include "cuda_expert_cache.h"
 #include "expert_store.h"
+#include "../io/direct_mapped_reader.h"
 #include "../core/cpu_moe.h"
 
 #include <algorithm>
@@ -19,7 +20,8 @@ uint64_t elapsed_ns(Clock::time_point start) {
 
 }  // namespace
 
-CudaExpertCache::CudaExpertCache(CudaContext& ctx) : ctx_(ctx), context_(ctx.driver_context()) {
+CudaExpertCache::CudaExpertCache(CudaContext& ctx)
+    : ctx_(ctx), context_(ctx.driver_context()), direct_reader_(std::make_unique<DirectMappedReader>()) {
     const auto device = ctx.activate();
     for (auto& slot : slots_) {
         uint8_t* host = nullptr;
@@ -61,7 +63,7 @@ uint64_t CudaExpertCache::pack(std::span<const PackTask> tasks, bool use_direct,
     if (use_direct) {
         thread_local DirectMappedReader::ThreadScratch scratch;
         for (const auto& task : tasks) {
-            if (direct_reader_.pack_source_or_fallback(
+            if (direct_reader_->pack_source_or_fallback(
                     task.source, task.destination, task.offset, task.size, scratch,
                     phase == ExpertUploadPhase::Restore)) {
                 direct_bytes += task.size;
@@ -147,7 +149,7 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
                 slot.tasks[slot.task_count++] = {copy.source, host, offset, len};
             } else if (use_direct) {
                 thread_local DirectMappedReader::ThreadScratch scratch;
-                if (direct_reader_.pack_source_or_fallback(copy.source, host, offset, len, scratch)) {
+                if (direct_reader_->pack_source_or_fallback(copy.source, host, offset, len, scratch)) {
                     direct_bytes += len;
                 }
             } else {
