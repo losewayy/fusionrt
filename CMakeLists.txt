@@ -178,6 +178,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/cuda_common.cuh
         src/cuda/matmul/weight_tiles.cuh
         src/cuda/matmul/gemv_decode.cu
+        src/cuda/matmul/packed_gemv.cu
         src/cuda/matmul/mmq_prefill.cu
         src/cuda/matmul/moe_grouped_mmq.cu
         src/cuda/matmul/moe_device_dispatch.cu

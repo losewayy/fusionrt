@@ -1,6 +1,6 @@
 #pragma once
 
-#include "iq_decode_gemv.cuh"
+#include "iq_weight_pair.cuh"
 
 namespace fusionrt::cuda_ops {
 namespace {

@@ -1,5 +1,4 @@
-#pragma once
-
+#include "iq_decode_gemv.cuh"
 #include "packed_gemv_basis.cuh"
 
 namespace fusionrt::cuda_ops {
