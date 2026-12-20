@@ -91,9 +91,9 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 | `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
 | `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
 | `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 或外置 FastMTP 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批；可选 `--mtp-draft-head auto\|native\|q4`、`--mtp-draft-q2` |
-| `--draft-tokens N\|auto` | 显式启用 MTP 时默认为 `auto`；其他投机模式默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
+| `--draft-tokens N\|auto` | `run`、`serve` 和 `bench-real` 中，MTP 默认 `auto`，DFlash 2 默认上限 `7`，独立草稿模型默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
 | `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重（协同 ShadowSAM 后缀匹配） | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
-| `--adaptive-draft` / `--no-adaptive-draft` | 关闭 | 根据草稿置信度、历史条件接受率与硬件实测耗时动态调整每轮验证宽度 | 配合 `--dflash2` 使用，覆盖贪心解码与随机采样（随机采样下通过截断与修正保持目标分布无损） |
+| `--adaptive-draft` / `--no-adaptive-draft` | 满足条件时自动启用 | 根据草稿置信度、接受率与实测耗时调整每轮验证宽度，支持贪心和随机采样 | 仅配合 `--dflash2` 使用。需要部分专家卸载、CUDA Graph、非流式权重加载和 2 至 7 个可用草稿位置。显式开启仍受这些条件约束 |
 | `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` / `--mtp-model` |
 | `--draft-model GGUF` / `--spec-ngram K` / `--spec-corpus PATH` | 关闭 | 外挂小模型草稿投机 / SAM 后缀匹配投机（可挂载静态语料目录） | 适用于无原生 MTP 的模型，`--spec-corpus` 默认配 `--spec-ngram 7` |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |

@@ -40,6 +40,8 @@ ctest --test-dir build --output-on-failure
 
 把 [webui 资源](webui/README.md#dashboard-without-the-launcher) 放在可执行文件同目录后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
 
+CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
+
 ## 实测数据
 
 测试环境为 RTX 5070 Ti Laptop 12 GB（140 W 性能档、混合输出模式）、Ryzen 9 8945HX、32 GB DDR5-5600、Windows 11、驱动 `621.47`。全部结果均为单进程独占、零前缀复用，对比 `llama.cpp`（`b13467`）、`Basalt`（`v0.9.0`）与 `Strata`（`0.1.84` / `v0.2.34`）。

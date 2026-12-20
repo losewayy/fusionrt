@@ -76,6 +76,9 @@ void print_usage(std::string_view command = {}) {
                            "  [--pin-l2 auto|0|GiB|--no-pin-l2] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
+    const auto cuda_draft = "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
+                            "        DFlash 2 defaults to 7 proposals. Adaptive width is automatic for eligible partial MoE offload.\n"
+                            "        [--mtp-draft-head auto|native|q4] (MTP only)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --mtp-model GGUF | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
@@ -89,7 +92,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
         << "  [--json|--json-grammar] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
-        << "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft] (fresh text prompt only)\n"
+        << cuda_draft << "        run requires a fresh text prompt for DFlash 2.\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
         << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
@@ -100,6 +103,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
+        << cuda_draft
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
         << sampling << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
@@ -110,7 +114,7 @@ void print_usage(std::string_view command = {}) {
     if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
     if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose,code|all] [-p 0,4096,16384] [-r N]\n"
         << "  [--decode-tokens N] [--output FILE] [--json] [--token-ids] [--graph|--no-graph] [--max-seq N]\n"
-        << "  [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
+        << cuda_draft
         << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT|--prompt-file PATH] [--tokens N] [--max-seq N]\n"

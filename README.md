@@ -40,6 +40,8 @@ See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for speculative decoding (`--dflash2`
 
 If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed alongside the binary, `/dashboard` serves a live request view on the same port. `GET /health` reports warmup progress, memory placement, and reasoning controls; `GET /v1/telemetry/stream` streams active request metrics.
 
+On CUDA, set `--kv-cache-dir` to a private directory to reuse long text prefixes across restarts. Allow idle unload to finish before stopping the server. Resend the full history after restart and check `disk_prefix.hits` and `disk_prefix.restored_tokens` in `GET /health`. In-memory reuse also contributes to the request log’s `cached_tokens`.
+
 ## Benchmarks
 
 Measured on a single RTX 5070 Ti Laptop GPU (12 GB, 140 W performance profile, hybrid display mode), Ryzen 9 8945HX, 32 GB DDR5-5600, Windows 11, driver `621.47`. All runs are single-process with zero prefix cache reuse against `llama.cpp` (`b13467`), `Basalt` (`v0.9.0`), and `Strata` (`0.1.84` / `v0.2.34`).
