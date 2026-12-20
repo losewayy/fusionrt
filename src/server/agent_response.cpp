@@ -67,16 +67,14 @@ JsonObject chat_usage(const AgentResult& result) {
 }
 
 const char* chat_reason(const AgentResult& result) {
-    if (result.finish == Finish::truncated_tool_call || result.finish == Finish::cancelled) return "length";
-    if (result.has_calls()) return "tool_calls";
-    return result.finish == Finish::length ? "length" : "stop";
+    if (response_incomplete(result)) return "length";
+    return result.has_calls() ? "tool_calls" : "stop";
 }
 
 const char* messages_reason(const AgentResult& result) {
-    if (result.finish == Finish::truncated_tool_call || result.finish == Finish::cancelled) return "max_tokens";
+    if (response_incomplete(result)) return "max_tokens";
     if (result.finish == Finish::stop_sequence) return "stop_sequence";
-    if (result.has_calls()) return "tool_use";
-    return result.finish == Finish::length ? "max_tokens" : "end_turn";
+    return result.has_calls() ? "tool_use" : "end_turn";
 }
 
 }  // namespace

@@ -92,7 +92,9 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 计数不进入推理队列，不会加载或唤醒模型。配置视觉编码器后，服务在 CPU 上解码图片，按生成时的缩放和合并规则计算图片及边界标记所占的词元，包含预置图片。未配置视觉编码器时，图片请求返回 400。计数包含可复用前缀。核对实际用量时，Responses 直接看 `usage.input_tokens`，Messages 要加上 `usage.cache_read_input_tokens`。
 
-#### 判断 Responses 输出是否截断
+#### 判断输出是否截断
+
+如果工具调用已经完成，后续正文或思考却达到输出上限，流式和非流式响应都会保留该调用。此时 `/v1/chat/completions` 的 `finish_reason` 为 `length`，`/v1/messages` 的 `stop_reason` 为 `max_tokens`。如果最后一个输出块恰好是完整工具调用，这两个字段分别为 `tool_calls` 和 `tool_use`。
 
 当 `/v1/responses` 达到输出上限而文本或思考仍未结束时，响应和末尾输出项的 `status` 都是 `incomplete`，`incomplete_details.reason` 为 `max_output_tokens`。流式客户端收到 `response.output_item.done` 时也要检查 `item.status`。该事件表示此项不会再有增量。先前已完成的工具调用仍为 `completed`，截断的工具参数仅作为文本保留。
 

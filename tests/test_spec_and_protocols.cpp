@@ -651,6 +651,35 @@ void test_agent_protocols() {
             check(done[0].as_object().at("status").as_string() == "completed" &&
                   done[1].as_object().at("status").as_string() == "completed", "Preserve prior completed items");
     }
+    for (const auto protocol : {Protocol::chat, Protocol::messages}) {
+        const bool is_chat = protocol == Protocol::chat;
+        for (const std::string_view tail : {"", "text", "thought"}) {
+            std::vector<Frame> frames;
+            AgentResponse limited(protocol, "limit", "model", 0, false,
+                [&](std::string_view event, std::string_view data) {
+                    frames.push_back({std::string(event), std::string(data)});
+                    return true;
+                });
+            limited.start(10);
+            limited.call({"", "calc", {}});
+            if (tail == "text") limited.text("unfinished");
+            if (tail == "thought") limited.thought("unfinished");
+            limited.finish(Finish::length, 5);
+            const auto body = limited.body().as_object();
+            check(frames.size() >= 2 && (is_chat ? frames.back().data == "[DONE]" : frames.back().event == "message_stop"),
+                  "Missing terminal frame after tool call");
+            const auto terminal = JsonValue::parse(frames[frames.size() - 2].data).as_object();
+            const auto reason = [&](const JsonObject& obj) {
+                return is_chat ? obj.at("choices").as_array().front().as_object().at("finish_reason").as_string()
+                               : obj.at("stop_reason").as_string();
+            };
+            const auto expected = tail.empty() ? (is_chat ? "tool_calls" : "tool_use")
+                                               : (is_chat ? "length" : "max_tokens");
+            check(reason(body) == expected && reason(is_chat ? terminal : terminal.at("delta").as_object()) == expected &&
+                  limited.result().has_calls(),
+                  "JSON and SSE must preserve the call and report truncation of any trailing block");
+        }
+    }
     AgentResponse boundary(Protocol::responses, "boundary", "model", 0, false);
     boundary.call({"", "calc", {}});
     boundary.finish(Finish::length, 5);
