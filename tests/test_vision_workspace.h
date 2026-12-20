@@ -173,6 +173,18 @@ inline void test_vision_workspace(CudaContext& ctx) {
         try { (void)resident.encode(ctx, image, count, 0, &cache); }
         catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) throw std::runtime_error("Vision replay bypassed context admission");
+        std::vector<CachedVisionImage> slots(1);
+        slots.front() = std::move(cache);
+        const Image* inserted[]{&changed, &image};
+        align_vision_cache(slots, resident, inserted);
+        if (slots[0].matches(resident, changed) || !slots[1].matches(resident, image))
+            throw std::runtime_error("Inserting an attachment lost the original image");
+        const Image* remaining[]{&image};
+        align_vision_cache(slots, resident, remaining);
+        const auto moved = resident.encode(ctx, image, count + 1, 0, &slots.front());
+        if (slots.size() != 1 || !moved.reused ||
+            ctx.download(moved.deepstack.front()).storage != ctx.download(reference.deepstack.front()).storage)
+            throw std::runtime_error("Removing the first attachment lost cached DeepStack features");
     }
     check(resident, 6 * matrix);
     check(*streamed, 6 * matrix);

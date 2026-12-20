@@ -53,5 +53,26 @@ private:
     std::vector<HostTensor> features_;
 };
 
+// Match before dropping old slots: a shortened or reordered request can
+// still need the last attachment. Move each hit once, without copying RGB
+// or DeepStack buffers. The model independently checks KV prefix order.
+inline void align_vision_cache(std::vector<CachedVisionImage>& cache, const VisionEncoder& encoder,
+                               std::span<const Image* const> images) {
+    if (cache.empty() || (cache.size() == 1 && images.size() == 1)) {
+        cache.resize(images.size());
+        return;
+    }
+    std::vector<CachedVisionImage> next(images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (!images[i]) continue;
+        for (auto& previous : cache) {
+            if (!previous.matches(encoder, *images[i])) continue;
+            std::swap(next[i], previous);
+            break;
+        }
+    }
+    cache.swap(next);
+}
+
 }  // namespace fusionrt
 #endif
