@@ -1509,13 +1509,13 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
                     throw std::runtime_error("JSON grammar CUDA Graph + GPU Top-K diverged from eager");
                 }
                 const std::vector<int32_t> prompt{1, 10, 20};
-                jopt.sampling.prompt_tokens = prompt.size();
                 jopt.json_constraint = &literal;
                 jopt.open_thought = true;
                 jopt.think_close_id = 255;
                 jopt.thinking_budget = 4;
                 jopt.draft_tokens = 2;
-                for (bool speculate : {true, false}) {
+                const auto check_thought = [&](bool speculate, size_t prompt_tokens) {
+                    jopt.sampling.prompt_tokens = prompt_tokens;
                     jopt.draft_model = speculate ? &draft : nullptr;
                     // An empty repeat window leaves scores unchanged but forces full logits.
                     auto full = jopt;
@@ -1528,6 +1528,13 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
                         got[prompt.size() + jopt.thinking_budget] != jopt.think_close_id ||
                         !stats.json_complete || (speculate && !stats.spec_proposed))
                         throw std::runtime_error("CUDA JSON Top-K diverged across the thought boundary");
+                };
+                for (bool speculate : {true, false}) {
+                    check_thought(speculate, prompt.size());
+                    if (is_stoch) {
+                        check_thought(speculate, 0);
+                        check_thought(speculate, 1);
+                    }
                 }
             }
             std::cout << "  [PASS/CHECK] JSON grammar CUDA Graph + GPU Top-K fast-path exact parity\n";

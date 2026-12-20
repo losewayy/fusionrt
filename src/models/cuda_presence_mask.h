@@ -3,6 +3,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace fusionrt {
@@ -18,12 +19,20 @@ public:
     CudaPresenceMask(const CudaPresenceMask&) = delete;
     CudaPresenceMask& operator=(const CudaPresenceMask&) = delete;
 
-    void init(CudaContext& ctx, int vocab_size, bool enabled) {
-        if (!enabled || vocab_size <= 0) return;
+    void init(CudaContext& ctx, int vocab_size, std::span<const int32_t> history, size_t prompt_tokens) {
+        if (vocab_size <= 0) return;
         vocab_size_ = vocab_size;
         seen_.assign(static_cast<size_t>(vocab_size), 0);
         FUSIONRT_CUDA_CHECK(cudaMalloc(&dev_, static_cast<size_t>(vocab_size)));
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(dev_, 0, static_cast<size_t>(vocab_size), ctx.stream()));
+        if (prompt_tokens >= history.size()) {
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(dev_, 0, seen_.size(), ctx.stream()));
+            return;
+        }
+        // Match the CPU sampler when the request already contains a partial
+        // completion. Upload the mask once, even for a long continuation.
+        for (int32_t id : history.subspan(prompt_tokens))
+            if (id >= 0 && id < vocab_size_) seen_[static_cast<size_t>(id)] = 1;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_, seen_.data(), seen_.size(), cudaMemcpyHostToDevice, ctx.stream()));
     }
 
     void mark(CudaContext& ctx, int32_t token) {

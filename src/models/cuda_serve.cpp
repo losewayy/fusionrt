@@ -193,7 +193,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images);
             if (!turn.slot) return Progress::waiting;
             if ((turn.gpu_topk() || turn.json_gpu_topk()) && opts.sampling.presence_penalty != 0.0f) {
-                turn.presence_mask.init(ctx, cfg_.vocab_size, true);
+                turn.presence_mask.init(ctx, cfg_.vocab_size, turn.tokens, opts.sampling.prompt_tokens);
             }
             sessions_->adjust_elasticity(ctx);
             sessions_->promote_cuda_expert_slabs(

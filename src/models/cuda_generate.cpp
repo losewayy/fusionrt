@@ -269,7 +269,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
          (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
     CudaPresenceMask presence_mask;
     if ((gpu_topk || json_gpu_topk || provider || native_mtp) && options.sampling.presence_penalty != 0.0f) {
-        presence_mask.init(ctx, cfg_.vocab_size, true);
+        presence_mask.init(ctx, cfg_.vocab_size, tokens, options.sampling.prompt_tokens);
     }
     if (use_graph) {
         const char* fallback = nullptr;
