@@ -5,6 +5,7 @@
 #include "vulkan_session.h"
 #include "vulkan_weights.h"
 #include "vulkan_spec_moe.h"
+#include "../core/batch_sampling.h"
 #include "../core/spec_verify.h"
 #include "sam_draft_runtime.h"
 
@@ -518,23 +519,13 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const bool use_block_verify = !greedy && stochastic && !json &&
             static_cast<int>(draft_probs.size()) == proposed && proposed > 0;
         if (use_block_verify) {
-            std::vector<Sampler::Distribution> target_dists;
-            target_dists.reserve(static_cast<size_t>(proposed) + 1);
-            auto row_history = tokens;
-            for (int i = 0; i <= proposed; ++i) {
-                const bool bonus = i == proposed;
-                if (bonus && in_thought && options.thinking_budget > 0 &&
-                    (thinking_tokens + proposed) >= options.thinking_budget) {
-                    target_dists.push_back({{1.0, options.think_close_id}});
-                } else {
-                    const auto row_span = std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size);
-                    target_dists.push_back(Sampler::distribution(row_span.data(), cfg.vocab_size, row_history, options.sampling));
-                    if (!bonus) row_history.push_back(input[static_cast<size_t>(i) + 1]);
-                }
-            }
-            const auto bv = verify_block_sample(
-                target_dists, draft_probs,
-                std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
+            const auto proposals = std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed));
+            const int forced_bonus = in_thought && options.thinking_budget > 0 &&
+                                     thinking_tokens + proposed >= options.thinking_budget ? options.think_close_id : -1;
+            if (!moe_workers_) moe_workers_ = std::make_unique<CpuWorkers>();
+            const auto target_dists = verification_distributions(*moe_workers_, logits, cfg.vocab_size, tokens,
+                                                                 proposals, options.sampling, forced_bonus);
+            const auto bv = verify_block_sample(target_dists, draft_probs, proposals, rng);
             for (int i = 0; i < bv.accepted; ++i) {
                 const auto before = gen_count;
                 running = emit(input[static_cast<size_t>(i) + 1]);

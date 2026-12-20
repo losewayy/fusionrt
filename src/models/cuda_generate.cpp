@@ -11,6 +11,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
+#include "../core/batch_sampling.h"
 #include "../core/spec_verify.h"
 #include "sam_draft_runtime.h"
 
@@ -972,30 +973,27 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const bool use_block_verify = !greedy && stochastic && !json &&
                 static_cast<int>(draft_probs.size()) == proposed && proposed > 0;
             if (use_block_verify && !cancelled()) {
+                const auto proposals = std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed));
+                const int forced_bonus = in_thought && options.thinking_budget > 0 &&
+                                         thinking_tokens + proposed >= options.thinking_budget ? options.think_close_id : -1;
                 std::vector<Sampler::Distribution> target_dists;
-                target_dists.reserve(static_cast<size_t>(proposed) + 1);
-                std::vector<int32_t> row_history;
-                if (!gpu_topk) row_history = tokens;
-                for (int i = 0; i <= proposed; ++i) {
-                    const bool bonus = i == proposed;
-                    if (bonus && in_thought && options.thinking_budget > 0 &&
-                        (thinking_tokens + proposed) >= options.thinking_budget) {
-                        target_dists.push_back({{1.0, options.think_close_id}});
-                    } else if (gpu_topk) {
-                        const auto scores = std::span<const float>(verify_topk_vals).subspan(
-                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
-                        const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
-                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
-                        target_dists.push_back(Sampler::distribution_topk(scores, cand_ids, options.sampling));
-                    } else {
-                        auto* row = rows.data() + static_cast<size_t>(i) * cfg_.vocab_size;
-                        target_dists.push_back(Sampler::distribution(row, cfg_.vocab_size, row_history, options.sampling));
-                        if (!bonus) row_history.push_back(input[static_cast<size_t>(i) + 1]);
+                if (gpu_topk) {
+                    target_dists.reserve(proposals.size() + 1);
+                    for (int i = 0; i <= proposed; ++i) {
+                        if (i == proposed && forced_bonus >= 0) {
+                            target_dists.push_back({{1.0, forced_bonus}});
+                        } else {
+                            const auto offset = static_cast<size_t>(i) * verify_k;
+                            const auto scores = std::span<const float>(verify_topk_vals).subspan(offset, verify_k);
+                            const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(offset, verify_k);
+                            target_dists.push_back(Sampler::distribution_topk(scores, cand_ids, options.sampling));
+                        }
                     }
+                } else {
+                    target_dists = verification_distributions(ctx.cpu_workers(), rows, cfg_.vocab_size, tokens,
+                                                              proposals, options.sampling, forced_bonus);
                 }
-                const auto bv = verify_block_sample(
-                    target_dists, draft_probs,
-                    std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
+                const auto bv = verify_block_sample(target_dists, draft_probs, proposals, rng);
                 // Update counterfactual draft temperature adapter and compute Rao-Blackwellized
                 // control-variate acceptance rates on verified positions (1-round lag -> unbiased).
                 const int verified_positions = std::min(proposed, bv.accepted + 1);

@@ -59,7 +59,7 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
 }
 
 static Sampler::Distribution sampling_weights(const float* logits, int vocab_size,
-                                               const std::vector<int32_t>& recent_tokens,
+                                               std::span<const int32_t> recent_tokens,
                                                const SamplingParams& params, bool& draw_required,
                                                std::span<const int32_t> row_ids = {}) {
     if (!logits || vocab_size <= 0) throw std::invalid_argument("Sampling requires logits");
@@ -119,6 +119,16 @@ std::vector<int32_t> sample_independent_rows(CpuWorkers& workers, std::span<cons
     return ids;
 }
 
+static Sampler::Distribution normalized_distribution(const float* logits, int vocab, std::span<const int32_t> row_ids,
+                                                       std::span<const int32_t> history, const SamplingParams& params) {
+    bool draw_required = false;
+    auto weights = sampling_weights(logits, vocab, history, params, draw_required, row_ids);
+    const double mass = std::accumulate(weights.begin(), weights.end(), 0.0,
+        [](double sum, const auto& candidate) { return sum + candidate.first; });
+    for (auto& candidate : weights) candidate.first /= mass;
+    return weights;
+}
+
 Sampler::Distribution Sampler::distribution(const float* logits, int vocab_size,
                                             const std::vector<int32_t>& recent_tokens,
                                             const SamplingParams& params) {
@@ -135,12 +145,30 @@ Sampler::Distribution distribution_for_rows(const float* logits, int vocab, std:
         merged.insert(merged.end(), history.begin(), history.end());
         merged.insert(merged.end(), proposed.begin(), proposed.end());
     }
-    bool draw_required = false;
-    auto weights = sampling_weights(logits, vocab, merged.empty() ? history : merged, params, draw_required, row_ids);
-    const double mass = std::accumulate(weights.begin(), weights.end(), 0.0,
-        [](double sum, const auto& candidate) { return sum + candidate.first; });
-    for (auto& candidate : weights) candidate.first /= mass;
-    return weights;
+    return normalized_distribution(logits, vocab, row_ids, merged.empty() ? history : merged, params);
+}
+
+std::vector<Sampler::Distribution> verification_distributions(
+    CpuWorkers& workers, std::span<const float> logits, int vocab, const std::vector<int32_t>& history,
+    std::span<const int32_t> proposed, const SamplingParams& params, int32_t forced_bonus) {
+    const auto rows = proposed.size() + (forced_bonus < 0);
+    if (vocab <= 0 || logits.size() / vocab < rows)
+        throw std::invalid_argument("Missing speculative verification logits");
+    std::vector<int32_t> prefix;
+    if (params.repeat_penalty > 1 || params.presence_penalty != 0) {
+        prefix.reserve(history.size() + proposed.size());
+        prefix.insert(prefix.end(), history.begin(), history.end());
+        prefix.insert(prefix.end(), proposed.begin(), proposed.end());
+    }
+    std::vector<Sampler::Distribution> result(proposed.size() + 1);
+    workers.run(rows, [&](int64_t begin, int64_t end) {
+        for (auto i = begin; i < end; ++i) {
+            const auto seen = std::span<const int32_t>(prefix).first(prefix.empty() ? 0 : history.size() + i);
+            result[i] = normalized_distribution(logits.data() + i * vocab, vocab, {}, seen, params);
+        }
+    });
+    if (forced_bonus >= 0) result.back() = {{1.0, forced_bonus}};
+    return result;
 }
 
 int32_t Sampler::draw(const Distribution& distribution, std::mt19937_64& rng) {

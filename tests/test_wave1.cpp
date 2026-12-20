@@ -3,6 +3,8 @@
 #include "../src/server/agent.h"
 #include "../src/server/inference_queue.h"
 #include "../src/core/spec_verify.h"
+#include "../src/core/batch_sampling.h"
+#include "../src/core/cpu_moe.h"
 #include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
@@ -380,6 +382,31 @@ void test_http_response_pipe_budget() {
         require(q.max_pending() == 16, "InferenceQueue must honor configured max_pending");
     }
 
+    {
+        CpuWorkers workers(2);
+        const float logits[] = {3, 3, -1, 2, 3, 1, 1, -2, 1};
+        const int32_t proposals[] = {1, 2};
+        const std::vector<int32_t> history{1, 0};
+        SamplingParams p;
+        p.temperature = .7f;
+        p.prompt_tokens = 1;
+        p.repeat_last_n = 2;
+        for (int k : {0, 2}) {
+            p.top_k = k;
+            p.repeat_penalty = k ? 1.f : 1.2f;
+            p.presence_penalty = k ? 0.f : .5f;
+            auto expected_history = history;
+            const auto rows = verification_distributions(workers, logits, 3, history, proposals, p);
+            for (int i = 0; i < 3; ++i) {
+                require(rows[i] == Sampler::distribution(logits + 3 * i, 3, expected_history, p),
+                      "Parallel verification changed a conditional distribution");
+                if (i < 2) expected_history.push_back(proposals[i]);
+            }
+            const auto forced = verification_distributions(workers, std::span(logits).first(6), 3, history, proposals, p, 0);
+            require(forced[0] == rows[0] && forced[1] == rows[1] && forced[2] == Sampler::Distribution{{1., 0}},
+                  "Forced thinking close must replace only the bonus distribution");
+        }
+    }
     // Verify lossless Block Verification (Sun et al., ICLR 2025) preserves the exact
     // target joint distribution and strictly improves expected acceptance length.
     {
