@@ -4,7 +4,7 @@
 #include "../epilogue/q8_1_store.cuh"
 #include "packed_gemv_basis.cuh"
 #include "weight_tiles.cuh"
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 #include "fusionrt/weight_codec.h"
 
 #include <stdexcept>

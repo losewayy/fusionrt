@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt::cuda_ops {

@@ -1,6 +1,6 @@
 #include "nvrtc_jit_cache.h"
 
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 
 #include <nvrtc.h>
 #ifdef FUSIONRT_HAS_NVML

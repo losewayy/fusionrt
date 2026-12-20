@@ -1,3 +1,4 @@
+#include "fusionrt/cuda_backend.h"
 #include "fusionrt/models.h"
 #include "fusionrt/cuda_kernels.h"
 #include "cuda_executor.h"

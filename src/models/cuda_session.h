@@ -9,6 +9,8 @@
 #include "../cuda/vmm_elastic_kv.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "fusionrt/cuda_backend.h"
+
 namespace fusionrt {
 
 class CudaModelWeights;

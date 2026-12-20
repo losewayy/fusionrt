@@ -4,7 +4,7 @@
 #include "fusionrt/graph_ir.h"
 #include "fusionrt/device_profile.h"
 #ifdef FUSIONRT_ENABLE_CUDA
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_backend.h"

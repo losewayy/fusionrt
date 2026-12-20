@@ -1,5 +1,5 @@
 #include "dynamic_grouped_conv.h"
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 
 namespace fusionrt::cuda_ops {
 namespace {

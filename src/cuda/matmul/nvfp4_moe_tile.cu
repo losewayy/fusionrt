@@ -8,7 +8,7 @@
 
 #include "nvfp4_moe_tile.cuh"
 #include "moe_device_dispatch.cuh"
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 #include "fusionrt/cuda_pdl.cuh"
 #include "fusionrt/weight_codec.h"
 

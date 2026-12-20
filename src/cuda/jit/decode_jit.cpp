@@ -1,7 +1,7 @@
 #include "decode_jit.h"
 #include "nvrtc_jit_cache.h"
 
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 
 #include <algorithm>
 #include <cstdint>

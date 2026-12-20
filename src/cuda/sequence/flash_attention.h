@@ -2,7 +2,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 
 namespace fusionrt::cuda_ops {
 

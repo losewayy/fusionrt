@@ -5,7 +5,7 @@
 
 #include "dflash2_kernels.cuh"
 #include "dflash2_path_ext.h"
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 #include "fusionrt/cuda_pdl.cuh"
 
 #include <cuda_bf16.h>

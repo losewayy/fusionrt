@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef FUSIONRT_ENABLE_CUDA
-#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_context.h"
 #include "fusionrt/cuda/sequence_kernels.h"
 
 #include <algorithm>
