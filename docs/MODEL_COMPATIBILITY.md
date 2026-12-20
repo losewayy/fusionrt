@@ -95,6 +95,21 @@ To avoid overstating coverage, the table below records what was actually tested 
 
 ---
 
+## Raw text tokenization
+
+At `2a05c89`, `BpeTokenizer::encode(text, false)` matched the reference token IDs on all 1,879 inputs per tokenizer. The set included 1,154 general and repetition cases plus 725 combinations of Unicode text and surrounding characters. The latter covered combining marks, Arabic, Indic scripts, emoji sequences, unusual whitespace and text next to chat markers.
+
+| Tokenizer source | Reference | Token IDs compared |
+|---|---|---:|
+| Qwen3-0.6B GGUF Q4_K_M | llama.cpp b13467 | 187,966 |
+| Gemma-4-E2B GGUF Q4_K_M | llama.cpp b13467 | 205,779 |
+| Qwen3.5-2B GGUF Q4_K_M | llama.cpp b13467 | 192,500 |
+| Qwen4-35B-A3B-NVFP4 `tokenizer-compat/tokenizer.json` | Hugging Face `tokenizers` 0.23.3 | 192,500 |
+
+To isolate a tokenizer mismatch, compare the same UTF-8 bytes before chat formatting. Keep special-token parsing enabled and disable automatic BOS insertion. For GGUF, pipe the exact bytes without a trailing newline to `llama-tokenize -m MODEL.gguf --stdin --ids --no-bos --no-escape`. For JSON, use `Tokenizer.from_file(path).encode(text, add_special_tokens=False).ids`. Compare the full ID sequence. Equal token counts alone can hide different merges. Check template rendering and automatic special-token insertion separately.
+
+---
+
 ## Jinja2 Chat Template Parity vs Official Hugging Face
 
 The [Jinja evaluator](../src/server/jinja_template.cpp) uses the [Transformers chat template](https://github.com/huggingface/transformers/blob/main/src/transformers/utils/chat_template_utils.py) default JSON spacing for tool definitions and arguments. Templates can request compact output with `tojson(separators=(',', ':'))`. HTTP serialization keeps its own formatting.
