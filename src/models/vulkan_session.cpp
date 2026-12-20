@@ -165,11 +165,22 @@ int VulkanSessionManager::begin_slot(VkContext& ctx, std::span<const int32_t> pr
     return static_cast<int>(shared);
 }
 
-void VulkanSessionManager::save_slot(VkContext& ctx, std::span<const int32_t> tokens, VulkanPromptOutput output) {
+void VulkanSessionManager::save_slot(VkContext& ctx, std::span<const int32_t> tokens,
+                                     VulkanPromptOutput output, bool cancelled) {
     if (!page_table_.vk_buffer) return;
     auto& slot = slots_[active_];
+    if (cancelled && !gdn_states_.empty()) {
+        // Live recurrent state can include discarded decode steps. Promote the
+        // prefill checkpoint without copying it back through the live buffers.
+        tokens = tokens.first(slot.prefix_tokens);
+        slot.gdn.swap(slot.prefix_gdn);
+        slot.prefix_tokens = 0;
+        if (static_cast<size_t>(slot.anchor_tokens) > tokens.size()) slot.anchor_tokens = 0;
+        output = {};
+    } else {
+        copy_slot_gdn(ctx, slot.gdn, false);
+    }
     trim_slot(slot, (tokens.size() + page_tokens - 1) / page_tokens);
-    copy_slot_gdn(ctx, slot.gdn, false);
     slot.tokens.assign(tokens.begin(), tokens.end());
     slot.output = std::move(output);
     slot.recently_used = ++access_clock_;

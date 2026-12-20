@@ -614,7 +614,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     }
     if (keep_state && gen_count && pos < start_pos + static_cast<int>(tokens.size())) decode(tokens.back(), false);
     cancelled = cancelled || cancel();
-    if (started && reuse && !cancelled) sessions_.save_slot(ctx, std::span(tokens).first(pos), std::move(output));
+    if (started && reuse && cached + prefilled == prompt_len) {
+        const int retained = cancelled ? prompt_len : pos;
+        sessions_.save_slot(ctx, std::span(tokens).first(retained), std::move(output), cancelled);
+    }
     const auto td1 = Clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 

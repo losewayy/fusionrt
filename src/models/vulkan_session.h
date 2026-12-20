@@ -44,7 +44,8 @@ public:
     void allocate_page_table(VkContext&, int context, const Tensor& extra_cache);
     int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse,
                    VulkanPromptOutput* output = nullptr, bool greedy = false);
-    void save_slot(VkContext&, std::span<const int32_t> tokens, VulkanPromptOutput output = {});
+    void save_slot(VkContext&, std::span<const int32_t> tokens, VulkanPromptOutput output = {},
+                   bool cancelled = false);
     void checkpoint_anchor(VkContext&, int tokens);
     void checkpoint_slot(VkContext&, int tokens);
     void discard_slot_tokens();

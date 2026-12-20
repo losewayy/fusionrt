@@ -131,6 +131,33 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
         branch.front() = (branch.front() + 1) % cfg.vocab_size;
         check(branch, dense.generate_vulkan(vk, branch, generated), 0);
     }
+    // A disconnect after decode has advanced must retain only the prompt
+    // (or a recurrent checkpoint), never the abandoned answer's state.
+    auto interrupted = a;
+    interrupted.front() = (interrupted.front() + 2) % cfg.vocab_size;
+    reuse.sampling = {};
+    auto retry = dense.generate_vulkan(vk, interrupted, generated);
+    std::atomic_bool cancel{false};
+    auto abort = reuse;
+    abort.on_prefill = {};
+    abort.cancel = &cancel;
+    int seen = 0;
+    abort.on_token = [&](int32_t) {
+        if (++seen == 3) cancel = true;
+        return true;
+    };
+    const int retained = hybrid ? page : static_cast<int>(interrupted.size());
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        GenerationStats stats;
+        cancel = false;
+        seen = 0;
+        const auto partial = paged.generate_vulkan(vk, interrupted, generated, &stats, false, 0, -1, abort);
+        if (!stats.cancelled || partial.size() != interrupted.size() + 3 ||
+            stats.prefilled_tokens != static_cast<int>(interrupted.size()) - (attempt ? retained : 0) ||
+            !std::equal(partial.begin(), partial.end(), retry.begin()))
+            throw std::runtime_error("Vulkan cancelled retry lost the prompt or restored stale decode state");
+        if (attempt) check(partial, dense.generate_vulkan(vk, partial, generated), retained);
+    }
     vk.set_prefill_batch(batch);
     vk.set_kv_dtype(std::nullopt);
 }
