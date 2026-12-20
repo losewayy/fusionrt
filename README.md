@@ -30,6 +30,8 @@ Single prompt with automatic layer placement and quantized KV:
 ./build/fusionrt run --model /path/to/model.gguf --fit --kv-dtype k8v4 --max-seq 32768 --prompt "Hello" --steps 64
 ```
 
+For [split GGUF weights](docs/MODEL_COMPATIBILITY.md#split-gguf-weights), keep the shards together and pass the first file to `--model`, for example `model-00001-of-00003.gguf`.
+
 OpenAI / Anthropic compatible server (NVFP4 KV on Blackwell, auto pinned L2 expert cache and model sampling config):
 
 ```bash

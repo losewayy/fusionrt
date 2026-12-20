@@ -45,6 +45,7 @@ import transformers as tf
 # Pure-Python GGUF v3 writer (F32, F16, BF16, Q8_0, Q4_0) + exact dequantizer
 # ---------------------------------------------------------------------------
 
+GGUF_TYPE_UINT16 = 2
 GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_INT32 = 5
 GGUF_TYPE_FLOAT32 = 6
@@ -66,6 +67,10 @@ def _gguf_str(s: str) -> bytes:
 
 def _gguf_kv(k: str, v: Any) -> bytes:
     out = _gguf_str(k)
+    if isinstance(v, np.uint16):
+        return out + struct.pack("<IH", GGUF_TYPE_UINT16, v)
+    if isinstance(v, np.int32):
+        return out + struct.pack("<Ii", GGUF_TYPE_INT32, v)
     if isinstance(v, bool):
         return out + struct.pack("<IB", GGUF_TYPE_BOOL, 1 if v else 0)
     if isinstance(v, int):
@@ -206,6 +211,27 @@ def write_gguf_v3(
                 f.write(b"\x00" * pad)
                 pos += pad
     return dequant_map
+
+
+def write_split_gguf(path: Path, metadata: dict, tensors: list) -> Path:
+    # A metadata-only first file forces all tensor reads onto secondary mappings.
+    # Interleave projections so a single layer can span multiple files.
+    parts = ([], tensors[::2], tensors[1::2])
+    files = [path.with_name(f"{path.stem}-{n + 1:05d}-of-{len(parts):05d}.gguf") for n in range(len(parts))]
+    for index, (file, weights) in enumerate(zip(files, parts)):
+        fields = dict(metadata) if index == 0 else {}
+        fields.update({"split.no": np.uint16(index), "split.count": np.uint16(len(parts)),
+                       "split.tensors.count": np.int32(len(tensors))})
+        write_gguf_v3(file, fields, weights)
+    return files[0]
+
+
+def check_shard_parity(meta: dict, logits: np.ndarray, split_meta: dict, split_logits: np.ndarray) -> None:
+    if logits.shape != split_logits.shape or not np.array_equal(logits.view("<u4"), split_logits.view("<u4")):
+        raise ValueError("Split GGUF step logits differ from the single file")
+    for key in sorted((meta.keys() | split_meta.keys()) - {"output"}):
+        if key not in meta or key not in split_meta or meta[key] != split_meta[key]:
+            raise ValueError(f"Split GGUF eval-logits mismatch in {key}")
 
 
 def permute_rope_interleaved(w: np.ndarray, n_heads: int, head_dim: int, rope_dim: int | None = None) -> np.ndarray:
@@ -2143,6 +2169,8 @@ def main() -> int:
     ap.add_argument("--cases", default="", help="Comma-separated case names filter")
     ap.add_argument("--formats", default="gguf,st", help="Comma-separated formats filter (gguf,st)")
     ap.add_argument("--backends", default="", help="Comma-separated backend label substrings filter")
+    ap.add_argument("--check-gguf-shards", action="store_true",
+                    help="Select only GGUF cases and compare each with the same weights in three shards")
     ap.add_argument("--json-out", default="", help="Optional JSON report path")
     args = ap.parse_args()
 
@@ -2154,6 +2182,8 @@ def main() -> int:
     vk_icd = discover_vk_icd()
     case_filter = {c.strip() for c in args.cases.split(",") if c.strip()}
     fmt_filter = {f.strip() for f in args.formats.split(",") if f.strip()}
+    if args.check_gguf_shards:
+        fmt_filter &= {"gguf"}
     be_filter = [b.strip() for b in args.backends.split(",") if b.strip()]
 
     # Resolve the full selection before building any reference weights.
@@ -2214,6 +2244,8 @@ def main() -> int:
                 if fmt == "gguf":
                     model_path = tmp / f"{spec.name}.gguf"
                     write_gguf_v3(model_path, built["gguf_meta"], built["gguf_tensors"])
+                    if args.check_gguf_shards:
+                        split_path = write_split_gguf(model_path, built["gguf_meta"], built["gguf_tensors"])
                 elif fmt == "st":
                     if "st_saver" in built:
                         model_path = built["st_saver"](tmp / f"{spec.name}_st")
@@ -2243,6 +2275,13 @@ def main() -> int:
                         ref_dq if (ref_dq is not None and built.get("st_dtype") == torch.bfloat16) else ref_fp
                     )
                     try:
+                        if args.check_gguf_shards:
+                            split_meta, split_logits, error = run_fusionrt_eval_logits(
+                                exe, split_path, tokens, backend, extra, vk_icd)
+                            if error or split_meta is None or split_logits is None:
+                                raise ValueError(f"Split GGUF evaluation failed: {error}")
+                            check_shard_parity(meta, got, split_meta, split_logits)
+                            rec["gguf_shard_parity"] = True
                         m_eng = compare_logits(cmp_target, got)
                         m_fp = compare_logits(ref_fp, got) if cmp_target is not ref_fp else m_eng
                     except ValueError as exc:

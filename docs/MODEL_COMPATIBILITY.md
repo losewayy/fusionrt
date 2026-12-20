@@ -131,9 +131,14 @@ python scripts/verify_models.py --scale tiny --exe build/next/wg/fusionrt.exe
 # Only real-dimension few-layer checks (head_dim=128, H=1024, Q8_0/Q4_0/BF16/F16/MoE offload/quant KV)
 python scripts/verify_models.py --scale realdim --exe build/next/wg/fusionrt.exe
 
+# Compare one-file and three-file GGUF layouts for the same synthetic weights
+python scripts/verify_models.py --scale all --check-gguf-shards --exe build/next/wg/fusionrt.exe
+
 # Four real-layout cases, seven backend runs
 python scripts/verify_models.py --scale real_layout --cases gpt_oss_mxfp4,deepseek_v4_real,mimo_v2_flash_fp8,llama4_mm --exe build/next/wg/fusionrt.exe
 ```
+
+The optional `--check-gguf-shards` check selects GGUF cases only. Each case runs twice per backend. The first shard contains only metadata and the other two alternate tensors. The test requires bitwise equality of every step logit and matching `eval-logits --mode both` reports, including prefill and KV reuse metrics. The output filenames may differ. A successful pair adds `gguf_shard_parity: true` to the JSON record. The usual reference tolerances still apply independently.
 
 ### 2. Inspect Logits on Any Single Model
 

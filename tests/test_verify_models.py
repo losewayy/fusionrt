@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from scripts.verify_models import compare_logits, validate_eval_result
+from scripts.verify_models import check_shard_parity, compare_logits, validate_eval_result
 
 
 class VerifyModelsTest(unittest.TestCase):
@@ -12,6 +12,22 @@ class VerifyModelsTest(unittest.TestCase):
         self.logits = np.array([[1, 2], [3, 4]], dtype=np.float32)
         self.meta = dict(mode="both", backend="cuda", tokens=[1, 0], step_rows=2,
                          vocab_size=2, prefill_vs_step_cos=1.0, kv_reuse_cos=1.0)
+
+    def test_shard_parity(self):
+        a = dict(self.meta, output="single.bin")
+        b = dict(self.meta, output="split.bin")
+        x = self.logits.copy()
+        x[0, 0] = 0.0
+        check_shard_parity(a, x, b, x.copy())
+        y = x.copy()
+        y[0, 0] = -0.0
+        with self.assertRaisesRegex(ValueError, "step logits"):
+            check_shard_parity(a, x, b, y)
+        for key in ("kv_reuse_cos", "prefill_vs_step_cos"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                check_shard_parity(a, x, {**b, key: 0.999}, x)
+        with self.assertRaisesRegex(ValueError, "extra"):
+            check_shard_parity(a, x, dict(b, extra=None), x)
 
     def test_nonfinite_scores_cannot_pass_cosine_and_kl(self):
         for value in (np.nan, np.inf, -np.inf):
