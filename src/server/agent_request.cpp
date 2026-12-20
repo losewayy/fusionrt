@@ -147,6 +147,23 @@ void openai_content(Message& msg, const JsonValue& value, Protocol protocol, Ima
     }
 }
 
+void openai_tool_content(ToolResult& result, const JsonValue& value, Protocol protocol, ImageBudget& budget) {
+    if (value.is_string()) {
+        result.content = value.as_string();
+        return;
+    }
+    // Tool outputs accept the same multimodal blocks as user input. Keep offsets
+    // in the flattened text so literal image markers remain ordinary text.
+    Message parts{Role::user, {}};
+    openai_content(parts, value, protocol, budget);
+    for (auto& part : parts.content) {
+        if (auto* image = std::get_if<Image>(&part))
+            result.images.push_back({result.content.size(), std::move(*image)});
+        else
+            result.content += std::get<std::string>(part);
+    }
+}
+
 JsonObject arguments(const JsonObject& obj) {
     const auto encoded = string(field(obj, "arguments"), "arguments");
     try {
@@ -199,23 +216,7 @@ void chat_messages(AgentRequest& req, const JsonValue& input, ImageBudget& budge
         const auto& content = field(o, "content");
         if (msg.role == Role::tool) {
             ToolResult result{identifier(o, "tool_call_id"), optional_string(o, "name"), {}};
-            if (content.is_string()) {
-                result.content = content.as_string();
-            } else if (!content.is_null()) {
-                for (const auto& entry : array(content, "content")) {
-                    const auto& block = object(entry, "content block");
-                    const auto type = identifier(block, "type");
-                    if (type == "text" || type == "input_text" || type == "output_text") {
-                        result.content += string(field(block, "text"), "text");
-                    } else if (type == "image_url") {
-                        budget.check(Role::user);
-                        const auto& image = object(field(block, "image_url"), "image_url");
-                        result.images.push_back({result.content.size(), budget.decode(image, "url", true)});
-                    } else {
-                        throw std::invalid_argument("Unsupported tool content block: " + type);
-                    }
-                }
-            }
+            if (!content.is_null()) openai_tool_content(result, content, Protocol::chat, budget);
             msg.content.emplace_back(std::move(result));
         } else if (!content.is_null() || msg.role != Role::assistant) {
             openai_content(msg, content, Protocol::chat, budget);
@@ -274,8 +275,10 @@ void responses_input(AgentRequest& req, const JsonValue& input, ImageBudget& bud
             req.messages.back().content.emplace_back(std::move(call));
             pending_assistant_reasoning = false;
         } else if (type == "function_call_output") {
-            req.messages.push_back({Role::tool, {ToolResult{identifier(o, "call_id"), {},
-                                                           text_content(field(o, "output"))}}});
+            ToolResult result{identifier(o, "call_id"), {}, {}};
+            openai_tool_content(result, field(o, "output"), Protocol::responses, budget);
+            req.messages.push_back({Role::tool, {}});
+            req.messages.back().content.emplace_back(std::move(result));
             pending_assistant_reasoning = false;
         } else {
             throw std::invalid_argument("Unsupported Responses input item: " + type);

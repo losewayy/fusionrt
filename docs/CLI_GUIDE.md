@@ -189,6 +189,8 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 
 Clover 预览版默认使用自回归解码。CUDA `run` 或 `serve` 加 `--block-diffusion` 后，模型先补全整块，再按顺序输出。请为最后一块留足上下文。此模式要求 FP32 GDN 状态，不复用请求前缀，不支持 JSON 语法约束和显式思考预算。可在 `GET /health` 确认 `block_diffusion`。使用 `run` 时，`diffusion_rounds` 是预览次数，`diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms` 已计入 `decode_ms`，无需重复相加。
 
+Responses 的 `function_call_output.output` 可以是字符串，也可以是按顺序排列的 `input_text` 和 `input_image` 数组。图片用 `{"type":"input_image","image_url":"data:image/png;base64,..."}`，Chat 的工具消息则用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。需要已配置的视觉编码器，不下载远程图片，也不解析托管文件 ID。Jinja、Gemma 4、DeepSeek 和 Mistral 的专用工具结果格式暂不支持图片，遇到带图结果会返回 400。
+
 Windows 的 WIC 解码路径会按 JPEG 和 TIFF 的 EXIF 方向标记旋转或镜像图像。CUDA 服务在主机内存允许时保留最近一次带图请求的视觉特征。调整附件顺序或删掉一张图片后，同一编码器下尺寸和 RGB 完全相同的图片仍可复用特征。文本 KV 则要求前缀顺序一致，`cached_tokens` 不反映视觉编码是否省略。
 
 CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。`serve` 可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。`run --image` 不支持 DFlash 2。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在带图请求中仍会停用。

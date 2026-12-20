@@ -579,6 +579,7 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
                     {"id", c->id}, {"type", "function"},
                     {"function", JsonObject{{"name", c->name}, {"arguments", c->arguments}}}});
             } else if (const auto* r = std::get_if<ToolResult>(&blk)) {
+                if (!r->images.empty()) throw std::invalid_argument("Jinja tool results do not support images");
                 flush_msg(false);
                 JsonObject tm;
                 tm["role"] = "tool";
@@ -910,6 +911,9 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 }
                 flush();
                 if (qwen4) result = ordered_results.at(result_index++);
+                if (!result->images.empty() && (prompt.tool_syntax == ToolSyntax::gemma4 ||
+                    prompt.tool_syntax == ToolSyntax::deepseek || prompt.tool_syntax == ToolSyntax::mistral))
+                    throw std::invalid_argument("This tool response format does not support images");
                 if (prompt.tool_syntax == ToolSyntax::gemma4) {
                     std::string body_str = (result->is_error ? "Tool error: " : "") + result->content;
                     std::string resp = "<|tool_response>response:" + (result->name.empty() ? std::string("unknown") : result->name);

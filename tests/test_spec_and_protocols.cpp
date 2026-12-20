@@ -940,6 +940,13 @@ static void test_model_behavior_and_jinja_edge_cases() {
                                   "<|tool_response>response:clock{value:<|\"|>12:00<|\"|>}<tool_response|>") != std::string::npos,
               "Gemma4 merges thinking tag, system prompt, tools, and consecutive tool responses");
 
+        auto g4_image = g4_req;
+        std::get<ToolResult>(g4_image.messages.back().content.front()).images.push_back({0, {}});
+        try {
+            (void)render_prompt(g4_image, gemma_tok);
+            throw std::runtime_error("Gemma4 silently discarded a tool image");
+        } catch (const std::invalid_argument&) {}
+
         auto g4_named = g4_req;
         g4_named.choice = Choice::named;
         g4_named.tool_name = "weather";
@@ -2339,6 +2346,12 @@ void test_stage7b_images_and_protocols() {
     const std::vector<std::pair<Protocol, std::string>> requests{
         {Protocol::chat, R"({"messages":[{"role":"user","content":[{"type":"text","text":"literal <image> before"},{"type":"image_url","image_url":{"url":")" + uri + R"("}},{"type":"text","text":"after"}]}]})"},
         {Protocol::responses, R"({"input":[{"role":"user","content":[{"type":"input_image","image_url":")" + uri + R"("}]}]})"},
+        {Protocol::responses, R"({"input":[{"type":"function_call","name":"draw","call_id":"call","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call","output":[{"type":"input_text","text":"literal <image> before"},
+            {"type":"input_image","image_url":")" + uri + R"("},{"type":"input_text","text":"after"}]}]})"},
+        {Protocol::chat, R"({"messages":[{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"draw","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call","content":[{"type":"text","text":"literal <image> before"},
+            {"type":"image_url","image_url":{"url":")" + uri + R"("}},{"type":"text","text":"after"}]}]})"},
         {Protocol::messages, R"({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/x-portable-pixmap","data":")" + ppm + R"("}}]}]})"},
         {Protocol::messages, R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"draw","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":[{"type":"text","text":"literal <image> before"},{"type":"image","source":{"type":"base64","media_type":"image/x-portable-pixmap","data":")" + ppm + R"("}},{"type":"text","text":"after"}]}]}]})"}
     };
@@ -2369,7 +2382,7 @@ void test_stage7b_images_and_protocols() {
     const std::vector<uint8_t> cr_raster{'P','6','\n','1',' ','1','\n','2','5','5','\r',0x0a,20,30};
     if (decode_image(cr_raster).rgb != std::vector<uint8_t>{10,20,30})
         throw std::runtime_error("Binary PPM CR delimiter must preserve first LF pixel byte");
-    std::cout << "  [PASS] PNG, BMP/PPM/PGM, CR raster, literal image marker and Anthropic tool-result image\n";
+    std::cout << "  [PASS] PNG, BMP/PPM/PGM, CR raster, literal image marker and OpenAI/Anthropic tool-result images\n";
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
