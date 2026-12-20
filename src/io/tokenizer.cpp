@@ -2054,6 +2054,18 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
         }
     };
 
+    // Scan the prompt once per phase. One-based links keep vocabulary
+    // order for equal-length matches without retaining any request text.
+    const auto content_of = [](const AddedToken& token) -> std::string_view {
+        return token.normalized_content.empty() ? token.content : token.normalized_content;
+    };
+    std::array<size_t, 256> first{};
+    std::vector<size_t> next(added_tokens_.size());
+    for (size_t j = added_tokens_.size(); j > 0; --j) {
+        const auto content = content_of(added_tokens_[j - 1]);
+        if (!content.empty())
+            next[j - 1] = std::exchange(first[static_cast<unsigned char>(content.front())], j);
+    }
     enum class AddedPhase { all, raw, normalized };
     const auto split_added = [&](std::string_view input, bool at_start, AddedPhase phase, auto encode_gap) {
         size_t pos = 0;
@@ -2061,21 +2073,19 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
             const AddedToken* best = nullptr;
             size_t found = input.npos;
             size_t best_length = 0;
-            for (const auto& token : added_tokens_) {
-                if (phase != AddedPhase::all && token.normalized != (phase == AddedPhase::normalized)) continue;
-                const auto& content = token.normalized_content.empty() ? token.content : token.normalized_content;
-                for (size_t i = input.find(content, pos); i != input.npos && i <= found;
-                     i = input.find(content, i + 1)) {
+            for (size_t i = pos; i < input.size() && !best; ++i) {
+                for (size_t j = first[static_cast<unsigned char>(input[i])]; j; j = next[j - 1]) {
+                    const auto& token = added_tokens_[j - 1];
+                    if (phase != AddedPhase::all && token.normalized != (phase == AddedPhase::normalized)) continue;
+                    const auto content = content_of(token);
+                    if (content.size() <= best_length || !input.substr(i).starts_with(content)) continue;
                     const auto end = i + content.size();
                     if (token.single_word &&
                         ((i > 0 && tokenizer_unicode::word(read_utf8(input, previous_utf8(input, i)).cp)) ||
                          (end < input.size() && tokenizer_unicode::word(read_utf8(input, end).cp)))) continue;
-                    if (i < found || content.size() > best_length) {
-                        best = &token;
-                        found = i;
-                        best_length = content.size();
-                    }
-                    break;
+                    best = &token;
+                    found = i;
+                    best_length = content.size();
                 }
             }
             if (!best) {
