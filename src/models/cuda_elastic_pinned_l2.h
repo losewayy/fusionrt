@@ -3,7 +3,6 @@
 #include "fusionrt/cost_model.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "expert_store.h"
-#include "../io/direct_mapped_reader.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
@@ -12,42 +11,14 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <span>
-#include <string>
 #include <thread>
-#include <utility>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef PSAPI_VERSION
-#define PSAPI_VERSION 2
-#endif
-#include <windows.h>
-#include <psapi.h>
-#include <cwchar>
-#else
-#include <cerrno>
-#include <cstdlib>
-#include <fcntl.h>
-#include <fstream>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace fusionrt {
 
@@ -126,100 +97,9 @@ public:
                int ram_reserve_mib,
                std::vector<std::shared_ptr<const ExpertStore>> stores,
                std::vector<PinL2Candidate> candidates,
-               size_t shared_budget_cap_bytes) {
-        release();
-        const size_t unit = unit_gate + unit_up + unit_down;
-        if (num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
+               size_t shared_budget_cap_bytes);
 
-        // Release clean read-only mmap weight-upload pages back to standby so
-        // available RAM reflects real headroom rather than just-uploaded L1 pages.
-        (void)elastic_host::reclaim_if_pressured(/*force=*/true);
-        const size_t avail = query_host_available_memory_bytes();
-        floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
-        const size_t budget = pin_l2_budget_bytes(avail, floor_bytes_, shared_budget_cap_bytes);
-        if (budget < unit) {
-            std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
-                      << " floor_mib=" << (floor_bytes_ >> 20) << ")\n";
-            return;
-        }
-
-        // Priority order: cold experts (hottest first), then elastic tail,
-        // then prefill-borrow tail (highest L1 slot first, matching borrow order).
-        std::sort(candidates.begin(), candidates.end(), [](const PinL2Candidate& a, const PinL2Candidate& b) {
-            if (a.tier != b.tier) return a.tier < b.tier;
-            if (a.tier > 0 && a.l1_slot != b.l1_slot) return a.l1_slot > b.l1_slot;
-            if (a.heat != b.heat) return a.heat > b.heat;
-            return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
-        });
-
-        const size_t target = std::min(candidates.size(), budget / unit);
-        if (target == 0) return;
-        candidates.resize(target);
-
-        // Preserve heat/tier priority across 256-slot bands while sorting each band
-        // by (layer, expert) so NVMe reads become ascending sequential I/O.
-        constexpr size_t kLocalityBand = 256;
-        for (size_t off = 0; off < candidates.size(); off += kLocalityBand) {
-            const size_t end = std::min(candidates.size(), off + kLocalityBand);
-            std::sort(candidates.begin() + static_cast<std::ptrdiff_t>(off),
-                      candidates.begin() + static_cast<std::ptrdiff_t>(end),
-                      [](const PinL2Candidate& a, const PinL2Candidate& b) {
-                          return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
-                      });
-        }
-
-        device_id_ = device_id;
-        num_layers_ = num_layers;
-        E_ = num_experts;
-        unit_gate_ = unit_gate;
-        unit_up_ = unit_up;
-        unit_down_ = unit_down;
-        target_slots_ = static_cast<int>(target);
-
-        const size_t total_gids = static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts);
-        map_size_ = total_gids;
-        map_ = std::make_unique<std::atomic<int32_t>[]>(total_gids);
-        for (size_t i = 0; i < total_gids; ++i) map_[i].store(-1, std::memory_order_relaxed);
-
-        gate_ptrs_.assign(target, nullptr);
-        if (unit_up_ > 0) up_ptrs_.assign(target, nullptr);
-        down_ptrs_.assign(target, nullptr);
-        slot_to_gid_.assign(target, -1);
-        ready_slots_.store(0, std::memory_order_relaxed);
-        packing_.store(true, std::memory_order_release);
-        active_.store(true, std::memory_order_release);
-
-        std::clog << "MoE elastic pinned L2: async target_slots=" << target
-                  << " target_mib=" << ((target * unit) >> 20)
-                  << " avail_mib=" << (avail >> 20)
-                  << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
-
-        // Populate slabs asynchronously on a dedicated low-contention background
-        // thread so model load / cold TTFT pay zero stall and inference CPU workers
-        // remain 100% uncontended.
-        worker_ = std::jthread([this, stores = std::move(stores), cands = std::move(candidates)](std::stop_token stop) {
-            populate_loop(stop, stores, cands);
-        });
-    }
-
-    void release() {
-        stop_worker();
-        packing_.store(false, std::memory_order_release);
-        active_.store(false, std::memory_order_release);
-        if (map_) {
-            for (size_t i = 0; i < map_size_; ++i) map_[i].store(-1, std::memory_order_relaxed);
-        }
-        std::lock_guard lock(mu_);
-        slabs_.clear();
-        gate_ptrs_.clear();
-        up_ptrs_.clear();
-        down_ptrs_.clear();
-        slot_to_gid_.clear();
-        map_.reset();
-        map_size_ = 0;
-        ready_slots_.store(0, std::memory_order_relaxed);
-        target_slots_ = 0;
-    }
+    void release();
 
     bool active() const noexcept {
         return active_.load(std::memory_order_acquire) && ready_slots_.load(std::memory_order_acquire) > 0;
@@ -319,316 +199,16 @@ public:
     // CPU MoE workers are synchronized/idle) so no consumer holds slab pointers.
     // Releases lowest-priority tail slabs back to the OS until free RAM recovers
     // above floor_bytes_ (or all slabs are freed).
-    size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false) {
-        if (!enabled()) return 0;
-        size_t avail = force_simulated ? simulated_avail_bytes : query_host_available_memory_bytes();
-        if (avail == 0 || avail >= floor_bytes_) return 0;
-        if (!force_simulated) {
-            // Reclaim clean read-only mmap working-set pages (e.g. PLE, embeddings,
-            // streamed weights) back to the OS standby list before evicting pinned L2
-            // slabs for apparent RAM pressure.
-            (void)elastic_host::reclaim_if_pressured(/*force=*/true);
-            avail = query_host_available_memory_bytes();
-            if (avail == 0 || avail >= floor_bytes_) return 0;
-        }
-
-        // Stop background population before mutating slabs_ so no new slabs are pushed.
-        stop_worker();
-        packing_.store(false, std::memory_order_release);
-
-        std::lock_guard lock(mu_);
-        if (slabs_.empty()) return 0;
-        const size_t unit = unit_gate_ + unit_up_ + unit_down_;
-        const size_t deficit = floor_bytes_ - avail;
-        size_t freed_bytes = 0;
-        int freed_slabs = 0;
-        while (!slabs_.empty() && freed_bytes < deficit) {
-            const Slab& tail = slabs_.back();
-            for (int i = 0; i < tail.count; ++i) {
-                const size_t s = static_cast<size_t>(tail.slot_begin + i);
-                if (s < slot_to_gid_.size() && slot_to_gid_[s] >= 0) {
-                    const size_t idx = static_cast<size_t>(slot_to_gid_[s]);
-                    if (idx < map_size_) map_[idx].store(-1, std::memory_order_release);
-                    slot_to_gid_[s] = -1;
-                }
-                if (s < gate_ptrs_.size()) gate_ptrs_[s] = nullptr;
-                if (s < up_ptrs_.size()) up_ptrs_[s] = nullptr;
-                if (s < down_ptrs_.size()) down_ptrs_[s] = nullptr;
-            }
-            const size_t slab_bytes = static_cast<size_t>(tail.count) * unit;
-            ready_slots_.fetch_sub(tail.count, std::memory_order_release);
-            slabs_.pop_back();
-            freed_bytes += slab_bytes;
-            ++freed_slabs;
-        }
-        if (freed_slabs > 0) {
-            std::clog << "MoE elastic pinned L2 trim: freed_slabs=" << freed_slabs
-                      << " freed_mib=" << (freed_bytes >> 20)
-                      << " remaining_slots=" << ready_slots_.load(std::memory_order_relaxed)
-                      << " avail_mib=" << (avail >> 20)
-                      << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
-        }
-        return freed_bytes;
-    }
+    size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false);
 
 private:
-    void stop_worker() {
-        if (worker_.joinable()) {
-            worker_.request_stop();
-            worker_.join();
-        }
-    }
+    void stop_worker();
 
-    static std::shared_ptr<uint8_t> alloc_pinned(size_t bytes) {
-        if (bytes == 0) return {};
-        void* p = nullptr;
-        if (cuda_host_alloc(&p, bytes, cudaHostAllocPortable) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return {};
-        }
-        return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
-            if (ptr) (void)cuda_host_free(ptr);
-        });
-    }
+    static std::shared_ptr<uint8_t> alloc_pinned(size_t bytes);
 
     void populate_loop(std::stop_token stop,
                        const std::vector<std::shared_ptr<const ExpertStore>>& stores,
-                       std::vector<PinL2Candidate> cands) {
-        const auto t0 = std::chrono::steady_clock::now();
-        int prev = -1;
-        (void)cudaGetDevice(&prev);
-        if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
-
-        const size_t unit = unit_gate_ + unit_up_ + unit_down_;
-        const unsigned hw = std::thread::hardware_concurrency();
-        const unsigned pack_threads = std::clamp(hw >= 8 ? hw / 4 : 2u, 1u, 4u);
-        DirectMappedReader direct_reader;
-        std::vector<DirectMappedReader::ThreadScratch> scratches(pack_threads);
-        std::atomic<uint64_t> direct_io_planes{0};
-        std::atomic<uint64_t> fallback_planes{0};
-        bool low_prio_active = false;
-        auto set_worker_low_priority = [&](bool low) {
-            if (low == low_prio_active) return;
-            low_prio_active = low;
-#ifdef _WIN32
-            (void)SetThreadPriority(GetCurrentThread(),
-                                    low ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
-#endif
-        };
-
-        // Track continuous foreground busy duration so short bursts / cold prefill get
-        // 100% uncontended WDDM + NVMe, while long continuous Agent sessions still make
-        // steady low-priority trickle progress instead of starving warmup indefinitely.
-        constexpr auto kYieldGrace = std::chrono::milliseconds(1500);
-        constexpr auto kTrickleCooldown = std::chrono::milliseconds(120);
-        auto busy_since = std::chrono::steady_clock::time_point{};
-        bool was_busy = false;
-
-        auto acquire_pack_mode = [&]() -> int {
-            // Returns 0 if stopped, 1 for low-priority foreground trickle, 2 for full idle burst.
-            while (!stop.stop_requested()) {
-                if (foreground_busy_.load(std::memory_order_acquire) <= 0) {
-                    was_busy = false;
-                    set_worker_low_priority(false);
-                    return 2;
-                }
-                const auto now = std::chrono::steady_clock::now();
-                if (!was_busy) {
-                    was_busy = true;
-                    busy_since = now;
-                }
-                if (now - busy_since >= kYieldGrace) {
-                    set_worker_low_priority(true);
-                    return 1;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
-            }
-            return 0;
-        };
-
-        size_t cursor = 0;
-        while (cursor < cands.size() && !stop.stop_requested()) {
-            const int mode = acquire_pack_mode();
-            if (mode == 0) break;
-            if (heat_dirty_.exchange(false, std::memory_order_acq_rel)) {
-                std::vector<double> heat_snap;
-                {
-                    std::lock_guard lock(heat_mu_);
-                    heat_snap.swap(pending_heat_);
-                }
-                if (!heat_snap.empty()) {
-                    for (size_t idx = cursor; idx < cands.size(); ++idx) {
-                        auto& c = cands[idx];
-                        const size_t gid = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) +
-                                           static_cast<size_t>(c.e);
-                        if (gid < heat_snap.size() && heat_snap[gid] > c.heat) {
-                            c.heat = heat_snap[gid];
-                        }
-                    }
-                    std::sort(cands.begin() + static_cast<std::ptrdiff_t>(cursor), cands.end(),
-                              [](const PinL2Candidate& a, const PinL2Candidate& b) {
-                                  if (a.tier != b.tier) return a.tier < b.tier;
-                                  if (a.heat != b.heat) return a.heat > b.heat;
-                                  if (a.l1_slot != b.l1_slot) return a.l1_slot > b.l1_slot;
-                                  if (a.pl != b.pl) return a.pl < b.pl;
-                                  return a.e < b.e;
-                              });
-                }
-            }
-            const bool trickle = (mode == 1);
-
-            const int slab_limit = trickle ? kTrickleSlabSlots : kSlabSlots;
-            const int cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(slab_limit), cands.size() - cursor));
-            const size_t slab_bytes = static_cast<size_t>(cap) * unit;
-            size_t avail = query_host_available_memory_bytes();
-            if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
-                if (trickle) {
-                    // Never force a working-set trim while foreground inference is active;
-                    // wait briefly for idle headroom or request completion.
-                    std::this_thread::sleep_for(kTrickleCooldown);
-                    continue;
-                }
-                // Reclaim clean read-only mmap pages first so file cache does not
-                // masquerade as private desktop RAM pressure.
-                (void)elastic_host::reclaim_if_pressured(/*force=*/true);
-                avail = query_host_available_memory_bytes();
-                if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
-                    // Genuine desktop RAM headroom limit: pause growth cleanly.
-                    break;
-                }
-            }
-
-            Slab slab;
-            slab.slot_begin = static_cast<int>(cursor);
-            slab.count = cap;
-            slab.gate_host = alloc_pinned(static_cast<size_t>(cap) * unit_gate_);
-            if (unit_gate_ > 0 && !slab.gate_host) break;
-            if (unit_up_ > 0) {
-                slab.up_host = alloc_pinned(static_cast<size_t>(cap) * unit_up_);
-                if (!slab.up_host) break;
-            }
-            slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down_);
-            if (unit_down_ > 0 && !slab.down_host) break;
-
-            std::atomic<int> next_i{0};
-            std::atomic<bool> aborted{false};
-            auto pack_worker = [&](unsigned tid, bool yield_on_fg) {
-                auto fg_mid_since = std::chrono::steady_clock::time_point{};
-                bool fg_mid_seen = false;
-                bool mid_trickle = false;
-                while (!aborted.load(std::memory_order_relaxed)) {
-                    if (stop.stop_requested()) {
-                        aborted.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-                    // In idle burst mode, if a new foreground request arrives mid-slab,
-                    // yield for the grace window; if the request continues past grace,
-                    // drop helper threads (tid > 0) and let tid 0 finish gently at
-                    // low priority so mid-slab work can never starve indefinitely.
-                    if (yield_on_fg && foreground_busy_.load(std::memory_order_acquire) > 0) {
-                        const auto now = std::chrono::steady_clock::now();
-                        if (!fg_mid_seen) {
-                            fg_mid_seen = true;
-                            fg_mid_since = now;
-                        }
-                        if (now - fg_mid_since < kYieldGrace) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
-                            continue;
-                        }
-                        if (tid > 0) break;
-                        if (!mid_trickle) {
-                            mid_trickle = true;
-                            set_worker_low_priority(true);
-                        }
-                    } else {
-                        fg_mid_seen = false;
-                    }
-                    const int i = next_i.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= cap) break;
-                    const auto& c = cands[cursor + static_cast<size_t>(i)];
-                    if (c.pl < 0 || static_cast<size_t>(c.pl) >= stores.size() || !stores[static_cast<size_t>(c.pl)])
-                        continue;
-                    const auto& store = *stores[static_cast<size_t>(c.pl)];
-                    auto& scratch = scratches[tid];
-                    auto pack_plane = [&](size_t plane, uint8_t* dst, size_t unit_bytes) {
-                        if (unit_bytes == 0) return;
-                        if (direct_reader.pack_expert_plane_or_fallback(store, plane, c.e, dst, unit_bytes, scratch)) {
-                            direct_io_planes.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            fallback_planes.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    };
-                    if (unit_gate_ > 0)
-                        pack_plane(0, slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, unit_gate_);
-                    if (unit_up_ > 0)
-                        pack_plane(1, slab.up_host.get() + static_cast<size_t>(i) * unit_up_, unit_up_);
-                    if (unit_down_ > 0)
-                        pack_plane(2, slab.down_host.get() + static_cast<size_t>(i) * unit_down_, unit_down_);
-                    if (mid_trickle) std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                }
-            };
-            const unsigned n_threads = trickle ? 1u : std::min<unsigned>(pack_threads, static_cast<unsigned>(cap));
-            if (n_threads <= 1) {
-                pack_worker(0u, /*yield_on_fg=*/!trickle);
-            } else {
-                std::vector<std::thread> readers;
-                readers.reserve(n_threads - 1);
-                for (unsigned t = 1; t < n_threads; ++t) readers.emplace_back(pack_worker, t, /*yield_on_fg=*/true);
-                pack_worker(0u, /*yield_on_fg=*/true);
-                for (auto& th : readers) th.join();
-            }
-            if (aborted.load(std::memory_order_relaxed)) break;
-
-            // Publish slot pointers BEFORE setting atomic map_ entries with release semantics.
-            {
-                std::lock_guard lock(mu_);
-                for (int i = 0; i < cap; ++i) {
-                    const size_t s = cursor + static_cast<size_t>(i);
-                    const auto& c = cands[s];
-                    if (unit_gate_ > 0) gate_ptrs_[s] = slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_;
-                    if (unit_up_ > 0) up_ptrs_[s] = slab.up_host.get() + static_cast<size_t>(i) * unit_up_;
-                    if (unit_down_ > 0) down_ptrs_[s] = slab.down_host.get() + static_cast<size_t>(i) * unit_down_;
-                    const size_t idx = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) + static_cast<size_t>(c.e);
-                    slot_to_gid_[s] = static_cast<int32_t>(idx);
-                    map_[idx].store(static_cast<int32_t>(s), std::memory_order_release);
-                }
-                slabs_.push_back(std::move(slab));
-            }
-            ready_slots_.fetch_add(cap, std::memory_order_release);
-            cursor += static_cast<size_t>(cap);
-
-            if (trickle) {
-                // Duty-cycle between micro-slabs during continuous foreground decode;
-                // wake early if foreground goes idle so burst mode resumes immediately.
-                const auto wake_at = std::chrono::steady_clock::now() + kTrickleCooldown;
-                while (!stop.stop_requested() &&
-                       foreground_busy_.load(std::memory_order_acquire) > 0 &&
-                       std::chrono::steady_clock::now() < wake_at) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-                }
-            } else if ((cursor / kSlabSlots) % 8 == 0 &&
-                       foreground_busy_.load(std::memory_order_acquire) <= 0) {
-                // Periodically trim clean mmap source pages read during idle packing so
-                // they do not double-count against our newly pinned slabs.
-                (void)elastic_host::reclaim_if_pressured(/*force=*/false);
-            }
-        }
-        set_worker_low_priority(false);
-        if (foreground_busy_.load(std::memory_order_acquire) <= 0) {
-            (void)elastic_host::reclaim_if_pressured(/*force=*/false);
-        }
-        if (prev >= 0 && prev != device_id_) (void)cudaSetDevice(prev);
-        packing_.store(false, std::memory_order_release);
-
-        if (!stop.stop_requested() && cursor > 0) {
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::clog << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
-                      << " pinned_mib=" << ((cursor * unit) >> 20)
-                      << " bg_pack_ms=" << ms
-                      << " direct_io_planes=" << direct_io_planes.load(std::memory_order_relaxed)
-                      << " fallback_planes=" << fallback_planes.load(std::memory_order_relaxed) << '\n';
-        }
-    }
+                       std::vector<PinL2Candidate> cands);
 
     int device_id_ = -1;
     int num_layers_ = 0;

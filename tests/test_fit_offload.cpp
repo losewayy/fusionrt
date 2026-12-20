@@ -1,6 +1,7 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
 #include "../src/core/unified_cost_planner.h"
+#include "../src/io/direct_mapped_reader.h"
 #include "../src/models/cuda_elastic_pinned_l2.h"
 #include "../src/models/expert_store.h"
 #include "../src/cuda/qwen4_prefill_policy.h"

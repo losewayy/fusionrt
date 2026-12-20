@@ -328,6 +328,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_dispatch.cpp
         src/models/cuda_prompt_group.cpp
         src/models/cuda_moe_pool.cpp
+        src/models/cuda_elastic_pinned_l2.cpp
         src/models/cuda_moe_async_dispatcher.cpp
         src/models/cuda_moe_elastic.cpp
         src/models/cuda_moe_prefetch.cpp
