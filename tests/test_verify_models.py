@@ -1,17 +1,22 @@
 """CPU-only checks for the cross-model verifier. Run from the repository root."""
 
+import json
+import subprocess
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from scripts.verify_models import check_shard_parity, compare_logits, validate_eval_result
+from scripts.verify_models import check_shard_parity, compare_logits, run_fusionrt_eval_logits, validate_eval_result
 
 
 class VerifyModelsTest(unittest.TestCase):
     def setUp(self):
         self.logits = np.array([[1, 2], [3, 4]], dtype=np.float32)
         self.meta = dict(mode="both", backend="cuda", tokens=[1, 0], step_rows=2,
-                         vocab_size=2, prefill_vs_step_cos=1.0, kv_reuse_cos=1.0)
+                         vocab_size=2, step_argmax=[1, 1], graph=True, kv_dtype="NVFP4",
+                         prefill_vs_step_cos=1.0, kv_reuse_cos=1.0)
 
     def test_shard_parity(self):
         a = dict(self.meta, output="single.bin")
@@ -59,7 +64,27 @@ class VerifyModelsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_eval_result(self.meta, self.logits[:1], [1, 0], "cuda")
 
+    def test_requested_execution_and_binary_argmax(self):
+        args = ["--graph", "--kv-dtype", "nvfp4"]
+
+        def evaluate(meta):
+            result = subprocess.CompletedProcess([], 0, stdout=json.dumps(meta))
+            with patch("scripts.verify_models.subprocess.run", return_value=result), \
+                 patch("scripts.verify_models.read_logits_binary", return_value=self.logits):
+                return run_fusionrt_eval_logits(Path("fusionrt"), Path("mock"), [1, 0], "cuda", args)
+
+        self.assertEqual(evaluate(self.meta)[2], "")
+        for key, value in (("kv_dtype", "F16"), ("graph", False), ("graph", 1),
+                           ("step_argmax", [0, 1]), ("step_argmax", [1])):
+            with self.subTest(key=key, value=value):
+                self.assertIn(key, evaluate({**self.meta, key: value})[2])
+        for key in ("kv_dtype", "graph", "step_argmax"):
+            with self.subTest(missing=key):
+                self.assertIn(key, evaluate({k: v for k, v in self.meta.items() if k != key})[2])
+        args[:] = ["--no-graph"]
+        self.assertIn("graph", evaluate(self.meta)[2])
+
     def test_single_token_has_no_prefix_split(self):
-        meta = dict(self.meta, step_rows=1, tokens=[1])
+        meta = dict(self.meta, step_rows=1, tokens=[1], step_argmax=[1])
         del meta["kv_reuse_cos"]
         validate_eval_result(meta, self.logits[:1], [1], "cuda")

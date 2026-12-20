@@ -123,7 +123,9 @@ The `smollm3_nope` and `llama4_nope` cases omit the per-layer rotary mask and it
 
 The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
 
-The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
+The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. It checks each reported step argmax against the corresponding binary row. When a case explicitly selects a Graph setting or KV dtype, the CLI must report that setting. The Graph flag records the configured mode and cannot prove that every step replayed a captured graph. Only explicitly requested and confirmed Q8_0 or NVFP4 KV runs use the low-bit KV tolerances.
+
+To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
 
 The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. Each named case runs once per selected format and backend configuration. For example, each of the three Qwen window cases runs on CUDA eager, CUDA Graph and Vulkan with Safetensors, adding nine runs.
 

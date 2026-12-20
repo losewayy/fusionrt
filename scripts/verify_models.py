@@ -629,7 +629,7 @@ def run_fusionrt_eval_logits(
             return None, None, f"No JSON on stdout: {proc.stdout[:200]}"
         meta = json.loads(json_line)
         logits = read_logits_binary(out_bin)
-        validate_eval_result(meta, logits, token_ids, backend)
+        validate_eval_result(meta, logits, token_ids, backend, extra_args)
         return meta, logits, ""
     except ValueError as exc:
         return None, None, str(exc)
@@ -637,14 +637,22 @@ def run_fusionrt_eval_logits(
         out_bin.unlink(missing_ok=True)
 
 
-def validate_eval_result(meta: dict[str, Any], logits: np.ndarray, tokens: list[int], backend: str) -> None:
+def validate_eval_result(meta: dict[str, Any], logits: np.ndarray, tokens: list[int], backend: str,
+                         extra_args: list[str] | None = None) -> None:
     expected = {"mode": "both", "backend": backend, "tokens": tokens,
                 "step_rows": len(tokens), "vocab_size": logits.shape[1]}
+    args = extra_args or []
+    if "--graph" in args or "--no-graph" in args:
+        expected["graph"] = "--graph" in args
+    if "--kv-dtype" in args:
+        expected["kv_dtype"] = args[args.index("--kv-dtype") + 1].upper()
     for key, value in expected.items():
-        if meta.get(key) != value:
+        if type(meta.get(key)) is not type(value) or meta[key] != value:
             raise ValueError(f"Unexpected eval-logits {key}: {meta.get(key)!r}, expected {value!r}")
     if logits.shape[0] != len(tokens):
         raise ValueError(f"Expected {len(tokens)} step rows, got {logits.shape[0]}")
+    if meta.get("step_argmax") != logits.argmax(axis=1).tolist():
+        raise ValueError("Unexpected eval-logits step_argmax for the binary step rows")
     # The CLI only tests a prefix split when there are at least two tokens.
     for key in ("prefill_vs_step_cos", "kv_reuse_cos"):
         if key == "kv_reuse_cos" and len(tokens) == 1:
@@ -2352,8 +2360,9 @@ def main() -> int:
                         continue
 
                     # Relax tolerance slightly for low-bit KV cache (q8_0 / nvfp4)
-                    kl_tol = 0.08 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.max_kl_tol
-                    cos_tol = 0.98 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.min_cos_tol
+                    low_bit_kv = "--kv-dtype" in extra and meta["kv_dtype"] in ("NVFP4", "Q8_0")
+                    kl_tol = 0.08 if low_bit_kv else spec.max_kl_tol
+                    cos_tol = 0.98 if low_bit_kv else spec.min_cos_tol
                     pf_cos = meta["prefill_vs_step_cos"]
                     kv_cos = meta["kv_reuse_cos"] if len(tokens) >= 2 else None
                     ok = (
