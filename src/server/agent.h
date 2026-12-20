@@ -73,6 +73,7 @@ struct AgentRequest {
     std::string tool_name;
     GenerationParams generation;
     bool parallel_tool_calls = true;
+    bool exact_tool_names = false;
 };
 
 enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral, atem };

@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 namespace fusionrt::agent {
@@ -359,6 +360,9 @@ void parse_tools(AgentRequest& req, const JsonObject& obj, Protocol protocol) {
             req.tools.push_back(std::move(tool));
         }
     }
+    const auto function_name = [&](const JsonObject& entry) {
+        return identifier(protocol == Protocol::chat ? object(field(entry, "function"), "function") : entry, "name");
+    };
     const auto& choice = field(obj, "tool_choice");
     if (protocol == Protocol::messages) {
         if (choice.is_object()) req.parallel_tool_calls = !boolean(choice.as_object(), "disable_parallel_tool_use");
@@ -370,10 +374,27 @@ void parse_tools(AgentRequest& req, const JsonObject& obj, Protocol protocol) {
         if (type == "auto") req.choice = Choice::automatic;
         else if (type == "none") req.choice = Choice::none;
         else if ((type == "any" && protocol == Protocol::messages) || type == "required") req.choice = Choice::required;
-        else if (type == (protocol == Protocol::messages ? "tool" : "function") && choice.is_object()) {
-            const auto& c = choice.as_object();
-            req.tool_name = protocol == Protocol::chat ? identifier(object(field(c, "function"), "function"), "name")
-                                                      : identifier(c, "name");
+        else if (type == "allowed_tools" && protocol != Protocol::messages && choice.is_object()) {
+            const auto& policy = protocol == Protocol::chat
+                ? object(field(choice.as_object(), "allowed_tools"), "allowed_tools") : choice.as_object();
+            const auto mode = identifier(policy, "mode");
+            if (mode == "required") req.choice = Choice::required;
+            else if (mode != "auto") throw std::invalid_argument("allowed_tools mode must be auto or required");
+            std::set<std::string> allowed;
+            for (const auto& item : array(field(policy, "tools"), "allowed_tools.tools")) {
+                const auto& entry = object(item, "allowed tool");
+                if (identifier(entry, "type") != "function")
+                    throw std::invalid_argument("Only function tools are supported in allowed_tools");
+                allowed.insert(function_name(entry));
+            }
+            // Preserve declaration order for rendering. After filtering, even a
+            // unique alias could have named an excluded function.
+            std::erase_if(req.tools, [&](const ToolDef& tool) { return !allowed.contains(tool.name); });
+            if (req.tools.size() != allowed.size()) throw std::invalid_argument("allowed_tools names an unknown tool");
+            req.exact_tool_names = true;
+            if (allowed.empty() && req.choice == Choice::automatic) req.choice = Choice::none;
+        } else if (type == (protocol == Protocol::messages ? "tool" : "function") && choice.is_object()) {
+            req.tool_name = function_name(choice.as_object());
             req.choice = Choice::named;
         } else throw std::invalid_argument("Unsupported tool_choice");
     }

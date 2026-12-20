@@ -1234,7 +1234,7 @@ bool ToolParser::emit_call(std::string_view raw) {
         const ToolDef* match = nullptr;
         if (exact != request_.tools.end()) {
             match = &*exact;
-        } else {
+        } else if (!request_.exact_tool_names) {
             const auto alias = normalize_tool_alias(name);
             for (const auto& tool : request_.tools) {
                 if (normalize_tool_alias(tool.name) != alias) continue;

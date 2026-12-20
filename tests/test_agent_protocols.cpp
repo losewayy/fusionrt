@@ -356,6 +356,44 @@ void test_agent_protocols() {
         const auto recovered = parse_calls(ToolSyntax::tagged_xml, alias, true);
         check(recovered.size() == 1 && recovered.front().name == req.tool_name,
               "Named choice lost unique alias recovery");
+
+        for (auto protocol : {Protocol::chat, Protocol::responses}) {
+            req = parse(protocol == Protocol::chat ? R"({
+                "messages":[{"role":"user","content":"Edit"}],
+                "tools":[{"type":"function","function":{"name":"mcp__fs__edit"}},
+                         {"type":"function","function":{"name":"mcp_fs_edit"}}],
+                "tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto",
+                    "tools":[{"type":"function","function":{"name":"mcp__fs__edit"}}]}}
+            })" : R"({
+                "input":"Edit",
+                "tools":[{"type":"function","name":"mcp__fs__edit"},{"type":"function","name":"mcp_fs_edit"}],
+                "tool_choice":{"type":"allowed_tools","mode":"required",
+                    "tools":[{"type":"function","name":"mcp__fs__edit"}]}
+            })", protocol);
+            check(req.choice == (protocol == Protocol::chat ? Choice::automatic : Choice::required) &&
+                  req.tools.size() == 1 && req.tools.front().name == "mcp__fs__edit",
+                  "Only allowed declarations should reach the template");
+            check(parse_calls(ToolSyntax::tagged_json, other, true).empty() &&
+                  parse_calls(ToolSyntax::tagged_xml, alias, false).empty(),
+                  "An excluded function must not resolve to an allowed alias");
+            const auto permitted = parse_calls(ToolSyntax::mistral, batch, true);
+            check(permitted.size() == 1 && permitted.front().arguments.at("id").as_int() == 3,
+                  "Only the exact allowed invocation should be published");
+        }
+        for (auto invalid : {
+                 R"({"mode":"required","tools":[]})",
+                 R"({"mode":"auto","tools":[{"type":"function","name":"missing"}]})",
+                 R"({"mode":"auto","tools":[{"type":"web_search","name":"edit"}]})",
+                 R"({"mode":"none","tools":[{"type":"function","name":"edit"}]})"}) {
+            auto policy = JsonValue::parse(invalid).as_object();
+            policy["type"] = "allowed_tools";
+            auto body = JsonValue::parse(R"({"input":"Edit","tools":[{"type":"function","name":"edit"}]})").as_object();
+            body["tool_choice"] = std::move(policy);
+            bool failed = false;
+            try { (void)parse_request(body, Protocol::responses); }
+            catch (const std::invalid_argument&) { failed = true; }
+            check(failed, "Invalid allowed_tools policy must fail before generation");
+        }
     }
     std::cout << "[agent] Request replay, tool extraction, and SSE completion passed\n";
 }

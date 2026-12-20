@@ -145,7 +145,14 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 #### 工具名称与别名
 
-解析模型输出时，先在请求声明的全部工具中查找精确名称。找不到时才尝试恢复别名，且必须唯一匹配。例如，同时声明 `mcp__fs__edit` 和 `mcp_fs_edit` 后，`mcp.fs.edit` 存在歧义，服务不会将它作为工具调用返回。即使 `tool_choice` 指定了前者，后者的参数也不会被转交给前者。
+Chat 和 Responses 可通过 `tool_choice` 限制本轮可用的函数。先在 `tools` 中声明函数，再按接口传入以下对象之一。
+
+- Chat 使用 `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup"}}]}}`。
+- Responses 使用 `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}`。
+
+`auto` 允许直接回答，`required` 要求调用至少一个允许的函数。仅允许列表内的声明会传给模板，输出必须精确匹配函数名。改变列表可能影响前缀缓存命中。未声明的名称、非函数工具和空的必选列表会返回 400。
+
+未设置 `allowed_tools` 时，解析模型输出先在请求声明的全部工具中查找精确名称。找不到时才尝试恢复别名，且必须唯一匹配。例如，同时声明 `mcp__fs__edit` 和 `mcp_fs_edit` 后，`mcp.fs.edit` 存在歧义，服务不会将它作为工具调用返回。即使 `tool_choice` 指定了前者，后者的参数也不会被转交给前者。
 
 #### 强制工具调用与停止串
 
