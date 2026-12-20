@@ -463,26 +463,45 @@ static void test_indexed_moe_tiny_activation(CudaContext& ctx) {
         std::fill_n(block.qs, width, 1);
     }
     const auto weights = ctx.upload(ones, false);
-    const auto route = ctx.upload(model_io::make_ones_f32({1}), false);
-    HostTensor id({1}, DType::I32);
-    id.data<int32_t>()[0] = 0;
-    const auto index = ctx.upload(id, false);
-    // Include the neighboring power of two with a finite reciprocal.
-    for (float value : {0x1p-65f, 0x1p-66f}) {
-        HostTensor input({1, width}, DType::F32);
-        std::fill_n(input.data<float>(), width, value);
-        const auto x = ctx.upload(input, false);
-        const auto act = arena.alloc_tensor({1, width}, DType::F32);
-        const auto out = arena.alloc_tensor({1, width}, DType::F32);
-        cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), index.ptr<int32_t>(), weights.ptr(), DType::Q8_0,
-            weights.ptr(), DType::Q8_0, weights.ptr(), DType::Q8_0, route.ptr<float>(), out.ptr<float>(),
-            act.ptr<float>(), width, width, 1, 1, ctx.stream(), 0, false, nullptr, nullptr, nullptr, 1, &arena);
-        const auto result = ctx.download(out);
-        const float gate = value * width;
-        const float expected = ((gate * 0.5f * gate) * (1.f / 127.f)) * (127 * width);
-        for (int i = 0; i < width; ++i)
-            if (result.data<float>()[i] != expected)
-                throw std::runtime_error("Indexed MoE lost a finite Q8_1 activation near reciprocal overflow");
+    HostTensor slots({2}, DType::I32);
+    slots.data<int32_t>()[0] = -1;
+    slots.data<int32_t>()[1] = 0;
+    const auto map = ctx.upload(slots, false);
+    // Exercise both gate kernels with a hot route, a cold route and padding.
+    for (int rows : {1, 2}) {
+        const auto route = ctx.upload(model_io::make_ones_f32({rows, 3}), false);
+        HostTensor id({rows, 3}, DType::I32);
+        for (int r = 0; r < rows; ++r) {
+            id.data<int32_t>()[3 * r] = 0;
+            id.data<int32_t>()[3 * r + 1] = 1;
+            id.data<int32_t>()[3 * r + 2] = -1;
+        }
+        const auto index = ctx.upload(id, false);
+        const auto act = arena.alloc_tensor({rows, 3, width}, DType::F32);
+        const auto out = arena.alloc_tensor({rows, width}, DType::F32);
+        // Include the neighboring power of two with a finite reciprocal.
+        for (float value : {0x1p-65f, 0x1p-66f}) {
+            HostTensor input({rows, width}, DType::F32);
+            std::fill_n(input.data<float>(), rows * width, value);
+            const auto x = ctx.upload(input, false);
+            for (int hot : {0, 1}) {
+                cudaMemsetAsync(act.ptr(), 0xff, act.nbytes(), ctx.stream());
+                cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), index.ptr<int32_t>(), weights.ptr(), DType::Q8_0,
+                    weights.ptr(), DType::Q8_0, weights.ptr(), DType::Q8_0, route.ptr<float>(), out.ptr<float>(),
+                    act.ptr<float>(), width, width, 3, 1, ctx.stream(), 0, false, nullptr, nullptr,
+                    hot ? map.ptr<int32_t>() : nullptr, rows, &arena);
+                const auto result = ctx.download(out);
+                const auto scratch = ctx.download(act);
+                const float gate = value * width;
+                const float expected = ((gate * 0.5f * gate) * (1.f / 127.f)) * (127 * width);
+                for (int i = 0; i < rows * width; ++i)
+                    if (result.data<float>()[i] != expected)
+                        throw std::runtime_error("Indexed MoE lost a finite Q8_1 activation near reciprocal overflow");
+                for (int i = 0; i < rows * 3 * width; ++i)
+                    if (i / width % 3 != hot && scratch.data<float>()[i] != 0.f)
+                        throw std::runtime_error("Indexed MoE left stale activations for Q8_1 quantization");
+            }
+        }
     }
 }
 
@@ -1736,7 +1755,7 @@ void test_quant_and_io() {
         BpeTokenizer gtok;
         if (!gtok.load_from_gguf(ggf)) throw std::runtime_error("GPT2 tokenizer load failed");
         auto gids = gtok.encode("<|im_start|>hello o<|im_end|>", true);
-        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,臓o=5,<|im_end|>=8
+        // Should NOT prepend BOS, should match <|im_start|>=7, h=0,e=1,ll=6,o=3,鑷搊=5,<|im_end|>=8
         std::vector<int32_t> expect_gids = {7, 0, 1, 6, 3, 5, 8};
         if (gids != expect_gids) {
             throw std::runtime_error("GPT2 byte BPE encode mismatch");

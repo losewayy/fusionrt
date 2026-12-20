@@ -8,6 +8,21 @@
 
 namespace fusionrt::cuda_ops {
 
+// The following Q8_1 quantization reads every route, including nonresident
+// and padded ones. Each gate block owns one contiguous tile of that row.
+template<int Tile>
+__device__ __forceinline__ int gate_slot_or_clear(
+    int eid, const int32_t* expert_to_slot, int first_expert, int resident,
+    float* scratch_inter, int64_t route, int inter)
+{
+    const int slot = eid < 0 ? -1 : (expert_to_slot ? expert_to_slot[eid] : eid) - first_expert;
+    if (slot >= 0 && slot < resident) return slot;
+    const int channel = blockIdx.x * Tile + threadIdx.x;
+    if (threadIdx.x < Tile && channel < inter)
+        scratch_inter[route * inter + channel] = 0.f;
+    return -1;
+}
+
 template<DType Type, int Warps, int ChannelsPerWarp, int Alignment = 1>
 __global__ void k_moe_indexed_gate_up_swiglu_q8_1(
     const BlockQ8_1* __restrict__ x_q8,
@@ -25,9 +40,9 @@ __global__ void k_moe_indexed_gate_up_swiglu_q8_1(
     const int k_slot = blockIdx.y;
     const int c_base = (blockIdx.x * Warps + (threadIdx.x >> 5)) * ChannelsPerWarp;
     const int eid = topk_idx[static_cast<int64_t>(token) * top_k + k_slot];
-    if (expert_to_slot && eid < 0) return;
-    const int slot = (expert_to_slot ? expert_to_slot[eid] : eid) - first_expert;
-    if (slot < 0 || slot >= resident) return;
+    const int slot = gate_slot_or_clear<Warps * ChannelsPerWarp>(eid, expert_to_slot, first_expert,
+        resident, scratch_inter, static_cast<int64_t>(token) * top_k + k_slot, inter);
+    if (slot < 0) return;
 
     const int groups = hidden / 32;
     const BlockQ8_1* x_row = x_q8 + static_cast<int64_t>(token) * groups;
@@ -242,9 +257,9 @@ __global__ void k_moe_indexed_gate_up_swiglu_q8_1_grouped(
     const int c = blockIdx.x * Warps + (threadIdx.x >> 5);
     const int my_route = token * top_k + k_slot;
     const int eid = topk_idx[my_route];
-    if (eid < 0) return;
-    const int slot = (expert_to_slot ? expert_to_slot[eid] : eid) - first_expert;
-    if (slot < 0 || slot >= resident) return;
+    const int slot = gate_slot_or_clear<Warps>(eid, expert_to_slot, first_expert,
+        resident, scratch_inter, my_route, inter);
+    if (slot < 0) return;
 
     __shared__ int s_tok[8];
     __shared__ int s_k[8];
