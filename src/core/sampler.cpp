@@ -29,9 +29,13 @@ void SamplingParams::validate() const {
     }
 }
 
+static constexpr auto better = [](const Sampler::Distribution::value_type& a, const Sampler::Distribution::value_type& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+};
+
 // Monotone buckets partition the work only. Keep the original double scores
 // and sort ties by id so that both softmax reductions run in their original order.
-static void sort_full_vocabulary(Sampler::Distribution& candidates, auto better) {
+static void sort_full_vocabulary(Sampler::Distribution& candidates) {
     const size_t n = candidates.size();
     // Aim for log2(n) entries per bucket, using O(n / log n) offsets.
     const size_t buckets = n / std::bit_width(n);
@@ -59,14 +63,11 @@ static void sort_full_vocabulary(Sampler::Distribution& candidates, auto better)
 static Sampler::Distribution finalize_candidates(Sampler::Distribution candidates,
                                                  const SamplingParams& params, bool& draw_required) {
     if (candidates.empty()) throw std::invalid_argument("Sampling found no selectable logits");
-    auto better = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
-        return a.first != b.first ? a.first > b.first : a.second < b.second;
-    };
     size_t k = params.temperature <= 0 ? 1 : candidates.size();
     if (params.top_k > 0) k = std::min(k, static_cast<size_t>(params.top_k));
     // Full-vocabulary sampling needs a total ordering. Avoid building and
     // draining a heap of the entire vocabulary for every sampled row.
-    if (params.top_k == 0 && k > 1) sort_full_vocabulary(candidates, better);
+    if (params.top_k == 0 && k > 1) sort_full_vocabulary(candidates);
     else if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
     else std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), better);
     if (k == 1) return {{1.0, candidates.front().second}};
@@ -112,17 +113,39 @@ static Sampler::Distribution sampling_weights(const float* logits, int vocab_siz
     }
     Sampler::Distribution candidates;
     const int rows = row_ids.empty() ? vocab_size : static_cast<int>(row_ids.size());
-    candidates.reserve(rows);
-    for (int row = 0; row < rows; ++row) {
-        const int32_t id = row_ids.empty() ? row : row_ids[row];
-        if (id < 0 || id >= vocab_size) continue;
-        double score = logits[row];
-        if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
+    const int k = params.temperature <= 0 ? 1 : params.top_k > 0 ? std::min(params.top_k, rows) : rows;
+    candidates.reserve(k);
+    const auto adjusted = [&](double score, int32_t id) {
         if (!seen.empty() && seen[id]) score -= params.presence_penalty;
-        if (repeats.contains(id)) {
+        if (repeats.contains(id))
             score = score < 0 ? score * params.repeat_penalty : score / params.repeat_penalty;
+        return score;
+    };
+    const auto token_id = [&](int row) { return row_ids.empty() ? row : row_ids[row]; };
+    int row = 0;
+    for (; row < rows && candidates.size() < static_cast<size_t>(k); ++row) {
+        const int32_t id = token_id(row);
+        if (id < 0 || id >= vocab_size) continue;
+        const double score = logits[row];
+        if (score > -std::numeric_limits<double>::infinity())
+            candidates.emplace_back(adjusted(score, id), id);
+    }
+    if (row < rows) {
+        // Repeat penalties only decrease scores. Negative presence can increase
+        // them, so use the largest possible boost before looking up history.
+        const double boost = std::max(0.0, -static_cast<double>(params.presence_penalty));
+        std::make_heap(candidates.begin(), candidates.end(), better);
+        for (; row < rows; ++row) {
+            const double score = logits[row];
+            if (!(score + boost >= candidates.front().first)) continue; // also skips NaNs
+            const int32_t id = token_id(row);
+            if (id < 0 || id >= vocab_size) continue;
+            const Sampler::Distribution::value_type entry{adjusted(score, id), id};
+            if (!better(entry, candidates.front())) continue;
+            std::pop_heap(candidates.begin(), candidates.end(), better);
+            candidates.back() = entry;
+            std::push_heap(candidates.begin(), candidates.end(), better);
         }
-        candidates.emplace_back(score, id);
     }
     return finalize_candidates(std::move(candidates), params, draw_required);
 }

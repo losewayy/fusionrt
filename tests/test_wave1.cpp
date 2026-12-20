@@ -457,6 +457,30 @@ void test_http_response_pipe_budget() {
         }
     }
     {
+        // Compare bounded selection with the full list of adjusted scores.
+        // A late negative presence penalty can promote a score below the heap root.
+        const float raw[] = {1, 1, 2, -2, 0, 0.5f, -1, -1};
+        const int32_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int32_t> history{2, 5, 3, 3};
+        std::mt19937_64 a(42), b(42);
+        SamplingParams p;
+        p.prompt_tokens = 1;
+        p.repeat_last_n = 2;
+        p.repeat_penalty = 2;
+        for (float penalty : {-1.f, 0.f, 1.f}) {
+            p.presence_penalty = penalty;
+            const float adjusted[] = {1, 1, 2, (-2 - penalty) * 2, 0, .5f - penalty, -1, -1};
+            for (int k = 1; k <= 8; ++k) {
+                p.temperature = .7f;
+                p.top_k = k;
+                require(Sampler::distribution(raw, 8, history, p) == Sampler::distribution_topk(adjusted, ids, p),
+                        "Bounded selection changed penalized scores or ties");
+                require(Sampler::sample(raw, 8, history, p, a) == Sampler::sample_topk(adjusted, ids, p, b) && a == b,
+                        "Bounded selection changed seeded draw or RNG state");
+            }
+        }
+    }
+    {
         // An explicit top-k covering the vocabulary uses the comparison sort.
         // Its probabilities and seeded draws must also match unbounded top-p.
         constexpr int vocab = 8193;
