@@ -554,7 +554,8 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         }
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&
-            !response.result().has_calls() && completion.finish == agent::Finish::stop) {
+            !response.result().has_calls() &&
+            (completion.finish == agent::Finish::stop || completion.finish == agent::Finish::stop_sequence)) {
             throw std::runtime_error("The model ended its turn without producing the requested tool call");
         }
         const auto reason = completion.finish == agent::Finish::length && parser.truncated_call()

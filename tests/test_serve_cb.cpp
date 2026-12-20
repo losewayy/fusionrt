@@ -401,6 +401,40 @@ void test_single_tool_request() {
     fixture.finish(1);
 }
 
+void test_required_tool_stop() {
+    Fixture fixture(1, {{"TOOL-STOP", {R"({"id":1}}</tool_call>END)"}}});
+    const auto post = [&](std::string_view route, std::string body) {
+        auto sock = fixture.send_request(route, std::move(body));
+        return read(sock);
+    };
+    const std::string chat = R"({"messages":[{"role":"user","content":"TOOL-STOP"}],)"
+                             R"("tools":[{"type":"function","function":{"name":"alpha"}}],)"
+                             R"("tool_choice":{"type":"function","function":{"name":"alpha"}},)";
+    const auto missing = post(chat_route, chat + R"("max_tokens":64,"stop":"id"})");
+    check(missing.starts_with("HTTP/1.1 500") && missing.find("without producing the requested tool call") != std::string::npos,
+          "Stop inside mandatory arguments reported success: " + missing);
+    const auto complete = post(chat_route, chat + R"("max_tokens":64,"stop":"END"})");
+    check(complete.find(R"("finish_reason":"tool_calls")") != std::string::npos, "Lost completed call: " + complete);
+    const auto short_call = post(chat_route, chat + R"("max_tokens":2})");
+    check(short_call.find(R"("finish_reason":"length")") != std::string::npos, "Lost token limit: " + short_call);
+    const auto stream = post("/v1/messages",
+        R"({"messages":[{"role":"user","content":"TOOL-STOP"}],"max_tokens":64,"stream":true,)"
+        R"("tool_choice":{"type":"any"},"tools":[{"name":"alpha"}],"stop_sequences":["id"]})");
+    check(stream.find("without producing the requested tool call") != std::string::npos &&
+          stream.find("message_stop") == std::string::npos, "Mandatory tool SSE reported success: " + stream);
+    const auto responses = post("/v1/responses",
+        R"({"input":"TOOL-STOP","max_output_tokens":64,"stream":true,"tool_choice":"required",)"
+        R"("tools":[{"type":"function","name":"alpha"}],"stop":"id"})");
+    check(responses.find("without producing the requested tool call") != std::string::npos &&
+          responses.find("response.completed") == std::string::npos, "Mandatory Responses call reported success: " + responses);
+    const auto optional = post("/v1/messages",
+        R"({"messages":[{"role":"user","content":"TOOL-STOP"}],"max_tokens":64,)"
+        R"("tools":[{"name":"alpha"}],"stop_sequences":["id"]})");
+    check(optional.find(R"("stop_reason":"stop_sequence")") != std::string::npos,
+          "Optional tools must preserve stop sequences: " + optional);
+    fixture.finish(1);
+}
+
 void test_interleaving() {
     Fixture fixture(2, {{"LONG-A", {"aaaa", true}}, {"LONG-B", {"bbbb", true}},
                         {"SHORT-C", {"cc", false, false, 0, false}},
@@ -926,6 +960,7 @@ int main() {
         test_stream_device_fault();
         test_stall_watchdog();
         test_single_tool_request();
+        test_required_tool_stop();
         test_interleaving();
         test_grammar_stop();
         test_capacity_wait();
