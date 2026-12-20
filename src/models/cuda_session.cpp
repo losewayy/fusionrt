@@ -1625,10 +1625,13 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             if (std::tie(candidate.prefix, candidate.append, candidate.last_used) >
                 std::tie(best.prefix, best.append, best.last_used)) best = std::move(candidate);
         } else if (!mtp_hidden && (candidate.prefix > 0 || (candidate.append && candidate.common == length))) {
-            if (std::tie(candidate.append, candidate.prefix, candidate.common, candidate.last_used) >
-                std::tie(best.append, best.prefix, best.common, best.last_used)) {
-                best = std::move(candidate);
-            }
+            // An answer may follow the original prompt in another slot. Prefer its
+            // validated logits to recomputing the suffix from a shorter live state.
+            const auto rank = [&](const Match& match) {
+                return std::tuple(allow_cached_logits && match.prefix == length, match.append,
+                                  match.prefix, match.common, match.last_used);
+            };
+            if (rank(candidate) > rank(best)) best = std::move(candidate);
         }
     };
     for (size_t i = 0; i < cuda_slots_.size(); ++i) {

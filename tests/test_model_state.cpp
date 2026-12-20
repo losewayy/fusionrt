@@ -554,6 +554,26 @@ void test_cuda_session_slots() {
         if (prefilled != 1) throw std::runtime_error("Changed last token reused stale logits");
     }
 
+    for (const auto* config : {&cfg, &hybrid}) {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(*config);
+        model.set_num_slots(2);
+        model.init_synthetic(ctx);
+        std::vector<int32_t> prompt(2 * kKvPageTokens + 3);
+        for (int i = 0; i < static_cast<int>(prompt.size()); ++i) prompt[i] = i % cfg.vocab_size;
+        const auto original = model.prefill_cached_cuda(ctx, prompt);
+        // The original prompt is followed by an answer in its slot.
+        GenerationOptions opts;
+        opts.reuse_prefix = true;
+        model.generate_cuda(ctx, prompt, 3, true, false, nullptr, false, 0, -1, opts);
+        const std::vector<int32_t> shorter(prompt.begin(), prompt.begin() + kKvPageTokens + 1);
+        model.prefill_cached_cuda(ctx, shorter);
+        const auto retry = model.prefill_cached_cuda(ctx, prompt, true, &prefilled);
+        if (prefilled || retry != original)
+            throw std::runtime_error("Exact prompt checkpoint lost to shorter append, prefilled=" +
+                                     std::to_string(prefilled) + " logits_equal=" + std::to_string(retry == original));
+    }
+
     auto verify_dense_fork = [&] {
         FusionModel model(cfg);
         model.set_num_slots(2);
@@ -946,6 +966,9 @@ void test_cuda_session_slots() {
 
         // 3) serve_cuda_steps cancel mid-decode preserves prefilled prompt cache.
         model.reset_kv_and_state(ctx);
+        // Reset clears only the active slot. Give this case its own prefix so
+        // the other slot's complete retry from (1) cannot mask a lost checkpoint.
+        prompt.front() = retry_prompt.front() = 51;
         std::atomic_bool serve_cancel{false};
         int serve_seen = 0;
         GenerationStats s_cancel;
