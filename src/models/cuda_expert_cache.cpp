@@ -56,13 +56,14 @@ void CudaExpertCache::retain_source(std::shared_ptr<const ExpertStore> source) {
     sources_.push_back(std::move(source));
 }
 
-uint64_t CudaExpertCache::pack(std::span<const PackTask> tasks, bool use_direct) noexcept {
+uint64_t CudaExpertCache::pack(std::span<const PackTask> tasks, bool use_direct, ExpertUploadPhase phase) noexcept {
     uint64_t direct_bytes = 0;
     if (use_direct) {
         thread_local DirectMappedReader::ThreadScratch scratch;
         for (const auto& task : tasks) {
             if (direct_reader_.pack_source_or_fallback(
-                    task.source, task.destination, task.offset, task.size, scratch)) {
+                    task.source, task.destination, task.offset, task.size, scratch,
+                    phase == ExpertUploadPhase::Restore)) {
                 direct_bytes += task.size;
             }
         }
@@ -171,12 +172,12 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
                 auto& team = packers ? *packers : ctx_.cpu_workers();
                 team.run(static_cast<int64_t>(tasks.size()), [&](int64_t begin, int64_t end) {
                     const uint64_t got = pack(
-                        tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)), use_direct);
+                        tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)), use_direct, phase);
                     if (got) par_direct.fetch_add(got, std::memory_order_relaxed);
                 });
                 direct_bytes += par_direct.load(std::memory_order_relaxed);
             } else {
-                direct_bytes += pack(tasks, use_direct);
+                direct_bytes += pack(tasks, use_direct, phase);
             }
         }
         transfer.direct_io_bytes += direct_bytes;

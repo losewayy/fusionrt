@@ -66,7 +66,7 @@ private:
     };
 
     Slot& acquire(Transfer&);
-    uint64_t pack(std::span<const PackTask>, bool use_direct) noexcept;
+    uint64_t pack(std::span<const PackTask>, bool use_direct, ExpertUploadPhase) noexcept;
 
     CudaContext& ctx_;
     CUcontext context_;

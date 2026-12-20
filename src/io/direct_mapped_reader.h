@@ -285,7 +285,15 @@ public:
                                  uint8_t* dst,
                                  size_t offset,
                                  size_t length,
-                                 ThreadScratch& scratch) {
+                                 ThreadScratch& scratch, bool reuse_resident = false) {
+        // A shared prefill sweep may have just read these immutable bytes.
+        // Encoded sources have separate value/scale spans, so keep direct I/O.
+        if (reuse_resident && src.file_backed && !src.encode && src.values &&
+            offset <= src.bytes && length <= src.bytes - offset &&
+            resident_pages({src.values + offset, length}, scratch.values_buf)) {
+            src.pack(dst, offset, length);
+            return false;
+        }
         if (pack_source(src, dst, offset, length, scratch)) return true;
         src.pack(dst, offset, length);
         return false;
@@ -328,6 +336,35 @@ public:
     }
 
 private:
+    // A working-set snapshot is a hint only. Eviction after the query can
+    // still fault, but the mapping remains valid for the lifetime of the copy.
+    static bool resident_pages(std::span<const uint8_t> src, AlignedBounceBuffer& buffer) noexcept {
+#ifdef _WIN32
+        if (src.empty()) return false;
+        static const size_t page = [] {
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            return static_cast<size_t>(info.dwPageSize);
+        }();
+        using Page = PSAPI_WORKING_SET_EX_INFORMATION;
+        const auto first = reinterpret_cast<uintptr_t>(src.data()) / page;
+        const auto last = reinterpret_cast<uintptr_t>(&src.back()) / page;
+        const size_t count = last - first + 1;
+        if (count > std::numeric_limits<DWORD>::max() / sizeof(Page)) return false;
+        const auto bytes = static_cast<DWORD>(count * sizeof(Page));
+        auto* pages = reinterpret_cast<Page*>(buffer.ensure(bytes, alignof(Page)));
+        if (!pages) return false;
+        for (size_t i = 0; i < count; ++i)
+            pages[i].VirtualAddress = reinterpret_cast<void*>((first + i) * page);
+        if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages, bytes)) return false;
+        return std::all_of(pages, pages + count, [](const Page& p) { return p.VirtualAttributes.Valid != 0; });
+#else
+        (void)src;
+        (void)buffer;
+        return false;
+#endif
+    }
+
     struct FileEntry {
         uintptr_t base = 0;
         uint64_t map_offset = 0;

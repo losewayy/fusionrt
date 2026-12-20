@@ -663,6 +663,23 @@ void direct_io_l2_reader_and_parity() {
             require(resident_pages == 0,
                     "Direct-IO reads must not fault untouched mmap pages into the process working set");
         }
+        const PackedWeightSource raw({tmp.mapping.get(), kFileSize}, true);
+        std::vector<uint8_t> restored(kFileSize);
+        const auto read = [&](size_t start, size_t length, bool reuse) {
+            const bool direct = reader.pack_source_or_fallback(raw, restored.data(), start, length, scratch, reuse);
+            require(std::memcmp(restored.data(), expected.data() + start, length) == 0,
+                    "Restored mapped bytes must match the requested slice");
+            return direct;
+        };
+        require(read(page - 1, 2, true), "Cold unaligned restore needs direct I/O");
+        // Touch both pages of an unaligned slice, leaving the last page cold.
+        volatile auto first = tmp.mapping.get()[page - 1];
+        volatile auto second = tmp.mapping.get()[page];
+        (void)first;
+        (void)second;
+        require(!read(page - 1, 2, true), "Restore should reuse resident raw pages");
+        require(read(page - 1, 2, false), "Normal direct uploads must still bypass resident pages");
+        require(read(page - 1, kFileSize - page + 1, true), "A cold final page requires direct I/O");
 #endif
     }
 
