@@ -1029,11 +1029,23 @@ void execute_qwen4exp_trunk_cuda(
     // 1. Lookup PLE n-gram embeddings on CPU/SSD pager and upload [M, ple_in_dim]
     auto& dp = decode_step_prof();
     const bool step_prof = dp.active && M == 1;
+    const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
+        start_pos % q4.qsa_block_tokens != 0 &&
+        q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
+    // DFlash receives device positions only for reusable verification widths.
+    // Avoid capturing one-off tail graphs on memory-constrained devices.
+    const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M >= 1 && M <= 8);
+    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
+        graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
+        (!draft_observation || draft_observation->skip_rows == 0);
+
     static const bool prefill_prof_env = []() {
         const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
         return e && e[0] == '1';
     }();
-    const bool prefill_prof = prefill_prof_env && M > 1;
+    // Timers synchronize the stream, which invalidates capture. Replayed
+    // segments also bypass the host callbacks that delimit each measurement.
+    const bool prefill_prof = prefill_prof_env && M > 1 && !can_graph;
     struct PrefillProf {
         bool on = false;
         double ple_lookup_ms = 0, ple_h2d_ms = 0, ple_proj_ms = 0;
@@ -1188,17 +1200,6 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
 
-    // Cap verify CUDA Graph caches at M <= 4 to avoid WDDM VRAM overcommitment from
-    // hundreds of unused wide-batch graph instances.
-    const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
-        start_pos % q4.qsa_block_tokens != 0 &&
-        q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
-    // DFlash receives device positions only for reusable verification widths.
-    // Avoid capturing one-off tail graphs on memory-constrained devices.
-    const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M >= 1 && M <= 8);
-    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
-        graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
-        (!draft_observation || draft_observation->skip_rows == 0);
     const bool m8_qsa_sparse_all = [&]() {
         if (!(M > 1 && verify && q4_replay != nullptr && pos_dev != nullptr && kv_len_dev != nullptr &&
               q4.qsa_top_k > 0 && !q4w.layers.empty())) return false;
@@ -1307,6 +1308,7 @@ void execute_qwen4exp_trunk_cuda(
 
     const bool defer_post_moe = (gc != nullptr && !gc->capture_failed && cfg.num_layers > 0);
     if (step_prof) dp.graph_mode = defer_post_moe;
+    bool reported_capture = false;
     auto run_segment = [&](std::unique_ptr<CudaGraphExec>& slot, auto&& fn) {
         if (!gc || gc->capture_failed) {
             fn();
@@ -1324,6 +1326,10 @@ void execute_qwen4exp_trunk_cuda(
                     }
                 }
                 slot->capture(stream, fn);
+                if (prefill_prof_env && M > 1 && !reported_capture) {
+                    std::clog << "[PREFILL_GRAPH M=" << M << "] segment captured, synchronous timing skipped\n";
+                    reported_capture = true;
+                }
             } catch (const std::exception& e) {
                 gc->capture_failed = true;
                 std::clog << "qwen4exp: CUDA Graph capture failed (M=" << M << "), falling back to eager: "

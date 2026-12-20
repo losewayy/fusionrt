@@ -305,6 +305,10 @@ fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --pre
 
 `serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。JSON 中的 `host_kv_budget_bytes` 与 `host_checkpoint_budget_bytes` 报告本次采用的主机 KV 溢出与递归状态检查点预算（显式或自适应）。
 
+### CUDA 预填充诊断
+
+设置 `FUSIONRT_PREFILL_PROFILE=1` 后，Qwen4 的非图路径会输出 `PREFILL_PROF` 和 `PREFILL_INNER` 分段时间。符合 CUDA Graph 执行条件的调用跳过同步分段计时，避免打断捕获。日志中的 `PREFILL_GRAPH` 表示该宽度至少成功捕获了一个片段。仍需检查后续是否有捕获失败或回退日志。诊断会改变同步和调度，测端到端速度前请移除该环境变量并重启进程。
+
 ### Vulkan Q4_K INT8 预填充对照
 
 `FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` 为符合条件的 Vulkan 文本模型 Q4_K 线性层启用 KHR INT8 候选。设备需支持 16×16×32 的 INT8×INT8→INT32 合作矩阵和 subgroup32 算术。候选覆盖每批 16–512 行、输出宽度至少 32、K 为 256 的倍数的连续矩阵。激活工作区上限为 32 MiB，每个 K32 激活块打包一次，供全部输出 tile 复用。其他形状沿用原有调度。
