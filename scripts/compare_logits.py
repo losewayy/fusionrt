@@ -4,6 +4,8 @@
 Example (choose resident counts that fit the model and device):
   python scripts/compare_logits.py --experts 82 81 -- --model MODEL --prompt "Test" --moe-dynamic-cache
 
+Use --prefill-cpu-share instead of --experts to compare the shared window
+with CPU sharing disabled (reference) and automatic (candidate).
 Use equal counts for a repeatability control. Step compares every position.
 Prefill compares only the final row. Exit 0 for identical finite float32 bits,
 1 for drift, 2 for invalid inputs or failed runs. Placement describes the
@@ -13,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import struct
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +42,7 @@ def compare(ref, got):
         raise ValueError(f"Shape mismatch {ref.shape} vs {got.shape}")
     first = None
     different = top1_hits = 0
+    max_abs = 0.0
     errors = []
     for pos, (a, b) in enumerate(zip(ref, got)):
         if not np.isfinite(a).all() or not np.isfinite(b).all():
@@ -50,58 +55,111 @@ def compare(ref, got):
             first = dict(row=pos, vocab_id=col, reference=float(a[col]), candidate=float(b[col]))
         x = a.astype(np.float64)
         norm = np.linalg.norm(x)
-        delta = np.linalg.norm(x - b)
+        diff = x - b
+        max_abs = max(max_abs, float(np.abs(diff).max()))
+        delta = np.linalg.norm(diff)
         errors.append(float(delta / norm) if norm else (None if delta else 0.0))
     mean = None if None in errors else sum(errors) / len(errors)
     return dict(rows=len(ref), top1_hits=top1_hits, different_values=different,
-                first_difference=first, mean_row_rel_l2=mean)
+                first_difference=first, max_abs=max_abs, mean_row_rel_l2=mean)
 
 
-def run(exe, args, mode, count, output):
-    cmd = [exe, "eval-logits", *args, "--mode", mode, "--moe-gpu-experts", str(count),
-           "--output", str(output)]
-    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+def window_plan(log, automatic):
+    lines = [line for line in log.splitlines() if line.startswith("MoE readonly prefill: shared double window ")]
+    if len(lines) != 1:
+        raise ValueError("Expected one shared double window plan; check input length and memory budget")
+    fields = dict(item.split("=", 1) for item in lines[0].split() if "=" in item)
+    share = float(fields.pop("hybrid_cpu_share")) if "hybrid_cpu_share" in fields else None
+    if automatic:
+        if share is None or not 0 < share <= 1:
+            raise ValueError("Automatic prefill did not plan hybrid CPU sharing")
+    elif share is not None:
+        raise ValueError("Reference unexpectedly enabled CPU sharing")
+    plan = {key: int(fields[key]) for key in ("layers", "borrowed_slots", "borrowed_bytes")}
+    if "donor_pools" in fields:
+        plan["donor_pools"] = int(fields["donor_pools"])
+    return plan, share
+
+
+@dataclass
+class Run:
+    meta: dict
+    logits: np.ndarray
+    slots: list[int]
+    layout: str
+    window: dict | None
+    share: float | None
+
+
+def run(exe, args, mode, count, output, automatic=False):
+    cmd = [exe, "eval-logits", *args, "--mode", mode]
+    env = os.environ.copy()
+    if count is None:
+        if automatic:
+            env.pop("FUSIONRT_PREFILL_CPU_SHARE", None)
+        else:
+            env["FUSIONRT_PREFILL_CPU_SHARE"] = "0"
+    else:
+        cmd.extend(["--moe-gpu-experts", str(count)])
+    proc = subprocess.run([*cmd, "--output", str(output)], env=env, capture_output=True,
+                          encoding="utf-8", errors="replace")
     if proc.returncode:
         raise ValueError(proc.stderr or proc.stdout or f"eval-logits exited {proc.returncode}")
-    match = re.search(r"MoE placement gpu_resident_total=([0-9]+) .* layout=explicit gpu_experts=([0-9,]+)", proc.stderr)
-    if not match:
-        raise ValueError("Missing explicit MoE placement report")
-    sizes = list(map(int, match[2].split(",")))
+    plans = re.findall(r"MoE placement gpu_resident_total=(\d+) .* layout=(\S+) .*?gpu_experts=([0-9,]+)", proc.stderr)
+    if len(plans) != 1:
+        raise ValueError("Expected one MoE placement report")
+    total, layout, slots = plans[0]
+    sizes = list(map(int, slots.split(",")))
+    if sum(sizes) != int(total):
+        raise ValueError("Inconsistent MoE placement totals")
     # Dense layers in mixed architectures report zero slots.
-    if count not in sizes or set(sizes) - {0, count} or sum(sizes) != int(match[1]):
+    if count is not None and (layout != "explicit" or count not in sizes or set(sizes) - {0, count}):
         raise ValueError(f"Requested {count} experts per layer, got {sizes}")
+    window, share = window_plan(proc.stderr, automatic) if count is None else (None, None)
     meta = json.loads(proc.stdout)
     logits = read_logits_binary(output)
+    if not isinstance(meta["tokens"], list) or not meta["tokens"]:
+        raise ValueError("Missing input token IDs")
     rows = len(meta["tokens"]) if mode == "step" else 1
     if meta["mode"] != mode or logits.shape != (rows, meta["vocab_size"]):
         raise ValueError("Inconsistent eval-logits output")
-    return meta, logits, sum(sizes)
+    return Run(meta, logits, sizes, layout, window, share)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", default="build/next/wg/fusionrt.exe")
-    parser.add_argument("--experts", nargs=2, type=int, required=True, metavar=("REFERENCE", "CANDIDATE"))
-    parser.add_argument("--mode", choices=("step", "prefill"), default="step")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--prefill-cpu-share", action="store_true")
+    group.add_argument("--experts", nargs=2, type=int, metavar=("REFERENCE", "CANDIDATE"))
+    parser.add_argument("--mode", choices=("step", "prefill"))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="-- followed by shared eval-logits arguments")
     opts = parser.parse_args()
     args = opts.args[1:]
     if opts.args[:1] != ["--"] or "--model" not in args:
         parser.error("Pass -- followed by --model and a prompt or token IDs")
-    if {"--moe-gpu-experts", "--mode", "--output"} & set(args) or min(opts.experts) < 0:
+    if {"--moe-gpu-experts", "--mode", "--output"} & set(args) or (opts.experts and min(opts.experts) < 0):
         parser.error("Use --experts with nonnegative counts and set --mode before --")
+    if opts.prefill_cpu_share and opts.mode == "step":
+        parser.error("--prefill-cpu-share requires prefill mode")
+    mode = opts.mode or ("prefill" if opts.prefill_cpu_share else "step")
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            a, b = [run(opts.exe, args, opts.mode, n, Path(tmp) / f"{i}.frlg")
-                    for i, n in enumerate(opts.experts)]
+            a, b = [run(opts.exe, args, mode, n, Path(tmp) / f"{i}.frlg", automatic=i == 1)
+                    for i, n in enumerate(opts.experts or (None, None))]
             for key in ("tokens", "model_arch", "weight_dtype", "backend", "kv_dtype", "graph", "fused"):
-                if a[0][key] != b[0][key]:
+                if a.meta[key] != b.meta[key]:
                     raise ValueError(f"Mismatched {key}")
-            if opts.experts[0] != opts.experts[1] and a[2] == b[2]:
+            if opts.prefill_cpu_share and (a.layout != b.layout or a.slots != b.slots or a.window != b.window):
+                raise ValueError("Initial expert placement or shared window changed between runs")
+            resident = [sum(a.slots), sum(b.slots)]
+            if opts.experts and opts.experts[0] != opts.experts[1] and resident[0] == resident[1]:
                 raise ValueError("Both runs resolved to the same resident count")
-            result = compare(a[1], b[1])
-            print(json.dumps(dict(mode=opts.mode, experts=opts.experts, resident=[a[2], b[2]],
-                                  kv_dtype=a[0]["kv_dtype"], graph=a[0]["graph"], **result)))
+            result = compare(a.logits, b.logits)
+            if opts.prefill_cpu_share:
+                result.update(window=a.window, planned_cpu_share=[a.share, b.share])
+            print(json.dumps(dict(mode=mode, experts=opts.experts, resident=resident,
+                                  kv_dtype=a.meta["kv_dtype"], graph=a.meta["graph"], **result)))
             return int(result["different_values"] != 0)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))

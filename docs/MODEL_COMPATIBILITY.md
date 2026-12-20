@@ -155,6 +155,18 @@ Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison
 
 Run both modes on the same input. A one-expert change can miss the problem if the prompt rarely routes to that expert. Include a wider placement change that fits the device and check `different_values` even when `top1_hits` equals `rows`. The HF tolerance checks above do not guarantee bitwise equality across placements.
 
+#### Check CPU sharing during prefill
+
+Use a long enough prompt to activate the CUDA shared double window. For example, set `$model` to the first shard of a GGUF MoE model and `$ids` to the comma-separated input IDs from an earlier `eval-logits` report.
+
+```powershell
+python scripts/compare_logits.py --prefill-cpu-share -- --model $model --token-ids $ids --moe-global-arena --moe-dynamic-cache --no-moe-fprof
+```
+
+This runs prefill twice with automatic placement. The reference disables CPU sharing via `FUSIONRT_PREFILL_CPU_SHARE=0`. The candidate clears that variable in the child process to request the default policy. The comparison requires matching placement and window sizes, one shared window plan per run and a positive planned CPU share only in the candidate. If those conditions fail, the script exits with code 2. The `planned_cpu_share` field describes the initial plan. The scheduler may change the share or send no routes to the CPU on some layers.
+
+Check `different_values` and `max_abs` across the final vocabulary row. A difference establishes sensitivity to the execution path. Determining which result is more accurate requires an independent reference. Run the comparison tool's CPU-only tests with `python -m unittest discover -s tests -p test_compare_logits.py`.
+
 ### 4. Onboarding a New Architecture
 
 Backends (`cuda_loader.cpp`, `vulkan_weights.cpp`, `vulkan_dispatch.cpp`, `model_graph.cpp`) now read explicit per-layer capabilities (`geglu`, `v_norm`, `attention_scale`, `query_heads`, `kv_heads`, `head_dim`, `rope_theta`, `rotary_dims`, `rope_factors`, `sliding_window`, `gated_q_attn`, `mla`, `post_attn_norm`, `post_ffn_norm`) instead of switching on `model_architecture` strings. To onboard a new model built from existing primitives:
