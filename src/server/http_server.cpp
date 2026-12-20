@@ -399,8 +399,10 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(turn.id());
     auto response = [&](JsonObject choice) {
         choice["index"] = 0;
-        return JsonObject{{"id", id}, {"object", "text_completion"}, {"created", created}, {"model", name},
-                          {"choices", JsonArray{std::move(choice)}}};
+        JsonObject chunk{{"id", id}, {"object", "text_completion"}, {"created", created}, {"model", name},
+                         {"choices", JsonArray{std::move(choice)}}};
+        if (params.stream && params.stream_usage) chunk["usage"] = nullptr;
+        return chunk;
     };
     auto event = [&](const JsonValue& v) { return send_event(write, "", v.dump(0)); };
     const int limit = validate_output_budget(backend, params, context, prompt.size());
@@ -431,14 +433,21 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     auto payload = response({{"finish_reason", stopped ? "stop" : "length"},
                              {"text", std::move(result)}});
     payload["fusionrt_diagnostics"] = diagnostics(completion, speculation, !embeds.empty());
-    if (params.stream) {
-        if (event(payload)) send_event(write, "", "[DONE]");
-    } else {
+    if (params.stream && !event(payload)) co_return;
+    if (!params.stream || params.stream_usage) {
         const auto& stats = completion.stats;
         payload["usage"] = JsonObject{{"prompt_tokens", stats.prompt_tokens}, {"completion_tokens", stats.generated_tokens},
-                                      {"total_tokens", stats.prompt_tokens + stats.generated_tokens}};
-        reply(write, "200 OK", payload, turn.id());
+            {"prompt_tokens_details", JsonObject{{"cached_tokens", completion.cached_tokens}}},
+            {"total_tokens", stats.prompt_tokens + stats.generated_tokens}};
+        if (!params.stream) {
+            reply(write, "200 OK", payload, turn.id());
+            co_return;
+        }
+        payload["choices"] = JsonArray{};
+        payload.erase("fusionrt_diagnostics");
+        if (!event(payload)) co_return;
     }
+    send_event(write, "", "[DONE]");
 }
 
 InferenceTask complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
@@ -468,7 +477,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
               return write(": keep-alive\n\n");
           })
         : std::function<bool()>{};
-    agent::AgentResponse response(protocol, id, name, created, request.stream_usage, std::move(event));
+    agent::AgentResponse response(protocol, id, name, created, request.generation.stream_usage, std::move(event));
     if (protocol != agent::Protocol::messages) response.start(static_cast<int>(prompt.size()));
     if (!response.connected()) co_return;
     bool emitted_answer = false;

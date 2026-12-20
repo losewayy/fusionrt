@@ -549,6 +549,8 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
     }
     params.sampling.validate();
     params.stream = boolean(obj, "stream");
+    const auto& options = field(obj, "stream_options");
+    if (!options.is_null()) params.stream_usage = boolean(object(options, "stream_options"), "include_usage");
     const auto& configured_stops = field(obj, "stop_sequences");
     const auto& stop = configured_stops.is_null() ? field(obj, "stop") : configured_stops;
     if (stop.is_string()) params.stops.push_back(stop.as_string());
@@ -583,8 +585,6 @@ AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_
         anthropic_messages(req, field(obj, "messages"), budget);
     } else {
         chat_messages(req, field(obj, "messages"), budget);
-        const auto& options = field(obj, "stream_options");
-        if (!options.is_null()) req.stream_usage = boolean(object(options, "stream_options"), "include_usage");
     }
     if (std::none_of(req.messages.begin(), req.messages.end(), [](const Message& m) { return m.role != Role::system; })) {
         throw std::invalid_argument("Expected conversation input");

@@ -56,6 +56,7 @@ struct GenerationParams {
     SamplingParams sampling;
     std::vector<std::string> stops;
     bool stream = false;
+    bool stream_usage = false;
     std::optional<JsonRoot> json;
     ThinkingMode thinking_mode = ThinkingMode::auto_default;
     int thinking_budget = 0;  // Explicit token cap only. An effort never implies a token count.
@@ -70,7 +71,6 @@ struct AgentRequest {
     Choice choice = Choice::automatic;
     std::string tool_name;
     GenerationParams generation;
-    bool stream_usage = false;
 };
 
 enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral };

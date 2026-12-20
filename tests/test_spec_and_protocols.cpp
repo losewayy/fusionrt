@@ -497,7 +497,7 @@ void test_agent_protocols() {
         "tool_choice":{"type":"function","function":{"name":"calc"}},
         "stream_options":{"include_usage":true}
     })", Protocol::chat);
-    check(chat.choice == Choice::named && chat.tool_name == "calc" && chat.stream_usage &&
+    check(chat.choice == Choice::named && chat.tool_name == "calc" && chat.generation.stream_usage &&
           chat.messages[0].role == Role::system && std::get<ToolResult>(chat.messages.back().content[0]).name == "calc",
           "Chat maps developer, named choice and tool result");
     const auto chat_replayed = parse(R"({

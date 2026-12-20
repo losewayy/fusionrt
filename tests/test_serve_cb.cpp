@@ -527,6 +527,8 @@ void test_thinking_and_prefix_anchor() {
     const auto msg_budget = post("/v1/messages", R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})");
     const auto close_retry = post(chat_route, R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"low","max_tokens":64})");
     const auto telemetry_raw = get("/v1/telemetry");
+    const auto plain = post(text_route, R"({"prompt":"A repeated prefix for usage","max_tokens":32})");
+    const auto plain_stream = post(text_route, R"({"prompt":"A repeated prefix for usage","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}})");
 
     server.request_stop();
     server.join();
@@ -556,7 +558,28 @@ void test_thinking_and_prefix_anchor() {
               "fusionrt_diagnostics exposes effective sampling and template");
     }
 
-    check(captured.size() == 6, "Expected 4 baseline calls + 2 calls for reasoning_close_retry");
+    check(captured.size() == 8, "Expected 4 baseline calls, 2 reasoning retry calls and 2 text completions");
+    const auto text_json = JsonValue::parse(plain.substr(plain.find("\r\n\r\n") + 4)).as_object();
+    const auto& text_usage = text_json.at("usage").as_object();
+    check(text_usage.at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 12,
+          "Text completions must include cached prompt tokens");
+    bool saw_usage = false, saw_finish = false;
+    for (size_t pos = plain_stream.find("data: "); pos != std::string::npos; pos = plain_stream.find("data: ", pos + 6)) {
+        const auto payload = plain_stream.substr(pos + 6, plain_stream.find('\n', pos) - pos - 6);
+        if (payload.starts_with("[DONE]")) break;
+        const auto chunk = JsonValue::parse(payload).as_object();
+        const auto& choices = chunk.at("choices").as_array();
+        check(!saw_usage, "Text usage must be the last JSON chunk");
+        if (choices.empty()) {
+            check(saw_finish && chunk.at("usage").dump(0) == text_json.at("usage").dump(0),
+                  "Text SSE usage must match non-streaming usage after the finish event");
+            saw_usage = true;
+        } else {
+            check(chunk.at("usage").is_null(), "Text SSE content and finish usage must be null");
+            saw_finish = !choices.front().as_object().at("finish_reason").is_null();
+        }
+    }
+    check(saw_usage && plain_stream.find("[DONE]") != std::string::npos, "Missing final text usage or DONE");
     {
         const auto cr_json = JsonValue::parse(close_retry.substr(close_retry.find("\r\n\r\n") + 4)).as_object();
         const auto& cr_msg = cr_json.at("choices").as_array().front().as_object().at("message").as_object();
