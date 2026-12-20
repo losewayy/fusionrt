@@ -30,7 +30,10 @@ static Sampler::Distribution finalize_candidates(Sampler::Distribution candidate
     };
     size_t k = params.temperature <= 0 ? 1 : candidates.size();
     if (params.top_k > 0) k = std::min(k, static_cast<size_t>(params.top_k));
-    std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), better);
+    // Full-vocabulary sampling needs a total ordering. Avoid building and
+    // draining a heap of the entire vocabulary for every sampled row.
+    if (k == candidates.size()) std::sort(candidates.begin(), candidates.end(), better);
+    else std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), better);
     if (k == 1) return {{1.0, candidates.front().second}};
     draw_required = true;
     const double best = candidates.front().first;
