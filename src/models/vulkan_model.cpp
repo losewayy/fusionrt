@@ -37,6 +37,10 @@ struct VulkanModelRuntime {
     VulkanExecutor executor;
 };
 
+VulkanCacheInfo FusionModel::vulkan_cache_info() const {
+    return vulkan_ ? vulkan_->sessions.cache_info() : VulkanCacheInfo{};
+}
+
 void FusionModel::set_num_slots(VkContext&, int count) {
     if (count < 1) throw std::invalid_argument("Expected --slots >= 1");
     if (vulkan_) throw std::logic_error("Configure Vulkan slots before loading the model");

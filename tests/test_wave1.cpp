@@ -512,6 +512,26 @@ void test_vulkan_dense_kv_reset() {
 
     FusionModel model(cfg);
     model.init_synthetic_vulkan(vk, 781);
+    {
+        VulkanSessionManager paged;
+        paged.configure_slots(3);
+        paged.allocate_dense(vk, cfg.dense, DType::K8V4);
+        paged.allocate_dense(vk, {}, DType::F32, 0);
+        paged.allocate_page_table(vk, cfg.dense.max_seq_len, {});
+        GatedDeltaNetConfig gdn;
+        gdn.conv_kernel_size = 4;
+        gdn.num_v_heads = 2;
+        gdn.head_k_dim = gdn.head_v_dim = 32;
+        paged.allocate_gdn(vk, gdn, 128);
+        const auto info = paged.cache_info();
+        const auto expected = VulkanSessionManager::page_tokens * kv_row_nbytes(DType::K8V4, cfg.dense.head_dim);
+        require(info.slots == 3 && info.memory.kv_pages == 1 && info.dtype == DType::K8V4 &&
+                info.memory.kv_bytes == expected && info.memory.kv_reserved_bytes == expected,
+                "Vulkan KV stats must count the shared, page-rounded K/V allocation only once");
+        const auto state_bytes = (128 * 3 + 2 * 32 * 32) * sizeof(float);
+        require(info.memory.ssm_bytes == (2 + 2 * info.slots) * state_bytes,
+                "Vulkan state includes live and rollback buffers plus two checkpoints per slot");
+    }
     const auto after_reset = [&](int32_t old_token) {
         for (int pos = 0; pos < 3; ++pos) {
             (void)model.forward_token_vulkan(vk, old_token + pos, pos);

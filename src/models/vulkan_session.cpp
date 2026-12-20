@@ -1,4 +1,5 @@
 #include "vulkan_session.h"
+#include "fusionrt/models.h"
 #include "vulkan_weights.h"
 #include "fusionrt/vulkan_dispatch.h"
 
@@ -13,6 +14,35 @@ RuntimeElasticityController::Memory VulkanSessionManager::memory_headroom(VkCont
     const auto budget = ctx.weight_heap_budget();
     if (!budget) return {};
     return {static_cast<size_t>(budget->first), static_cast<size_t>(budget->second)};
+}
+
+VulkanCacheInfo VulkanSessionManager::cache_info() const {
+    VulkanCacheInfo info;
+    info.slots = static_cast<int>(slots_.size());
+    auto& memory = info.memory;
+    memory.kv_pages = static_cast<int>(refs_.size());
+    for (const auto& kv : dense_kv_) {
+        if (!kv.owns) continue;
+        if (kv.latent.vk_buffer) {
+            info.dtype = kv.latent.dtype;
+            memory.kv_bytes += kv.latent.nbytes();
+            memory.kv_reserved_bytes += kv.latent.nbytes();
+        } else {
+            info.dtype = kv.dtype;
+            memory.kv_bytes += kv.key.nbytes() + kv.value.nbytes();
+            // Elastic compression changes the views but keeps the original allocation.
+            memory.kv_reserved_bytes += kv.key.shape[0] * kv.key.shape[1] *
+                                        kv_row_nbytes(initial_dtype_, kv.key.shape[2]);
+        }
+    }
+    for (const auto& state : gdn_states_)
+        memory.ssm_bytes += state.conv.nbytes() + state.ssm.nbytes() +
+                            state.conv_snapshot.nbytes() + state.ssm_snapshot.nbytes();
+    for (const auto& slot : slots_) {
+        for (const auto* saved : {&slot.gdn, &slot.prefix_gdn})
+            for (const auto& state : *saved) memory.ssm_bytes += state.conv.nbytes() + state.ssm.nbytes();
+    }
+    return info;
 }
 
 void VulkanSessionManager::configure_slots(int count) {

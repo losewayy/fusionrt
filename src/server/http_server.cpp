@@ -1194,8 +1194,11 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
     };
     backend.reset_state = [&] { model.reset_kv_and_state_vulkan(ctx); };
     backend.health = [&] {
-        auto health = http::health_body(model_name, cfg, 1, backend.max_context, {});
-        health["kv_dtype"] = health["kv_dtype_requested"] = ctx.kv_dtype() ? dtype_name(*ctx.kv_dtype()) : "auto";
+        const auto cache = model.vulkan_cache_info();
+        auto health = http::health_body(model_name, cfg, cache.slots, backend.max_context, cache.memory);
+        health["loaded"] = true;
+        health["kv_dtype_requested"] = ctx.kv_dtype() ? dtype_name(*ctx.kv_dtype()) : "auto";
+        health["kv_dtype"] = cache.dtype ? dtype_name(*cache.dtype) : "none";
         return health;
     };
     http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);

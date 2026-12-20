@@ -6,6 +6,7 @@
 namespace fusionrt {
 
 class VulkanModelWeights;
+struct VulkanCacheInfo;
 
 struct VulkanDenseKv {
     Tensor key, value, latent;
@@ -30,6 +31,7 @@ public:
     static int64_t storage_tokens(int logical, int slots) {
         return slots ? (int64_t{logical} + page_tokens - 1) / page_tokens * page_tokens : logical;
     }
+    VulkanCacheInfo cache_info() const;
     void configure_slots(int count);
     void allocate_page_table(VkContext&, int context, const Tensor& extra_cache);
     int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse);

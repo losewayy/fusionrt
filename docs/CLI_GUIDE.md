@@ -43,6 +43,8 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
 | `--slots N` | `1` | 并发槽位数 | `N > 1` 时：CUDA 开启连续合批与多请求融合解码；Vulkan 开启多缓存槽 CoW/LRU。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
+Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示实际格式。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 分别统计当前格式的 KV 容量和原始预留字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
+
 ### 2. 硬件画像、显存与 KV 调度
 
 | 参数 | 默认值 | 作用说明 | 边界与注意 |

@@ -19,6 +19,11 @@ class DraftProvider;
 
 #ifdef FUSIONRT_ENABLE_VULKAN
 struct VulkanModelRuntime;
+struct VulkanCacheInfo {
+    ModelMemory memory;
+    std::optional<DType> dtype;
+    int slots = 0;
+};
 #endif
 
 struct EvalPplResult {
@@ -192,6 +197,7 @@ public:
     bool load_gguf_vulkan(VkContext& ctx, const std::string& path, std::string* err = nullptr, int max_seq_override = 0);
     bool load_safetensors_vulkan(VkContext& ctx, const std::string& path, std::string* err = nullptr, int max_seq_override = 0);
 
+    VulkanCacheInfo vulkan_cache_info() const;
     void reset_kv_and_state_vulkan(VkContext& ctx);
     std::vector<float> forward_token_vulkan(VkContext& ctx, int32_t token_id, int pos);
     std::vector<float> forward_prefill_vulkan(VkContext&, std::span<const int32_t> tokens, int start_pos);
