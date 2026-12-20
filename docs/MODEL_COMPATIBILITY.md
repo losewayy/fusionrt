@@ -164,6 +164,38 @@ Exit codes are 0 for identical bits, 1 for drift and 2 for an invalid comparison
 
 Run both modes on the same input. A one-expert change can miss the problem if the prompt rarely routes to that expert. Include a wider placement change that fits the device and check `different_values` even when `top1_hits` equals `rows`. The HF tolerance checks above do not guarantee bitwise equality across placements.
 
+#### Compare two builds at fixed placement
+
+For a change that should preserve logits, keep the executable as the only variable. Run from the repository root with NumPy installed. Set `$reference` and `$candidate` to the two executable paths, `$model` to the first GGUF shard or a Safetensors directory, and `$count` to a resident expert count that leaves some experts on the CPU. Set `$deviceProfile` to the shared profile path, `$context` to the context capacity and `$kv` to the KV dtype.
+
+```powershell
+@'
+import sys
+import tempfile
+from pathlib import Path
+from scripts.compare_logits import compare, run
+
+reference, candidate, model, count, profile, context, kv = sys.argv[1:]
+args = ["--model", model, "--profile", profile, "--max-seq", context, "--kv-dtype", kv,
+        "--graph", "--cpu-affinity", "spread", "--moe-global-arena",
+        "--moe-dynamic-cache", "--no-moe-fprof", "--prompt", "What is the capital of Germany?"]
+drift = False
+with tempfile.TemporaryDirectory() as tmp:
+    for mode in ("step", "prefill"):
+        a, b = [run(exe, args, mode, int(count), Path(tmp) / f"{i}.frlg")
+                for i, exe in enumerate((reference, candidate))]
+        keys = ("tokens", "model_arch", "weight_dtype", "backend", "kv_dtype", "graph", "fused")
+        if a.slots != b.slots or any(a.meta[k] != b.meta[k] for k in keys):
+            raise ValueError(f"Inconsistent {mode} comparison")
+        result = compare(a.logits, b.logits)
+        print(mode, sum(a.slots), result)
+        drift |= result["different_values"] != 0
+sys.exit(int(drift))
+'@ | python - $reference $candidate $model $count $deviceProfile $context $kv
+```
+
+A passing pair establishes parity for that model, prompt and initial placement. Repeat on another weight format and run the placement checks above separately. A skipped expert can leave stale values in the activation buffer even when the final logits match. The CUDA `fusionrt_cpp_suite` also checks this buffer directly for cold and padded routes in the indexed Q8_1 kernels.
+
 #### Check CPU sharing during prefill
 
 Use a long enough prompt to activate the CUDA shared double window. For example, set `$model` to the first shard of a GGUF MoE model and `$ids` to the comma-separated input IDs from an earlier `eval-logits` report.
