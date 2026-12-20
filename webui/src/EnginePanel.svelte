@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy as CopyIcon, FolderOpen, RotateCcw, Wrench, X } from '@lucide/svelte'
   import PlacementCheck from './PlacementCheck.svelte'
-  import KvMetrics from './KvMetrics.svelte'
+  import MemoryMetrics from './MemoryMetrics.svelte'
   import PlacementSummary from './PlacementSummary.svelte'
   import { reasoningLabel, type Copy } from './i18n'
   import type { TurnUsage } from './history'
@@ -235,7 +235,7 @@
             <div><dt>{t.activeBudget}</dt><dd>{health.max_active_tokens?.toLocaleString() ?? '--'}</dd></div>
             <div><dt>{t.kv}</dt><dd>{displayKV(health.kv_dtype)}</dd></div>
             {#if health.backend === 'cuda'}
-              <KvMetrics {t} {health} />
+              <MemoryMetrics {t} {health} />
             {/if}
             {#if health.host_kv_budget_bytes !== undefined && health.placement?.host_kv_budget_bytes === undefined}
               <div><dt>{t.hostKvBudget}</dt><dd>{sizeLabel(health.host_kv_budget_bytes)}</dd></div>

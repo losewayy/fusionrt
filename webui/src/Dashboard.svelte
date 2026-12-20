@@ -58,7 +58,9 @@
       const next = await liveHealth().catch(() => undefined)
       if (request !== revision) return
       if (next) health = next
-      else if (feed.status !== 'reconnecting') retry = setTimeout(refreshHealth, 3000)
+      // No request has to finish for the background expert cache to fill.
+      if (next?.warmup_state === 'warming' || (!next && feed.status !== 'reconnecting'))
+        retry = setTimeout(refreshHealth, 3000)
     }
     void refreshHealth()
     const close = subscribeTelemetry((next) => {

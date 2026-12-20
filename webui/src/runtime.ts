@@ -75,6 +75,14 @@ export type Placement = {
 }
 
 export type Health = {
+  warmup_state?: 'idle' | 'warming' | 'complete' | 'error'
+  warmup?: {
+    pinned_l2_enabled: boolean
+    pinned_l2_slots: number
+    pinned_l2_target_slots: number
+    pinned_l2_bytes: number
+    pinned_l2_target_bytes: number
+  }
   model: string
   backend: string
   api_port?: number

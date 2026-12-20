@@ -1,5 +1,5 @@
 <script lang="ts">
-  import KvMetrics from './KvMetrics.svelte'
+  import MemoryMetrics from './MemoryMetrics.svelte'
   import PlacementSummary from './PlacementSummary.svelte'
   import ResidencyMap from './ResidencyMap.svelte'
   import type { Copy } from './i18n'
@@ -55,7 +55,7 @@
         </div>
       {/if}
       <dl class="metric-list">
-        <KvMetrics {t} {health} />
+        <MemoryMetrics {t} {health} />
         {#if placement?.storage_read_256k_gbps}
           <div><dt>{t.storageRead}</dt><dd>{bandwidthLabel(placement.storage_read_256k_gbps)}</dd></div>
         {/if}
