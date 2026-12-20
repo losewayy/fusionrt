@@ -798,6 +798,23 @@ def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: 
     }
 
 
+def build_qwen_window(model_type: str) -> dict[str, Any]:
+    # Transformers expands the compact config into layer_types. Leave the
+    # expansion to FusionRT on disk, but keep it in the reference model.
+    moe = dict(moe_intermediate_size=32, shared_expert_intermediate_size=48,
+               num_experts=4, num_experts_per_tok=2) if model_type == "qwen2_moe" else {}
+    cfg = tf.AutoConfig.for_model(
+        model_type, vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+        use_sliding_window=True, sliding_window=3, max_window_layers=2,
+        tie_word_embeddings=False, rms_norm_eps=1e-6, **moe,
+    )
+    model = tf.AutoModelForCausalLM.from_config(cfg)
+    init_deterministic_weights(model, seed=103)
+    return {"model": model, "arch": model_type, "tokens": [2, 9, 14, 1, 31, 7, 3, 28, 17],
+            "st_saver": lambda path: _save_st_case(path, model, {"layer_types": None})}
+
+
 def build_qwen2() -> dict[str, Any]:
     H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
     cfg = tf.Qwen2Config(
@@ -2064,6 +2081,9 @@ def make_cases() -> list[CaseSpec]:
         # --- Tiny full-architecture cases ---
         CaseSpec("llama", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, False), std_backends),
         CaseSpec("llama3_rope", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, True), std_backends),
+        *[CaseSpec(f"{arch}_window", "tiny", ["st"], "F32",
+                   lambda arch=arch: build_qwen_window(arch), std_backends)
+          for arch in ("qwen2", "qwen3", "qwen2_moe")],
         CaseSpec("qwen2", "tiny", ["gguf", "st"], "F32", build_qwen2, std_backends),
         CaseSpec("qwen2_moe", "tiny", ["gguf", "st"], "F32", build_qwen2_moe, std_backends),
         CaseSpec("qwen3", "tiny", ["gguf", "st"], "F32", lambda: build_qwen3(False), std_backends),

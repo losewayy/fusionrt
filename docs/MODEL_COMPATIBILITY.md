@@ -107,13 +107,15 @@ Use `--chat-template jinja` to run the embedded template explicitly. Auto select
 
 ## How to Re-Run Verification
 
-### 1. Automated Tiny + Real-Dim + Real-Layout Differential Suite (162 Cases across 32 Architectures)
+### 1. Automated Tiny + Real-Dim + Real-Layout Differential Suite (171 Cases across 32 Architectures)
 
 Generates deterministic temporary GGUF and Safetensors models from official Hugging Face `transformers` configs (including 6 real-checkpoint wire layouts: MXFP4 `*_blocks`/`*_scales`, DeepSeek-V4 native `F8_E4M3`/`I8`+`F8_E8M0`, MiMo-V2-Flash TP-sharded FP8, Llama-4 `language_model.model.*`, Kimi-Linear flat KDA + separate `q/k/v_conv1d`, and ERNIE-4.5 `mlp.moe_statics`), compares FusionRT (`eval-logits`) against HF FP64/FP32 reference logits, separates quantization error (`q_kl`) from engine error (`kl` against dequantized weights), and cleans up temporary files automatically:
 
 ```powershell
 python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
 ```
+
+The Safetensors cases `qwen2_window`, `qwen3_window` and `qwen2_moe_window` test compact configurations with sliding attention enabled and no explicit layer schedule. Dense Qwen2 and Qwen3 use sliding attention starting at the zero-based layer `max_window_layers`. Qwen2-MoE uses it on even-numbered layers below that boundary. An explicit `layer_types` list takes precedence.
 
 The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
 

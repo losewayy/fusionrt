@@ -272,17 +272,6 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto rope_number = [&](const char* key, float fallback) {
         return obj_number(rope_parameters, key, fallback);
     };
-    int global_sliding_window = 0;
-    if (!qwen4_moe) {
-        const auto* sw_val = lookup_value("sliding_window");
-        if (!sw_val) sw_val = lookup_value("sliding_window_size");
-        if (sw_val && !sw_val->is_null()) {
-            const bool use_swa = !lookup_value("use_sliding_window") || get_bool("use_sliding_window", true);
-            if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
-                throw std::runtime_error("Invalid Safetensors sliding_window");
-            if (use_swa) global_sliding_window = static_cast<int>(sw_val->as_int());
-        }
-    }
     const int attn_chunk_size = get_int("attention_chunk_size", 0);
     std::vector<std::string> layer_types;
     if (const auto* lt_val = lookup_value("layer_types"); lt_val && lt_val->is_array()) {
@@ -311,6 +300,33 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (err) *err = "config.json missing required model dimensions (hidden_size/num_hidden_layers/num_attention_heads/intermediate_size/vocab_size)";
         return false;
     }
+
+    // Transformers expands compact Qwen configs before constructing attention.
+    // Use the same schedule for KV shape inference and execution. Qwen3-MoE
+    // has no layer boundary. Defaults follow Qwen2Config, Qwen3Config and Qwen2MoeConfig.
+    const bool qwen_schedule = norm_arch == "qwen2" || norm_arch == "qwen3" || norm_arch == "qwen2moe";
+    int global_sliding_window = 0;
+    if (!qwen4_moe) {
+        const auto* sw_val = lookup_value("sliding_window");
+        if (!sw_val) sw_val = lookup_value("sliding_window_size");
+        const bool enabled = get_bool("use_sliding_window", !qwen_schedule || !layer_types.empty());
+        if (sw_val && !sw_val->is_null()) {
+            if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
+                throw std::runtime_error("Invalid Safetensors sliding_window");
+            if (enabled) global_sliding_window = static_cast<int>(sw_val->as_int());
+        } else if (!sw_val && qwen_schedule && enabled) {
+            global_sliding_window = 4096;
+        }
+    }
+    const bool infer_schedule = qwen_schedule && global_sliding_window > 0 && layer_types.empty();
+    const int window_boundary = infer_schedule ? get_int("max_window_layers", 28) : 0;
+    const auto uses_window = [&](int layer) {
+        if (layer < static_cast<int>(layer_types.size()))
+            return layer_types[static_cast<size_t>(layer)] == "sliding_attention";
+        if (!infer_schedule) return global_sliding_window > 0;
+        if (norm_arch == "qwen2moe") return layer < window_boundary && layer % 2 == 0;
+        return layer >= window_boundary;
+    };
 
     if (qwen4_moe) {
         // Qwen4 tensor dimensions come from the nested text_config; shapes are
@@ -1302,10 +1318,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     int swa_nkv = get_int("swa_num_key_value_heads", 0);
     if (swa_nkv <= 0) {
         for (int li = 0; li < num_layers; ++li) {
-            const bool is_swa_l = li < static_cast<int>(layer_types.size())
-                ? (layer_types[static_cast<size_t>(li)] == "sliding_attention")
-                : (global_sliding_window > 0);
-            if (!is_swa_l) continue;
+            if (!uses_window(li)) continue;
             if (const auto* ke = find_weight_entry(base + "layers." + std::to_string(li) + ".self_attn.k_proj.weight");
                 ke && !ke->shape.empty() && swa_hd > 0 && ke->shape[0] % swa_hd == 0) {
                 swa_nkv = static_cast<int>(ke->shape[0] / swa_hd);
@@ -1483,9 +1496,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         LoadedLayerRaw& L = out.layers[static_cast<size_t>(i)];
         L.geglu = geglu_act;
         L.attention_scale = query_pre_attn_scale;
-        const bool layer_is_swa = i < static_cast<int>(layer_types.size())
-            ? (layer_types[static_cast<size_t>(i)] == "sliding_attention")
-            : (global_sliding_window > 0);
+        const bool layer_is_swa = uses_window(i);
         L.sliding_window = layer_is_swa ? global_sliding_window : 0;
         if (layer_is_swa && swa_rope_theta != out.cfg.dense.rope_theta) L.rope_theta = swa_rope_theta;
         if (i < static_cast<int>(no_rope_layers.size()) && no_rope_layers[static_cast<size_t>(i)] == 0)

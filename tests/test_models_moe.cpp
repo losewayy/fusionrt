@@ -805,6 +805,21 @@ void test_safetensors_moe_attention() {
             swa.layers.front().sliding_window != 16)
             throw std::runtime_error("Safetensors sliding_window should propagate to layers: " + error);
     }
+    const auto check_window = [&](std::string_view arch, std::string_view extra, int expected) {
+        write_config(arch, extra);
+        model_io::LoadedModelRaw raw;
+        if (!model_io::parse_safetensors_model_raw(path, 32, raw, &error) || raw.layers.empty() ||
+            raw.layers.front().sliding_window != expected)
+            throw std::runtime_error("Incorrect Safetensors window schedule for " + std::string(arch) + ": " + error);
+    };
+    check_window("qwen2", R"(,"sliding_window":16,"max_window_layers":0)", 0);
+    check_window("qwen3", R"(,"use_sliding_window":true,"sliding_window":16)", 0);
+    check_window("qwen2", R"(,"use_sliding_window":true,"max_window_layers":0)", 4096);
+    check_window("qwen2", R"(,"use_sliding_window":false,"sliding_window":16,"max_window_layers":0)", 0);
+    check_window("qwen3", R"(,"use_sliding_window":true,"sliding_window":16,"layer_types":["sliding_attention"])", 16);
+    check_window("qwen2", R"(,"use_sliding_window":true,"max_window_layers":0,"layer_types":["full_attention"])", 0);
+    write_config("qwen2", R"(,"use_sliding_window":true,"max_window_layers":-1)");
+    expect_reject("max_window_layers");
     write_config("qwen3_moe", R"(,"sliding_window":-4)");
     expect_reject("sliding_window");
     write_config("qwen3_moe", R"(,"partial_rotary_factor":2)");
