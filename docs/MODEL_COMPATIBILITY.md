@@ -117,18 +117,20 @@ python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe --j
 
 The Safetensors cases `qwen2_window`, `qwen3_window` and `qwen2_moe_window` test compact configurations with sliding attention enabled and no explicit layer schedule. Dense Qwen2 and Qwen3 use sliding attention starting at the zero-based layer `max_window_layers`. Qwen2-MoE uses it on even-numbered layers below that boundary. An explicit `layer_types` list takes precedence.
 
+The `gemma3_window`, `olmo3_window` and `gpt_oss_window` cases cover periodic full attention in compact Safetensors configs. Counting from layer one, Gemma 3 uses full attention every `sliding_window_pattern` layers (default 6), OLMo 3 every fourth layer and GPT-OSS every second layer. The remaining layers use sliding attention. Explicit layer schedules take precedence. GPT-OSS runs on CUDA eager and Graph only.
+
 The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
 
 The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
 
-The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. Each named case runs once per selected format and backend configuration. For example, each of the three window cases runs on CUDA eager, CUDA Graph and Vulkan with Safetensors, adding nine runs.
+The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. Each named case runs once per selected format and backend configuration. For example, each of the three Qwen window cases runs on CUDA eager, CUDA Graph and Vulkan with Safetensors, adding nine runs.
 
 | Scale | Named cases | Runs |
 |---|---:|---:|
-| `tiny` | 35 | 142 |
+| `tiny` | 38 | 150 |
 | `realdim` | 5 | 17 |
 | `real_layout` | 6 | 12 |
-| **All** | **46** | **171** |
+| **All** | **49** | **179** |
 
 After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 

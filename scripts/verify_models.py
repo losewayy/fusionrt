@@ -1429,12 +1429,12 @@ def build_olmo2() -> dict[str, Any]:
     return {"model": model, "arch": "olmo2", "tokens": [3, 10, 18, 25, 6, 14]}
 
 
-def build_olmo3() -> dict[str, Any]:
-    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+def build_olmo3(compact: bool = False) -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 4 if compact else 2, 4, 2, 16, 128, 64
     cfg = tf.Olmo3Config(
         vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
         num_attention_heads=nq, num_key_value_heads=nkv,
-        sliding_window=4, layer_types=["sliding_attention", "full_attention"],
+        sliding_window=4, layer_types=None if compact else ["sliding_attention", "full_attention"],
         max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
         rope_parameters={
             "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
@@ -1490,6 +1490,17 @@ def build_gpt_oss() -> dict[str, Any]:
     model = tf.GptOssForCausalLM(cfg)
     init_deterministic_weights(model, seed=210)
     return {"model": model, "arch": "gpt_oss", "tokens": [2, 5, 11, 19, 27, 8, 14, 31]}
+
+
+def build_periodic_window(arch: str) -> dict[str, Any]:
+    # Keep the expanded Transformers reference and serialize only the period.
+    case = {"gemma3": build_gemma3, "olmo3": lambda: build_olmo3(compact=True), "gpt_oss": build_gpt_oss}[arch]()
+    model = case["model"]
+    config: dict[str, Any] = {"layer_types": None}
+    if arch == "gemma3":
+        config["sliding_window_pattern"] = 2
+    case["st_saver"] = lambda path: _save_st_case(path, model, config)
+    return case
 
 
 def build_mimo_v2_flash() -> dict[str, Any]:
@@ -2084,6 +2095,9 @@ def make_cases() -> list[CaseSpec]:
         *[CaseSpec(f"{arch}_window", "tiny", ["st"], "F32",
                    lambda arch=arch: build_qwen_window(arch), std_backends)
           for arch in ("qwen2", "qwen3", "qwen2_moe")],
+        *[CaseSpec(f"{arch}_window", "tiny", ["st"], "F32",
+                   lambda arch=arch: build_periodic_window(arch), cuda_backends if arch == "gpt_oss" else std_backends)
+          for arch in ("gemma3", "olmo3", "gpt_oss")],
         CaseSpec("qwen2", "tiny", ["gguf", "st"], "F32", build_qwen2, std_backends),
         CaseSpec("qwen2_moe", "tiny", ["gguf", "st"], "F32", build_qwen2_moe, std_backends),
         CaseSpec("qwen3", "tiny", ["gguf", "st"], "F32", lambda: build_qwen3(False), std_backends),

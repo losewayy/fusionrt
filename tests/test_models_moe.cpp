@@ -818,6 +818,13 @@ void test_safetensors_moe_attention() {
     check_window("qwen2", R"(,"use_sliding_window":false,"sliding_window":16,"max_window_layers":0)", 0);
     check_window("qwen3", R"(,"use_sliding_window":true,"sliding_window":16,"layer_types":["sliding_attention"])", 16);
     check_window("qwen2", R"(,"use_sliding_window":true,"max_window_layers":0,"layer_types":["full_attention"])", 0);
+    check_window("gemma3_text", "", 4096);
+    check_window("gemma3_text", R"(,"sliding_window_pattern":1,"sliding_window":8)", 0);
+    check_window("gemma3_text", R"(,"sliding_window_pattern":1,"sliding_window":8,"layer_types":["sliding_attention"])", 8);
+    check_window("olmo3", R"(,"sliding_window":null)", 0);
+    check_window("gpt_oss", "", 128);
+    write_config("gemma3_text", R"(,"sliding_window_pattern":0)");
+    expect_reject("sliding_window_pattern");
     write_config("qwen2", R"(,"use_sliding_window":true,"max_window_layers":-1)");
     expect_reject("max_window_layers");
     write_config("qwen3_moe", R"(,"sliding_window":-4)");

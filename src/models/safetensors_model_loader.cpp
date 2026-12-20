@@ -305,6 +305,17 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     // Use the same schedule for KV shape inference and execution. Qwen3-MoE
     // has no layer boundary. Defaults follow Qwen2Config, Qwen3Config and Qwen2MoeConfig.
     const bool qwen_schedule = norm_arch == "qwen2" || norm_arch == "qwen3" || norm_arch == "qwen2moe";
+    // Transformers Gemma3TextConfig, Olmo3Config and GptOssConfig place
+    // full attention at each one-based period boundary unless layers are explicit.
+    const bool gemma3_text = model_type == "gemma3" || model_type == "gemma3_text";
+    int full_period = 0;
+    if (layer_types.empty()) {
+        if (gemma3_text) {
+            full_period = get_int("sliding_window_pattern", 6);
+            if (!full_period) throw std::runtime_error("Invalid Safetensors sliding_window_pattern");
+        } else if (norm_arch == "olmo3") full_period = 4;
+        else if (norm_arch == "gpt_oss") full_period = 2;
+    }
     int global_sliding_window = 0;
     if (!qwen4_moe) {
         const auto* sw_val = lookup_value("sliding_window");
@@ -314,8 +325,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
                 throw std::runtime_error("Invalid Safetensors sliding_window");
             if (enabled) global_sliding_window = static_cast<int>(sw_val->as_int());
-        } else if (!sw_val && qwen_schedule && enabled) {
-            global_sliding_window = 4096;
+        } else if (enabled && !cobj.contains("sliding_window") &&
+                   !(text_config && text_config->contains("sliding_window"))) {
+            // Preserve an explicit null. Missing values use the upstream window sizes.
+            if (norm_arch == "gpt_oss") global_sliding_window = 128;
+            else if (qwen_schedule || gemma3_text || norm_arch == "olmo3") global_sliding_window = 4096;
         }
     }
     const bool infer_schedule = qwen_schedule && global_sliding_window > 0 && layer_types.empty();
@@ -323,6 +337,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const auto uses_window = [&](int layer) {
         if (layer < static_cast<int>(layer_types.size()))
             return layer_types[static_cast<size_t>(layer)] == "sliding_attention";
+        if (full_period) return global_sliding_window > 0 && (layer + 1) % full_period != 0;
         if (!infer_schedule) return global_sliding_window > 0;
         if (norm_arch == "qwen2moe") return layer < window_boundary && layer % 2 == 0;
         return layer >= window_boundary;
