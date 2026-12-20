@@ -286,10 +286,6 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         sessions_.start_turn(ctx, weights_, start_pos == 0 && !cached, !keep_state && !cached);
         // NextN catch-up restarts at token zero even when the trunk resumes.
         if (cached && native_mtp) sessions_.reset_gdn_from(ctx, trunk_gdn_count());
-        if (speculative && draft && prompt_len < draft_context) {
-            draft->sessions_.begin_slot(*draft_ctx, tokens, false);
-            draft->sessions_.start_turn(*draft_ctx, draft->weights_, true, true);
-        }
     }
 
     using Clock = std::chrono::steady_clock;
@@ -357,13 +353,19 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
 
     bool running = max_new_tokens && !cancelled && emit(greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1));
     int draft_pos = 0, mtp_pos = 0;
-    if (speculative && running && draft && prompt_len < draft_context) {
+    // A proposal needs room for the bonus token after the first target emission.
+    if (speculative && running && remaining() > 1 && draft && prompt_len < draft_context) {
+        const auto begin = Clock::now();
+        const auto prompt = std::span(tokens).first(prompt_len);
+        draft->sessions_.begin_slot(*draft_ctx, prompt, false);
+        draft->sessions_.start_turn(*draft_ctx, draft->weights_, true, true);
         int prefilled_draft = 0;
         GenerationOptions draft_options;
         draft_options.cancel = options.cancel;
-        draft->prefill_vulkan(*draft_ctx, prompt_ids.empty() ? std::span(tokens).first(1) : std::span(prompt_ids),
-                              0, draft_options, prefilled_draft, false);
+        draft->prefill_vulkan(*draft_ctx, prompt, 0, draft_options, prefilled_draft, false);
         draft_pos = prefilled_draft;
+        spec_stats.draft_prefilled_tokens = prefilled_draft;
+        spec_stats.draft_prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
     }
     MtpDepthController controller;
     std::optional<SamDraftRuntime> sam;
