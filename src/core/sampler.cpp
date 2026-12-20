@@ -15,11 +15,15 @@
 namespace fusionrt {
 
 void SamplingParams::validate() const {
-    if (!std::isfinite(temperature) || top_k < 0 ||
-        !std::isfinite(presence_penalty) || presence_penalty < -2 || presence_penalty > 2 ||
+    if (!std::isfinite(temperature) || temperature < 0)
+        throw std::invalid_argument("temperature must be finite and nonnegative");
+    if (!std::isfinite(presence_penalty) || presence_penalty < -2 || presence_penalty > 2)
+        throw std::invalid_argument("presence_penalty must be between -2 and 2");
+    if (!std::isfinite(repeat_penalty) || repeat_penalty < 1)
+        throw std::invalid_argument("repeat_penalty must be at least 1");
+    if (top_k < 0 || repeat_last_n < 0 ||
         !std::isfinite(top_p) || top_p <= 0 || top_p > 1 ||
-        !std::isfinite(min_p) || min_p < 0 || min_p > 1 ||
-        !std::isfinite(repeat_penalty) || repeat_penalty <= 0 || repeat_last_n < 0) {
+        !std::isfinite(min_p) || min_p < 0 || min_p > 1) {
         throw std::invalid_argument("Invalid sampling parameters");
     }
 }

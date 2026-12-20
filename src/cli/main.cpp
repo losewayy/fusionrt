@@ -1690,6 +1690,7 @@ int cmd_bench_real(int argc, char** argv) {
         else throw std::invalid_argument("Unknown or incomplete bench-real option: " + a);
     }
     if (path.empty()) throw std::invalid_argument("bench-real requires --model");
+    bench_sampling.validate();
     if (reps <= 0 || decode_tokens <= 0) throw std::invalid_argument("bench-real requires positive --reps and --decode-tokens");
     if (backend != "cuda") throw std::invalid_argument("bench-real requires the CUDA backend");
     if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
@@ -1768,7 +1769,6 @@ int cmd_bench_real(int argc, char** argv) {
     measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
-    bench_sampling.validate();
     measure.sampling = bench_sampling;
 
     for (const auto fixture : fixtures) {

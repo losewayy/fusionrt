@@ -145,6 +145,7 @@ CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会
 ### 5. 采样与纯调试开关
 
 - **采样与模板参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--presence-penalty`、`--seed`、`--json`（JSON 语法约束）、`--reasoning-effort off|low|medium|high|xhigh`、`--enable-thinking` / `--no-thinking`、`--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain`、`--chat-template-file PATH`。
+  - CLI 和 HTTP 都要求温度非负、重复惩罚至少为 1、存在惩罚在 `[-2, 2]` 内。需要确定性选词时用 `--temp 0` 或 `"temperature": 0`。关闭重复惩罚用 `--repeat-penalty 1` 或 `"repeat_penalty": 1`。
 - **服务循环保护**：`--max-identical-token-run N`（连续输出同一 token 达 `N` 次时主动止损，默认 `256`，`0` 关闭）。流式连接仅在网络持续写阻塞时超时，不再对正常长思考施加固定总时长限制。
 - **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
   - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。

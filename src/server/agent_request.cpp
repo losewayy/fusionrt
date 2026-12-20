@@ -528,11 +528,8 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
     number("top_p", params.sampling.top_p);
     number("min_p", params.sampling.min_p);
     number("presence_penalty", params.sampling.presence_penalty);
-    if (params.sampling.presence_penalty < -2 || params.sampling.presence_penalty > 2)
-        throw std::invalid_argument("presence_penalty must be between -2 and 2");
     number(field(obj, "repeat_penalty").is_null() ? "repetition_penalty" : "repeat_penalty",
            params.sampling.repeat_penalty);
-    if (params.sampling.repeat_penalty < 1.0f) throw std::invalid_argument("repeat_penalty must be at least 1");
     params.sampling.top_k = static_cast<int>(integer(obj, "top_k", params.sampling.top_k, std::numeric_limits<int>::max()));
     if (field(obj, "seed").is_null()) {
         // Draw a fresh per-request seed when omitted so stochastic HTTP requests

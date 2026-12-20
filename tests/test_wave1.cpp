@@ -725,11 +725,21 @@ void test_wave1_inputs() {
     std::ofstream(index.path) << R"({"weight_map":{"a":"../wave1-a.safetensors"}})";
     require(!archive.load(index.path), "Safetensors shard names cannot escape the index directory");
 
-    bool rejected = false;
-    try {
-        (void)agent::parse_generation(JsonObject{{"repeat_penalty", 0.99}}, "max_tokens");
-    } catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "HTTP repeat_penalty below 1 accepted");
+    for (const auto& body : {JsonObject{{"repeat_penalty", 0.99}}, JsonObject{{"repetition_penalty", 0.99}},
+                             JsonObject{{"temperature", -0.5}}, JsonObject{{"presence_penalty", -2.1}}}) {
+        bool rejected = false;
+        try {
+            (void)agent::parse_generation(body, "max_tokens");
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "HTTP accepted unsupported sampling parameters");
+    }
+    SamplingParams neutral;
+    neutral.validate();
+    for (auto invalid : {SamplingParams{.temperature = -0.5f}, SamplingParams{.repeat_penalty = 0.99f}}) {
+        bool rejected = false;
+        try { invalid.validate(); } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "Shared validation accepted silent greedy or neutral fallback");
+    }
 
     std::vector<std::string> frames;
     agent::AgentResponse messages(agent::Protocol::messages, "test", "model", 0, false,
