@@ -60,6 +60,30 @@ void test_agent_protocols() {
               rendered.text.find("<tool_response>") != std::string::npos,
               "Echoed reasoning replays thought before assistant text, tools and tool results");
     }
+    {
+        auto replay = [&](const std::string& args, Protocol protocol) {
+            const auto body = protocol == Protocol::chat
+                ? R"({"messages":[{"role":"assistant","tool_calls":[{"type":"function","id":"a","function":{"name":"calc","arguments":)" +
+                  args + R"(}}]},{"role":"tool","tool_call_id":"a","content":"391"}]})"
+                : R"({"input":[{"type":"function_call","name":"calc","call_id":"a","arguments":)" +
+                  args + R"(},{"type":"function_call_output","call_id":"a","output":"391"}]})";
+            return parse(body.c_str(), protocol);
+        };
+        for (auto protocol : {Protocol::chat, Protocol::responses}) {
+            const auto direct = replay(R"({"values":[1,{"label":"深圳"}]})", protocol);
+            const auto encoded = replay(R"("{\"values\":[1,{\"label\":\"深圳\"}]}")", protocol);
+            check(render_prompt(direct, tokenizer).text == render_prompt(encoded, tokenizer).text &&
+                  std::get<ToolResult>(direct.messages.back().content[0]).name == "calc",
+                  "Object and string arguments replay identically");
+            for (auto bad : {"null", "[]", "42", "\"[]\"", "\"{\""}) {
+                try {
+                    replay(bad, protocol);
+                    check(false, "Invalid tool arguments accepted");
+                } catch (const std::invalid_argument&) {
+                }
+            }
+        }
+    }
     bool rejected = false;
     try {
         parse(R"({"input":[{"type":"function_call_output","call_id":"other","output":"data"}]})", Protocol::responses);

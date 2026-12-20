@@ -166,9 +166,11 @@ void openai_tool_content(ToolResult& result, const JsonValue& value, Protocol pr
 }
 
 JsonObject arguments(const JsonObject& obj) {
-    const auto encoded = string(field(obj, "arguments"), "arguments");
+    const auto& value = field(obj, "arguments");
+    if (value.is_object()) return value.as_object();
+    if (!value.is_string()) throw std::invalid_argument("arguments must be an object or a JSON-encoded object");
     try {
-        return object(JsonValue::parse(encoded), "arguments");
+        return object(JsonValue::parse(value.as_string()), "arguments");
     } catch (const std::runtime_error&) {
         throw std::invalid_argument("arguments must encode a valid JSON object");
     }

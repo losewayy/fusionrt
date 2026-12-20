@@ -124,6 +124,8 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 当 `/v1/responses` 达到输出上限而文本或思考仍未结束时，响应和末尾输出项的 `status` 都是 `incomplete`，`incomplete_details.reason` 为 `max_output_tokens`。流式客户端收到 `response.output_item.done` 时也要检查 `item.status`。该事件表示此项不会再有增量。先前已完成的工具调用仍为 `completed`，截断的工具参数仅作为文本保留。
 
+回放工具调用时，Chat 的 `tool_calls[].function.arguments` 和 Responses 的 `function_call.arguments` 都可传 JSON 对象或编码该对象的字符串。仍需保留 Chat 的工具调用 `id` 或 Responses 的 `call_id`，用于匹配工具结果。服务返回的 `arguments` 仍为字符串。
+
 #### 并行工具结果的顺序
 
 并行工具可以按完成顺序回传结果。每条结果都要带上对应的调用 ID，即使多个调用使用同一个工具。原生模板会将连续的结果按调用顺序排列，图片和错误信息随对应结果一起移动。即使两次调用之间有推理摘要，或调用分属多条助手消息，仍按调用 ID 匹配原始顺序。中间有用户正文时不会跨正文重排。自定义 Jinja 模板收到原始消息顺序和调用 ID。
