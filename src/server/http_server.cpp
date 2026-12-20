@@ -700,7 +700,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         return parsed;
     };
     const auto prepare_agent = [&](const JsonObject& obj, agent::Protocol protocol, bool counting) {
-        auto input = agent::parse_request(obj, protocol, vision && !counting);
+        auto input = agent::parse_request(obj, protocol, vision && (!counting || backend.vision_info));
         stabilize_tools(input.tools, !counting);
         auto rendered = agent::render_prompt(input, tokenizer, preset_images, &backend.behavior);
         return std::pair{std::move(input), std::move(rendered)};
@@ -931,10 +931,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             } else if (req->method == "POST" && http::count_protocol(req->path)) {
                 // Size even over-context requests before clients trim history.
                 // Never enter the inference queue or wake a lazy model.
-                if (!preset_images.empty()) throw std::invalid_argument("Token counting requires a text-only prompt");
+                if (!preset_images.empty() && !backend.vision_info)
+                    throw std::invalid_argument("Counting preset images requires vision metadata");
                 const auto parsed = parse_body(*req);
                 const auto prepared = prepare_agent(parsed.as_object(), *protocol, true);
-                const auto ids = http::encode_prompt(tokenizer, prepared.second.text);
+                const auto& rendered = prepared.second;
+                const auto ids = rendered.images.empty() ? http::encode_prompt(tokenizer, rendered.text)
+                    : vision_prompt_tokens(*backend.vision_info, tokenizer, rendered.text, rendered.images,
+                                           rendered.image_offsets);
                 JsonObject result{{"input_tokens", static_cast<int64_t>(ids.size())}};
                 if (*protocol == agent::Protocol::responses) result["object"] = "response.input_tokens";
                 reply(write, "200 OK", result);
@@ -1096,6 +1100,9 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
                   << " is active; serializing requests on 1 scheduler slot\n";
     }
     if (vision_configured) {
+        // The active encoder can be released on idle while HTTP workers count inputs.
+        if (lifecycle.vision_info) backend.vision_info = *lifecycle.vision_info;
+        else if (vision) backend.vision_info = vision->info();
         backend.encode_vision = [&, vision](auto text, auto images, auto offsets, int context) {
             const VisionEncoder* active_vision = lifecycle.vision ? lifecycle.vision() : vision;
             if (!active_vision) throw std::runtime_error("Vision encoder is not loaded");
@@ -1227,6 +1234,7 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
     backend.generate = [&](const auto& prompt, int limit, auto& stats, const GenerationOptions& options) {
         model.generate_vulkan(ctx, prompt, limit, &stats, false, 0, -1, options);
     };
+    if (vision) backend.vision_info = vision->info();
     if (vision) backend.encode_vision = [&](auto text, auto images, auto offsets, int context) {
         auto prompt = encode_vision_prompt_vulkan(ctx, *vision, tokenizer, text, images, offsets, context);
         ServePrompt result;

@@ -47,9 +47,9 @@ Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler
 
 #### 生成前计算输入长度
 
-将文本请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`，读取响应顶层的 `input_tokens`。沿用生成时的系统提示、消息历史、工具定义和思考设置，服务会用本地模型的模板和分词器计算完整提示长度。超过当前上下文也能计数，方便客户端决定要裁掉多少历史。
+将文本或图文请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`，读取响应顶层的 `input_tokens`。沿用生成时的系统提示、消息历史、工具定义和思考设置，服务会用本地模型的模板和分词器计算完整提示长度。超过当前上下文也能计数，方便客户端决定要裁掉多少历史。
 
-计数不进入推理队列，不会加载或唤醒模型。当前只支持文本，带图片或配置了预置图片时返回 400。计数包含可复用前缀。核对实际用量时，Responses 直接看 `usage.input_tokens`，Messages 要加上 `usage.cache_read_input_tokens`。
+计数不进入推理队列，不会加载或唤醒模型。配置视觉编码器后，服务在 CPU 上解码图片，按生成时的缩放和合并规则计算图片及边界标记所占的词元，包含预置图片。未配置视觉编码器时，图片请求返回 400。计数包含可复用前缀。核对实际用量时，Responses 直接看 `usage.input_tokens`，Messages 要加上 `usage.cache_read_input_tokens`。
 
 #### 每轮最多调用一个工具
 

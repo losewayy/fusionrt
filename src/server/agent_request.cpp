@@ -91,7 +91,7 @@ struct ImageBudget {
     size_t bytes = 0;
 
     void check(Role role) const {
-        if (!allowed) throw std::invalid_argument("Image input requires a generation endpoint with a loaded --mmproj");
+        if (!allowed) throw std::invalid_argument("Image input requires a configured vision encoder");
         if (role != Role::user) throw std::invalid_argument("Image input requires a user message");
         if (count >= max_images) throw std::invalid_argument("Too many images in request");
     }

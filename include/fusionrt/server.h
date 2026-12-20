@@ -79,6 +79,7 @@ struct ServeSpeculation {
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA
+struct VisionInfo;
 class VisionEncoder;
 struct CudaServeLifecycle {
     ServeIdlePolicy idle;
@@ -90,6 +91,7 @@ struct CudaServeLifecycle {
     std::function<bool()> has_vision;
     int dashboard_port = 0;
     ServeBehaviorDefaults behavior;
+    const VisionInfo* vision_info = nullptr;
 };
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,

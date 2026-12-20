@@ -730,6 +730,14 @@ void test_idle_lifecycle() {
     backend.backend_name = "mock";
     backend.max_context = cfg.dense.max_seq_len;
     backend.slots = 1;
+    backend.vision_info.emplace();
+    backend.vision_info->projector = "qwen2vl_merger";
+    backend.vision_info->patch_size = 14;
+    backend.vision_info->spatial_merge = 2;
+    backend.vision_info->image_size = 448;
+    backend.encode_vision = [](auto&&...) -> ServePrompt {
+        throw std::runtime_error("Counting must not run the vision encoder");
+    };
     backend.lifecycle_state = [&] { return state; };
     backend.ensure_loaded = [&]() -> bool {
         if (state == ServeLifecycleState::Ready) return false;
@@ -817,6 +825,15 @@ void test_idle_lifecycle() {
           counted.at("input_tokens").as_int() > cfg.dense.max_seq_len,
           "Clients must be able to size an over-context prompt before truncating");
     const std::string messages = R"({"system":"Sys","messages":[{"role":"user","content":"Hi"}]})";
+    // Same prompt with 1x1 and 2x1 PPMs. The long edge spans 16 merge cells.
+    const auto image_count = [&](const std::string& data) {
+        const auto body = R"({"messages":[{"role":"user","content":[{"type":"image","source":{)"
+                          R"("type":"base64","media_type":"image/x-portable-pixmap","data":")" + data +
+                          R"("}},{"type":"text","text":"Hi"}]}]})";
+        return count("/v1/messages/count_tokens", body).at("input_tokens").as_int();
+    };
+    check(image_count("UDYKMSAxCjI1NQoAAAA=") - image_count("UDYKMiAxCjI1NQoAAAAAAAA=") == 16 * (16 - 8)
+          && load_count == 0, "Counting must size image grids without waking the model");
     const auto msg_count = count("/v1/messages/count_tokens?beta=true", messages);
     const auto bad_count = http_call("POST", "/v1/messages/count_tokens", R"({"messages":[]})");
     check(msg_count.at("input_tokens").as_int() > 2 && bad_count.starts_with("HTTP/1.1 400") &&

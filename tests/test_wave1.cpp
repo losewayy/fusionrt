@@ -76,6 +76,31 @@ bool ids_are(const BpeTokenizer& tokenizer, const std::string& text,
     return tokenizer.encode(text, bos) == expected;
 }
 
+void test_vision_prompt_count() {
+    TokenizerFixture fixture;
+    const auto tokenizer = fixture.load(hf_fixture(
+        {"x", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"}, {},
+        JsonObject{{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}));
+    VisionInfo info;
+    info.projector = "qwen3vl_merger";
+    info.patch_size = 16;
+    info.spatial_merge = 2;
+    info.min_pixels = 8 * 32 * 32;
+    info.max_pixels = 1024 * 32 * 32;
+    // Half-cell ties round to even, so 2.5 by 3.5 cells give eight rows.
+    const Image image{80, 112, std::vector<uint8_t>(80 * 112 * 3)};
+    const Image* images[]{&image, &image};
+    const size_t offsets[]{1, 9};
+    const auto ids = vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", images, offsets);
+    require(ids == std::vector<int32_t>{0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 0},
+            "Vision counting must include both image grids, delimiters and intervening text");
+
+    info.projector = "gemma4";
+    info.spatial_merge = 3;
+    const Image wide{504, 432, std::vector<uint8_t>(504 * 432 * 3)};
+    require(info.patch_grid(wide) == std::pair{33, 27}, "Gemma 4 half-cell ties round up before pooling");
+}
+
 void test_hf_qwen_tokenizer() {
     TokenizerFixture fixture;
     const JsonObject byte_level{{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}};
@@ -631,6 +656,7 @@ void test_vulkan_q4k_int8() {
 #endif
 
 void test_wave1_inputs() {
+    test_vision_prompt_count();
     test_hf_qwen_tokenizer();
     test_hf_tokenizer_pipelines();
     test_http_response_pipe_budget();

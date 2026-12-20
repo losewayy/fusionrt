@@ -26,6 +26,7 @@ struct ServeBackend {
     std::function<GenerationStep(const std::vector<int32_t>&, int, GenerationStats&, GenerationOptions)> begin;
     std::function<void(std::span<GenerationBatchItem* const>)> decode_round;
     std::function<ServePrompt(std::string_view, std::span<const Image* const>, std::span<const size_t>, int)> encode_vision;
+    std::optional<VisionInfo> vision_info;
     std::function<void(int)> validate_capacity;
     std::function<void()> reset_state;
     std::function<JsonObject()> health;

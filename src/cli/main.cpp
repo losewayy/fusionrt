@@ -1402,6 +1402,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         };
     }
     if (!mmproj.empty()) {
+        lifecycle.vision_info = &vision_plan.info();
         lifecycle.has_vision = [&] { return true; };
         lifecycle.vision = [&] { return vision.get(); };
     }

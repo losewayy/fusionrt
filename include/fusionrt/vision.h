@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include "fusionrt/gguf.h"
 #include "fusionrt/image.h"
 #include "fusionrt/models.h"
@@ -12,8 +13,16 @@ struct VisionInfo {
     int patch_size = 0, image_size = 0, hidden_size = 0, heads = 0, layers = 0;
     int output_size = 0, spatial_merge = 1;
 
+    int64_t min_pixels = 0, max_pixels = 0;
+
+    std::pair<int, int> patch_grid(const Image& image) const;
     static VisionInfo from_gguf(const GgufFile& file);
 };
+
+// Without an embedding callback, size the prompt from immutable metadata only.
+std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeTokenizer& tokenizer,
+    std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets,
+    int context = 0, const std::function<size_t(size_t, int, int)>& embed = {});
 
 bool has_embedded_safetensors_vision(const std::string& path);
 
@@ -33,11 +42,12 @@ class VisionEncoder {
 public:
     class WeightPlan {
     public:
+        const VisionInfo& info() const { return info_; }
         size_t bytes() const { return bytes_; }
 
     private:
         friend class VisionEncoder;
-        std::string path_;
+        std::array<float, 3> mean_{}, stddev_{};
         std::shared_ptr<const SafetensorsCheckpoint> checkpoint_;
         std::shared_ptr<const GgufFile> gguf_;
         VisionInfo info_;

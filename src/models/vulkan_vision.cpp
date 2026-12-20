@@ -37,43 +37,6 @@ float bilinear(float x, float y, int w, int h, Sample sample) {
     return std::lerp(std::lerp(sample(x0, y0), sample(x1, y0), x - x0),
                      std::lerp(sample(x0, y1), sample(x1, y1), x - x0), y - y0);
 }
-constexpr int gemma4_max_image_tokens = 1120;
-
-// Resize on whole merge cells. Qwen3-VL uses nearest-even rounding for the initial grid.
-std::pair<int, int> image_grid(const Image& image, const VisionInfo& info, bool gemma4,
-                               int64_t min_pixels, int64_t max_pixels) {
-    const int merge = info.spatial_merge, cell = info.patch_size * merge;
-    if (!gemma4 && !max_pixels) {
-        const int limit = std::max(1, info.image_size / cell), side = std::max(image.width, image.height);
-        return {std::max(1, (image.width * limit + side / 2) / side) * merge,
-                std::max(1, (image.height * limit + side / 2) / side) * merge};
-    }
-    auto round = [&](int axis) {
-        const int lower = axis / cell, twice = 2 * (axis % cell);
-        return std::max(1, lower + (twice > cell || (twice == cell && (gemma4 || lower % 2))));
-    };
-    int nx = round(image.width), ny = round(image.height);
-    const int64_t cell_area = int64_t(cell) * cell;
-    const int64_t aligned = int64_t(nx) * ny * cell_area;
-    if (gemma4) {
-        min_pixels = 70 * cell_area;
-        max_pixels = gemma4_max_image_tokens * cell_area;
-    }
-    if (aligned < min_pixels || aligned > max_pixels) {
-        const bool shrink = aligned > max_pixels;
-        const auto target = shrink ? max_pixels : min_pixels;
-        const double w = double(image.width) / cell, h = double(image.height) / cell;
-        const double scale = gemma4 ? std::sqrt(double(target / cell_area) / (w * h)) :
-                                     std::sqrt(double(target) / (int64_t(image.width) * image.height));
-        auto adjust = [&](int side) {
-            const double count = gemma4 ? (double(side) / cell) * scale : side * scale / cell;
-            return std::max(1, static_cast<int>(shrink ? std::floor(count) : std::ceil(count)));
-        };
-        nx = adjust(image.width);
-        ny = adjust(image.height);
-    }
-    return {nx * merge, ny * merge};
-}
 
 // Pillow bicubic coefficients, with antialiasing when downsampling and RGB8 rounding per pass.
 Image resize_cubic_axis(const Image& src, int out, bool horizontal) {
@@ -202,7 +165,6 @@ struct VulkanVisionEncoder::Weights {
     std::array<float, 3> mean{}, stddev{1, 1, 1};
     float eps = 1e-6f, theta = 0;
     int window = 0, window_pattern = 0;
-    int64_t min_pixels = 0, max_pixels = 0;
     bool gemma4 = false, rms = false, gelu = true;
 };
 VulkanVisionEncoder::VulkanVisionEncoder(VkContext& ctx, const std::string& path, int text_hidden_size)
@@ -213,15 +175,6 @@ VulkanVisionEncoder::VulkanVisionEncoder(VkContext& ctx, const std::string& path
     auto& w = *weights_;
     w.info = VisionInfo::from_gguf(file);
     const auto& g = w.info;
-    if (g.projector == "qwen3vl_merger") {
-        const int align = g.patch_size * g.spatial_merge;
-        const int64_t unit = static_cast<int64_t>(align) * align;
-        w.min_pixels = file.get_int("clip.vision.image_min_pixels", 8 * unit);
-        w.max_pixels = std::min(file.get_int("clip.vision.image_max_pixels", 4096 * unit),
-                                4096 * unit / (g.spatial_merge * g.spatial_merge));
-        if (w.min_pixels < unit || w.max_pixels < w.min_pixels)
-            throw std::invalid_argument("Invalid Qwen3-VL image pixel budget");
-    }
     w.gemma4 = gemma4_projector(g.projector);
     const bool qwen25 = g.projector.starts_with("qwen25") || g.projector.starts_with("qwen2.5");
     if (!w.gemma4 && !g.projector.starts_with("qwen"))
@@ -363,13 +316,9 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     const std::lock_guard lock(w.mutex);
     const auto& g = w.info;
     const int P = g.patch_size, H = g.hidden_size, merge = g.spatial_merge, hd = H / g.heads;
-    if (image.width <= 0 || image.height <= 0 || image.width > 8192 || image.height > 8192 ||
-        image.rgb.size() != static_cast<size_t>(image.width) * image.height * 3)
-        throw std::invalid_argument("Invalid RGB image");
-    const auto [gx, gy] = image_grid(image, g, w.gemma4, w.min_pixels, w.max_pixels);
+    const auto [gx, gy] = g.patch_grid(image);
     const auto patch_count = static_cast<int64_t>(gx) * gy;
-    const int patch_limit = w.gemma4 ? gemma4_max_image_tokens * merge * merge : 4096;
-    if (patch_count > std::min(65535, patch_limit) || patch_count / (merge * merge) >= max_tokens)
+    if (patch_count > 65535 || patch_count / (merge * merge) >= max_tokens)
         throw std::invalid_argument("Image patches exceed the vision or text context");
     const int rows = static_cast<int>(patch_count), count = rows / (merge * merge);
     const int pixel_width = 3 * P * P, merged_width = H * (w.gemma4 ? 1 : merge * merge);
@@ -439,7 +388,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
         auto mark = scratch.scoped_rewind();
         HostTensor pixels({rows, 3 * P * P}, DType::F32);
         auto* dst = pixels.data<float>();
-        const bool cubic = w.gemma4 || w.max_pixels > 0;
+        const bool cubic = w.gemma4 || g.max_pixels > 0;
         Image resized;
         if (cubic && (image.width != gx * P || image.height != gy * P))
             resized = resize_bicubic(image, gx * P, gy * P);
@@ -598,36 +547,15 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
 VulkanVisionPrompt encode_vision_prompt_vulkan(VkContext& ctx, const VulkanVisionEncoder& encoder,
     const BpeTokenizer& tokenizer, std::string_view text, std::span<const Image* const> images,
     std::span<const size_t> offsets, int context) {
-    if (offsets.size() != images.size()) throw std::invalid_argument("Image placeholder count does not match images");
-    if (context <= 0) throw std::invalid_argument("Invalid vision prompt context");
     VulkanVisionPrompt prompt;
     const bool gemma4 = gemma4_projector(encoder.info().projector);
-    const int32_t start = tokenizer.token_id(gemma4 ? "<|image>" : "<|vision_start|>");
-    const int32_t end = tokenizer.token_id(gemma4 ? "<image|>" : "<|vision_end|>");
-    if (gemma4 && !images.empty() && (start < 0 || end < 0))
-        throw std::invalid_argument("Gemma 4 tokenizer must provide <|image> and <image|>");
-    // Gemma 4 uses the padding token for per-layer input lookups on projected image rows.
-    const int32_t pad = std::max(0, tokenizer.token_id(gemma4 ? "<pad>" : "<|image_pad|>"));
-    auto append = [&](std::string_view chunk, bool bos) {
-        const auto ids = tokenizer.encode(std::string(chunk), bos);
-        prompt.tokens.insert(prompt.tokens.end(), ids.begin(), ids.end());
-        if (prompt.tokens.size() >= static_cast<size_t>(context)) throw prompt_context_error(prompt.tokens.size(), context);
-    };
-    size_t consumed = 0;
-    for (size_t i = 0; i < images.size(); ++i) {
-        const auto place = offsets[i];
-        if (place < consumed || place >= text.size() || !text.substr(place).starts_with(image_placeholder) || !images[i])
-            throw std::invalid_argument("Invalid image placeholder position");
-        append(text.substr(consumed, place - consumed), i == 0);
-        if (start >= 0) prompt.tokens.push_back(start);
-        auto rows = encoder.encode(ctx, *images[i], context - static_cast<int>(prompt.tokens.size()) - (end >= 0));
+    auto embed = [&](size_t i, int pos, int image_context) {
+        auto rows = encoder.encode(ctx, *images[i], image_context);
         const auto count = static_cast<size_t>(rows.desc.shape[0]);
-        prompt.inputs_embeds.push_back({static_cast<int>(prompt.tokens.size()), {}, gemma4, std::move(rows)});
-        prompt.tokens.insert(prompt.tokens.end(), count, pad);
-        if (end >= 0) prompt.tokens.push_back(end);
-        consumed = place + image_placeholder.size();
-    }
-    append(text.substr(consumed), images.empty());
+        prompt.inputs_embeds.push_back({pos, {}, gemma4, std::move(rows)});
+        return count;
+    };
+    prompt.tokens = vision_prompt_tokens(encoder.info(), tokenizer, text, images, offsets, context, embed);
     return prompt;
 }
 }  // namespace fusionrt
