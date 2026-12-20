@@ -24,6 +24,16 @@ inline size_t kv_commitment(size_t page_bytes, size_t explicit_bytes, size_t des
     return page_bytes ? (explicit_bytes ? explicit_bytes / page_bytes : desired_pages) * page_bytes : 0;
 }
 
+// One sequence is already funded. The pool grows in whole pages and uses
+// signed page indices, even when the device budget is larger.
+inline size_t extra_slot_kv_bytes(size_t page_bytes, size_t committed, int slots, size_t spare) {
+    if (!page_bytes || slots <= 1) return 0;
+    const size_t pages = committed / page_bytes;
+    const size_t limit = std::numeric_limits<int>::max();
+    if (!pages || pages >= limit) return 0;
+    return std::min({spare / page_bytes, pages * static_cast<size_t>(slots - 1), limit - pages}) * page_bytes;
+}
+
 struct Budget {
     size_t device_bytes;
     size_t arena_bytes;  // Remaining capacity of a preallocated arena, or unlimited.

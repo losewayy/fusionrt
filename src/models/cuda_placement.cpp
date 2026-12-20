@@ -632,6 +632,25 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             .storage_rand4k_read_us = dev_profile.storage_rand4k_read_us,
         };
     };
+    // Size the shared pool only after choosing precision, weights and native
+    // panels. Extra slots must never force a lower KV format or displace experts.
+    const auto pool_budget = [&](CudaPlacementReport& report) {
+        if (slots <= 1 || requested_kv_bytes || settings.commitment_tokens || !kv_page_bytes ||
+            report.host_streamed_weight_bytes || report.gpu_resident_experts != report.total_experts ||
+            elastic_kv_share_bytes) return kv_bytes;
+        auto spare = report.device_budget_bytes - std::min(report.device_budget_bytes, report.required_device_bytes);
+        const auto reserve = [&](size_t needed, size_t charged) {
+            if (needed > charged) spare -= std::min(spare, needed - charged);
+        };
+        reserve(memory.graph_reserve(), budget.graph_bytes);
+        reserve(fit_offload::kRuntimeHeadroom, runtime_reserve + budget.graph_growth_bytes);
+        reserve(checked_host_mul(slots, static_cast<size_t>(raw.cfg.vocab_size) * sizeof(float)), 0);
+        const auto extra = fit_offload::extra_slot_kv_bytes(kv_page_bytes, kv_bytes, slots, spare);
+        report.required_device_bytes += extra;
+        std::clog << "KV pool per_sequence_bytes=" << kv_bytes << " pool_budget_bytes=" << kv_bytes + extra
+                  << " slots=" << slots << '\n';
+        return kv_bytes + extra;
+    };
     const auto apply_host_budget = [&](size_t cpu_weight_bytes, bool readonly_mapped = false,
                                        size_t expert_pins = 0) {
         if (!settings.adaptive_host_budget) return;
@@ -665,8 +684,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         consider_native_panels(budget.expert_bytes);
         ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
         apply_host_budget(all_fixed - fixed);
-        return {{kv_bytes, 0, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
-                 host_commit.host_pinned_bytes}, make_report(0, 0, 0)};
+        auto report = make_report(0, 0, 0);
+        return {{pool_budget(report), 0, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
+                 host_commit.host_pinned_bytes}, std::move(report)};
     }
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
     // an already resident arena uses its own limit, not additional device bytes.
@@ -941,7 +961,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     apply_host_budget(fit_offload::add(all_fixed - fixed, host_experts), readonly_cache, report.l2_pinned_bytes);
     report.host_kv_budget_bytes = host_kv_budget;
     report.host_checkpoint_budget_bytes = host_checkpoint_budget;
-    return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
+    return {{pool_budget(report), budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
              readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena),
              readonly_cache ? elastic_vmm_min_slots : 0,

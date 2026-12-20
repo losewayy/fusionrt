@@ -284,6 +284,12 @@ void kv_types_and_rounding() {
     require(kv_commitment(page, 0, 250) == 250 * page && kv_commitment(page, 2 * page - 1, 250) == page &&
             kv_commitment(page, page - 1, 250) == 0 && kv_commitment(0, 0, 250) == 0,
             "KV commitment must round explicit caps down to whole pages");
+    require(extra_slot_kv_bytes(page, 3 * page, 4, unlimited) == 9 * page &&
+            extra_slot_kv_bytes(page, 3 * page, 4, 5 * page - 1) == 4 * page &&
+            extra_slot_kv_bytes(page, 3 * page, 4, page - 1) == 0 &&
+            extra_slot_kv_bytes(page, 3 * page, 1, unlimited) == 0 &&
+            extra_slot_kv_bytes(0, 0, 4, unlimited) == 0,
+            "Extra slot capacity must fit spare whole pages and stop at one context per slot");
 }
 
 void live_moe_and_pinned_admission() {
