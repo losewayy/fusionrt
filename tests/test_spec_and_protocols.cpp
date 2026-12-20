@@ -1116,9 +1116,24 @@ static void test_model_behavior_and_jinja_edge_cases() {
                 {"type":"function_call_output","call_id":"a","output":"JADE"},
                 {"type":"function_call_output","call_id":"z","output":"COBALT"}
             ]})", Protocol::responses);
+            // A reasoning item splits the assistant messages without resolving the first call.
+            const auto split = parse(R"({"input":[
+                {"role":"user","content":"Find both codes"},
+                {"type":"function_call","name":"lookup","call_id":"z","arguments":"{\"city\":\"Paris\"}"},
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"Check Tokyo too"}]},
+                {"type":"function_call","name":"lookup","call_id":"a","arguments":"{\"city\":\"Tokyo\"}"},
+                {"type":"function_call_output","call_id":"a","output":"JADE"},
+                {"type":"function_call_output","call_id":"z","output":"COBALT"}
+            ]})", Protocol::responses);
+            auto ordered = split;
+            std::swap(ordered.messages.at(3), ordered.messages.at(4));
             auto serial = parallel;
             std::swap(serial.messages[2], serial.messages[3]);
             for (const auto* tok : {&gemma_tok, &dsv4_tok, &llama3_tok, &mis_tok}) {
+                const auto replay = render_prompt(split, *tok).text;
+                check(replay == render_prompt(ordered, *tok).text && replay.find("COBALT") < replay.find("JADE") &&
+                      replay.find("JADE") != std::string::npos,
+                      "Reasoning between calls lost the order of outstanding tool results");
                 const auto text = render_prompt(parallel, *tok).text;
                 check(text == render_prompt(serial, *tok).text && text.find("COBALT") < text.find("JADE") &&
                       text.find("JADE") != std::string::npos,

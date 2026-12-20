@@ -34,6 +34,7 @@ struct ToolResult {
     std::string call_id, name, content;
     bool is_error = false;
     std::vector<Attachment> images{};
+    size_t call_order = 0;  // Request-wide ordinal assigned when matching the call ID.
 };
 
 struct Thought {

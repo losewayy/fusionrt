@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <map>
 #include <random>
 #include <stdexcept>
 
@@ -479,19 +480,25 @@ void parse_thinking_controls(const JsonObject& obj, Protocol protocol, Generatio
 }
 
 void match_results(AgentRequest& req) {
-    std::map<std::string, std::string> outstanding;
+    struct Pending {
+        std::string_view name;
+        size_t order;
+    };
+    std::map<std::string_view, Pending> outstanding;
+    size_t next = 0;
     for (auto& msg : req.messages) {
         for (auto& block : msg.content) {
             if (const auto* call = std::get_if<ToolCall>(&block)) {
-                if (!outstanding.emplace(call->id, call->name).second) {
+                if (!outstanding.emplace(call->id, Pending{call->name, next++}).second) {
                     throw std::invalid_argument("Duplicate pending tool call ID");
                 }
             } else if (auto* result = std::get_if<ToolResult>(&block)) {
                 const auto match = outstanding.find(result->call_id);
-                if (match == outstanding.end() || (!result->name.empty() && result->name != match->second)) {
+                if (match == outstanding.end() || (!result->name.empty() && result->name != match->second.name)) {
                     throw std::invalid_argument("Tool result does not match a preceding tool call");
                 }
-                result->name = match->second;
+                result->name = match->second.name;
+                result->call_order = match->second.order;
                 outstanding.erase(match);
             }
         }

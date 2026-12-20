@@ -700,29 +700,18 @@ std::string qwen4_assistant(const Message& msg, bool strip_thought) {
 // Jinja templates receive the original messages with explicit IDs.
 std::vector<const ToolResult*> native_tool_results(const AgentRequest& req) {
     std::vector<const ToolResult*> results;
-    std::map<std::string_view, size_t> order;
+    // Pending calls can span assistant messages, e.g. reasoning between calls.
     size_t first = 0;
     auto flush = [&] {
         if (first == results.size()) return;
-        const auto begin = results.begin() + first;
-        if (std::all_of(begin, results.end(), [&](const auto* r) { return order.contains(r->call_id); })) {
-            std::stable_sort(begin, results.end(), [&](const auto* a, const auto* b) {
-                return order.at(a->call_id) < order.at(b->call_id);
-            });
-        }
+        std::ranges::stable_sort(results.begin() + first, results.end(), {}, &ToolResult::call_order);
         first = results.size();
     };
     for (const auto& msg : req.messages) {
-        if (msg.role == Role::assistant) {
-            flush();
-            order.clear();
-        }
+        if (msg.role == Role::assistant) flush();
         for (const auto& block : msg.content) {
             if (const auto* result = std::get_if<ToolResult>(&block)) results.push_back(result);
-            else {
-                flush();
-                if (const auto* call = std::get_if<ToolCall>(&block)) order.emplace(call->id, order.size());
-            }
+            else flush();
         }
     }
     flush();
