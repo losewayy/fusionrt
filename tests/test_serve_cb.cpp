@@ -314,6 +314,14 @@ void test_telemetry() {
     const auto current = read(snap);
     check(current.find("\"generated_tokens\":1") != std::string::npos && current.find("\"recent\":[]") != std::string::npos,
           "Snapshot blocked on active generation");
+    // Keep the only slot occupied. Neither a new admission nor a free slot should
+    // be needed to retire a queued request after its client goes away.
+    auto pending = fixture.send_request(text_route, text_body("abandoned", false));
+    check(read(feed, "\"phase\":\"queued\"").find("\"phase\":\"queued\"") != std::string::npos,
+          "Second request did not enter the queue");
+    close_socket(pending.release());
+    check(read(feed, "\"phase\":\"cancelled\"").find("\"phase\":\"cancelled\"") != std::string::npos,
+          "Disconnected request stayed queued behind a busy slot");
     fixture.release("private-test-content");
     check(read(a).find("\"text\":\"xyz\"") != std::string::npos, "Observer disturbed output");
     const auto done = read(feed, "\"phase\":\"completed\"");

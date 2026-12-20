@@ -73,11 +73,18 @@ public:
 
     bool try_push(Job job) {
         std::lock_guard lock(mutex_);
-        std::erase_if(pending_, [](const Job& pending) { return cancelled(pending); });
+        discard_cancelled_locked();
         if (pending_.size() >= max_pending_) return false;
         pending_.push_back(std::move(job));
         ready_.notify_one();
         return true;
+    }
+
+    // A busy worker may not call take() for an entire generation. Release
+    // queued request bodies and their reservations as soon as clients leave.
+    void discard_cancelled() {
+        std::lock_guard lock(mutex_);
+        discard_cancelled_locked();
     }
 
     struct IdleHooks {
@@ -203,6 +210,7 @@ public:
 
 private:
     static bool cancelled(const Job& job) { return job.pipe->cancelled.load(std::memory_order_relaxed); }
+    void discard_cancelled_locked() { std::erase_if(pending_, cancelled); }
     std::optional<Job> take(std::stop_token stop, bool wait,
                             std::optional<std::chrono::steady_clock::time_point> deadline = {}) {
         std::unique_lock lock(mutex_);

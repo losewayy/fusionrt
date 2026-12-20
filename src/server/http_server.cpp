@@ -948,8 +948,10 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 } else {
                     auto pipe = std::make_shared<ResponsePipe>();
                     const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
-                    if (queued) pipe->flush(fd, stop);
-                    else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
+                    if (queued) {
+                        pipe->flush(fd, stop);
+                        if (pipe->cancelled.load(std::memory_order_relaxed)) queue.discard_cancelled();
+                    } else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
                 }
             } else error(write, "404 Not Found", "Unknown route", protocol);
         } catch (const http::PayloadTooLarge& e) {
