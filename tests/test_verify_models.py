@@ -7,8 +7,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
-from scripts.verify_models import check_shard_parity, compare_logits, run_fusionrt_eval_logits, validate_eval_result
+from scripts.verify_models import (
+    build_qwen3_moe, check_shard_parity, compare_logits, run_fusionrt_eval_logits,
+    run_hf_reference, validate_eval_result,
+)
 
 
 class VerifyModelsTest(unittest.TestCase):
@@ -17,6 +21,35 @@ class VerifyModelsTest(unittest.TestCase):
         self.meta = dict(mode="both", backend="cuda", tokens=[1, 0], step_rows=2,
                          vocab_size=2, step_argmax=[1, 1], graph=True, kv_dtype="NVFP4",
                          prefill_vs_step_cos=1.0, kv_reuse_cos=1.0)
+
+    def test_tiny_moe_reference_runs_in_double(self):
+        built = build_qwen3_moe()
+        model = built["model"]
+        original = model.config._experts_implementation
+        observed = []
+        with model.register_forward_hook(lambda m, args, out: observed.append(out.logits.dtype)):
+            logits = run_hf_reference(model, built["tokens"], use_fp64=True)
+        self.assertEqual(observed, [torch.float64])
+        self.assertEqual(logits.dtype, np.float32)
+        self.assertEqual(model.dtype, torch.float32)
+        self.assertEqual(model.config._experts_implementation, original)
+
+    def test_fp64_errors_are_not_retried_in_float(self):
+        model = build_qwen3_moe()["model"]
+        original = model.config._experts_implementation
+        with patch.object(model, "forward", side_effect=RuntimeError("reference failed")) as forward:
+            with self.assertRaisesRegex(RuntimeError, "reference failed"):
+                run_hf_reference(model, [1], use_fp64=True)
+            forward.assert_called_once()
+        self.assertEqual(model.dtype, torch.float32)
+        self.assertEqual(model.config._experts_implementation, original)
+
+    def test_fp64_reference_rejects_downcast_output(self):
+        model = build_qwen3_moe()["model"]
+        with patch.object(model, "forward") as forward:
+            forward.return_value.logits = torch.zeros(1, 1, 2, dtype=torch.float32)
+            with self.assertRaisesRegex(ValueError, "FP64 reference logits"):
+                run_hf_reference(model, [1], use_fp64=True)
 
     def test_shard_parity(self):
         a = dict(self.meta, output="single.bin")

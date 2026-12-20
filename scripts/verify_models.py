@@ -548,18 +548,25 @@ def run_hf_reference(model: torch.nn.Module, token_ids: list[int], use_fp64: boo
     _patch_triton_cpu_fallbacks(model)
     inp = torch.tensor([token_ids], dtype=torch.long)
     if use_fp64:
+        # HF grouped_mm does not accept double inputs. Keep the original model
+        # settings for the subsequent weight export and quantized reference.
+        config = model.config
+        experts = config._experts_implementation
+        dtype = model.dtype
         try:
-            ref_model = model.to(dtype=torch.float64)
+            config._experts_implementation = "eager"
+            model.to(dtype=torch.float64)
             with torch.no_grad():
-                out = ref_model(input_ids=inp, use_cache=False)
-                logits = out.logits[0].to(torch.float32).cpu().numpy()
-            model.to(dtype=torch.float32)
-            return logits
-        except Exception:
-            model.to(dtype=torch.float32)
-    with torch.no_grad():
-        out = model(input_ids=inp, use_cache=False)
-        return out.logits[0].to(torch.float32).cpu().numpy()
+                out = model(input_ids=inp, use_cache=False)
+            if out.logits.dtype != torch.float64:
+                raise ValueError(f"Expected FP64 reference logits, got {out.logits.dtype}")
+        finally:
+            config._experts_implementation = experts
+            model.to(dtype=dtype)
+    else:
+        with torch.no_grad():
+            out = model(input_ids=inp, use_cache=False)
+    return out.logits[0].to(torch.float32).cpu().numpy()
 
 
 def apply_quant_roundtrip_to_model(model: torch.nn.Module, weight_dtype: str) -> torch.nn.Module:
@@ -2294,7 +2301,7 @@ def main() -> int:
             tokens: list[int] = built["tokens"]
             wdt: str = built.get("weight_dtype", spec.weight_dtype)
 
-            # Reference logits: exact FP64 (for tiny) or FP32 + dequantized-weight reference (for quantized)
+            # Tiny models require FP64 logits. Quantized cases also use a dequantized-weight reference.
             try:
                 ref_fp = run_hf_reference(model, tokens, use_fp64=(spec.scale == "tiny"))
                 ref_dq = None
