@@ -107,12 +107,12 @@ Use `--chat-template jinja` to run the embedded template explicitly. Auto select
 
 ## How to Re-Run Verification
 
-### 1. Automated Tiny + Real-Dim + Real-Layout Differential Suite (171 Cases across 32 Architectures)
+### 1. Automated Tiny + Real-Dim + Real-Layout Differential Suite
 
 Generates deterministic temporary GGUF and Safetensors models from official Hugging Face `transformers` configs (including 6 real-checkpoint wire layouts: MXFP4 `*_blocks`/`*_scales`, DeepSeek-V4 native `F8_E4M3`/`I8`+`F8_E8M0`, MiMo-V2-Flash TP-sharded FP8, Llama-4 `language_model.model.*`, Kimi-Linear flat KDA + separate `q/k/v_conv1d`, and ERNIE-4.5 `mlp.moe_statics`), compares FusionRT (`eval-logits`) against HF FP64/FP32 reference logits, separates quantization error (`q_kl`) from engine error (`kl` against dequantized weights), and cleans up temporary files automatically:
 
 ```powershell
-python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
+python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe --json-out build/verify-models.json
 ```
 
 The Safetensors cases `qwen2_window`, `qwen3_window` and `qwen2_moe_window` test compact configurations with sliding attention enabled and no explicit layer schedule. Dense Qwen2 and Qwen3 use sliding attention starting at the zero-based layer `max_window_layers`. Qwen2-MoE uses it on even-numbered layers below that boundary. An explicit `layer_types` list takes precedence.
@@ -121,13 +121,33 @@ The suite checks step logits against the reference using cosine similarity and K
 
 The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. To check the verifier itself with the same Python dependencies and no GPU, run `python -m unittest discover -s tests -p test_verify_models.py` from the repository root.
 
-The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. The full suite currently includes 133 tiny, 17 real-dimension and 12 real-layout runs.
+The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection or an explicitly requested case with no matching runs exits with code 2. Each named case runs once per selected format and backend configuration. For example, each of the three window cases runs on CUDA eager, CUDA Graph and Vulkan with Safetensors, adding nine runs.
+
+| Scale | Named cases | Runs |
+|---|---:|---:|
+| `tiny` | 35 | 142 |
+| `realdim` | 5 | 17 |
+| `real_layout` | 6 | 12 |
+| **All** | **46** | **171** |
+
+After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 
 ```powershell
-# Only real HF checkpoint wire-layout checks (6 real layouts / 12 cases)
+$results = Get-Content -Raw build/verify-models.json | ConvertFrom-Json
+$results | Group-Object scale | Select-Object Name, @{Name='Cases'; Expression={
+    ($_.Group.case | Sort-Object -Unique).Count
+}}, Count | Format-Table
+$results | Where-Object {
+    $hits, $total = $_.eng_top1 -split '/'
+    $hits -ne $total
+} | Select-Object case, fmt, backend, kv_dtype, eng_top1
+```
+
+```powershell
+# Only real HF checkpoint wire-layout checks (6 real layouts / 12 runs)
 python scripts/verify_models.py --scale real_layout --exe build/next/wg/fusionrt.exe
 
-# Only tiny full-architecture checks (32 architectures)
+# Only tiny models, including RoPE and sliding attention variants
 python scripts/verify_models.py --scale tiny --exe build/next/wg/fusionrt.exe
 
 # Only real-dimension few-layer checks (head_dim=128, H=1024, Q8_0/Q4_0/BF16/F16/MoE offload/quant KV)
