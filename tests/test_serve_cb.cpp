@@ -62,6 +62,7 @@ public:
             return GenerationStep([this, turn, &stats, limit, script] {
                 using P = GenerationProgress;
                 if (turn->opts.cancel->load()) return P::done;
+                if (fault_injected_) record("step-after-fault");
                 const auto batched = std::exchange(turn->batch_token, {});
                 if (!turn->admitted) {
                     if (script.needs_idle && active_ != 0) return P::waiting;
@@ -81,8 +82,10 @@ public:
                         return P::more;
                     }
                 }
-                if (turn->pos == 1 && turn->name == "GPU-FAULT")
+                if (turn->pos == 1 && turn->name == "GPU-FAULT") {
+                    fault_injected_ = true;
                     throw std::runtime_error("CUDA error: an illegal memory access was encountered");
+                }
                 if (turn->pos >= turn->tokens.size() || stats.generated_tokens >= limit) return P::done;
                 int32_t token = turn->tokens[turn->pos++];
                 if (batched) {
@@ -106,6 +109,7 @@ public:
             });
         };
         if (fused) backend_.decode_round = [this](std::span<GenerationBatchItem* const> items) {
+            if (fault_injected_) record("fuse-after-fault");
             check(items.size() >= 2 && items.size() <= kMaxFusedDecodeRows, "Invalid fused row count");
             for (auto* item : items) {
                 auto& row = *static_cast<Turn*>(item);
@@ -205,6 +209,7 @@ private:
     BpeTokenizer tokenizer_;
     HybridModelConfig cfg_;
     ServeBackend backend_{};
+    bool fault_injected_ = false;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::vector<std::string> events_;
@@ -365,6 +370,33 @@ void test_stream_device_fault() {
         fixture.absent("prepare:pending");
         fixture.finish(1);
     }
+}
+
+void test_active_device_fault() {
+    Fixture fixture(3, {{"PEER-JSON", {"abc", true}}, {"PEER-SSE", {"xyz", true}},
+                        {"GPU-FAULT", {"xy", true}}}, false, true);
+    auto json = fixture.send_request(text_route, text_body("PEER-JSON", false));
+    fixture.await("start:PEER-JSON");
+    auto stream = fixture.send_request("/v1/responses",
+        R"({"input":"PEER-SSE","stream":true,"max_output_tokens":16})");
+    fixture.await("fuse:PEER-SSE");
+    auto fault = fixture.send_request(text_route, text_body("GPU-FAULT", false));
+    fixture.await("start:GPU-FAULT");
+    fixture.release("GPU-FAULT");
+    check(read(fault).find("illegal memory access") != std::string::npos, "Missing originating fault");
+    fixture.release("PEER-JSON");
+    fixture.release("PEER-SSE");
+    const auto body = read(json);
+    const auto events = read(stream);
+    check(body.starts_with("HTTP/1.1 503"), "Active peer continued after fatal GPU fault: " + body);
+    check(events.starts_with("HTTP/1.1 200") && events.rfind("HTTP/1.1") == 0 &&
+          events.find("event: error") != std::string::npos && events.find("restart required") != std::string::npos &&
+          events.find("response.completed") == std::string::npos, "Active stream reported success: " + events);
+    fixture.absent("fuse-after-fault");
+    fixture.absent("step-after-fault");
+    fixture.await("retire:PEER-SSE");
+    fixture.await("retire:PEER-JSON");
+    fixture.finish(3);
 }
 
 void test_single_tool_request() {
@@ -977,6 +1009,7 @@ int main() {
         [[maybe_unused]] SocketRuntime sockets;
         test_telemetry();
         test_stream_device_fault();
+        test_active_device_fault();
         test_stall_watchdog();
         test_single_tool_request();
         test_required_tool_stop();

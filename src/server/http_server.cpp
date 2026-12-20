@@ -271,11 +271,17 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     return data;
 }
 
+struct LatchedDeviceFault : std::runtime_error {
+    static constexpr auto message = "Backend latched a fatal GPU error; restart required";
+    LatchedDeviceFault() : std::runtime_error(message) {}
+};
+
 template<class Emit>
 InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
                        const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
                        int limit, Emit emit, const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
-                       const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
+                       const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
+                       const std::atomic_bool& faulted, Completion& completion,
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
                        const agent::ToolParser* parser = nullptr, std::function<bool()> on_keepalive = {},
@@ -364,8 +370,11 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     };
     if (backend.begin) {
         auto step = backend.begin(prompt, limit, completion.stats, std::move(opts));
-        for (auto progress = step(); progress != GenerationProgress::done; progress = step())
+        for (auto progress = step(); progress != GenerationProgress::done; progress = step()) {
             co_yield InferenceYield{progress, backend.decode_round ? step.ready_batch_item() : nullptr};
+            // Another slot may have faulted while this turn was suspended.
+            if (faulted.load(std::memory_order_acquire)) throw LatchedDeviceFault();
+        }
     } else backend.generate(prompt, limit, completion.stats, opts);
     const auto& stats = completion.stats;
     turn.result(stats, completion.reasoning_tokens);
@@ -405,7 +414,8 @@ struct ReportedStreamError : std::runtime_error {
 InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
               int context, Telemetry::Turn& turn, std::span<const InputEmbedding> embeds,
-              const ServeSpeculation& speculation, const std::atomic_bool& cancelled, StallWatchdog* watchdog = nullptr) {
+              const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
+              const std::atomic_bool& faulted, StallWatchdog* watchdog = nullptr) {
     const int64_t created = std::time(nullptr);
     const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(turn.id());
     auto response = [&](JsonObject choice) {
@@ -428,7 +438,7 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     };
     Completion completion;
     try {
-        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion, turn,
+        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, faulted, completion, turn,
                              {}, 0, false, -1, {}, {}, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
     } catch (const std::exception& e) {
@@ -465,7 +475,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
                     int system_prefix_tokens, int context, Telemetry::Turn& turn, const JsonConstraint* constraint,
                     std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
-                    StallWatchdog* watchdog = nullptr, JsonObject sampling_info = {}) {
+                    const std::atomic_bool& faulted, StallWatchdog* watchdog = nullptr, JsonObject sampling_info = {}) {
     const int64_t created = std::time(nullptr);
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
                          protocol == agent::Protocol::responses ? "resp_" : "msg_";
@@ -510,7 +520,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 if (constraint && !rendered.open_thought) response.text(text);
                 else parser.push(text);
                 return response.connected();
-            }, constraint, embeds, speculation, cancelled, completion, turn, [&](int input_tokens, int cached_tokens) {
+            }, constraint, embeds, speculation, cancelled, faulted, completion, turn, [&](int input_tokens, int cached_tokens) {
                 if (protocol == agent::Protocol::messages) response.start(input_tokens, cached_tokens);
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
@@ -538,7 +548,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 [&](const std::string& text) {
                     parser.push(text);
                     return response.connected();
-                }, nullptr, embeds, speculation, cancelled, retry_comp, turn, {},
+                }, nullptr, embeds, speculation, cancelled, faulted, retry_comp, turn, {},
                 system_prefix_tokens, false, rendered.think_close_id,
                 &parser, sse_keepalive, watchdog);
             for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
@@ -758,7 +768,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
                                        system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec,
-                                       cancelled, &watchdog, sampling_json);
+                                       cancelled, fatal_gpu_fault, &watchdog, sampling_json);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
@@ -786,7 +796,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             parsed = JsonValue{};
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
-                                 turn, prompt.inputs_embeds, active_spec, cancelled, &watchdog);
+                                 turn, prompt.inputs_embeds, active_spec, cancelled, fatal_gpu_fault, &watchdog);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
     };
@@ -800,7 +810,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     };
     auto reject_faulted = [&](const Write& write, std::optional<agent::Protocol> protocol) {
         if (!fatal_gpu_fault.load(std::memory_order_acquire)) return false;
-        error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);
+        error(write, "503 Service Unavailable", LatchedDeviceFault::message, protocol);
         return true;
     };
     auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
@@ -827,6 +837,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             co_return;
         } catch (const ReportedStreamError& e) {
             latch_device_fault(e);
+        } catch (const LatchedDeviceFault& e) {
+            error(enqueue, "503 Service Unavailable", e.what(), protocol);
         } catch (const PromptContextError& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
         } catch (const std::invalid_argument& e) {
@@ -887,7 +899,12 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             ready.set_exception(std::current_exception());
             return;
         }
-        queue.run(stop, static_cast<size_t>(backend.slots), refresh_health_safely, backend.decode_round, idle_hooks);
+        // The queue dispatches fused rows before resuming their individual turns.
+        DecodeRound decode;
+        if (backend.decode_round) decode = [&](auto rows) {
+            if (!fatal_gpu_fault.load(std::memory_order_acquire)) backend.decode_round(rows);
+        };
+        queue.run(stop, static_cast<size_t>(backend.slots), refresh_health_safely, decode, idle_hooks);
     });
     startup.get();
 

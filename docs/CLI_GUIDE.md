@@ -167,7 +167,7 @@ fusionrt serve --model ./model.gguf --lazy --idle-sleep 60 --idle-unload 300
 |---|---|
 | HTTP 200，`unloaded` 或 `sleeping` | 可直接提交推理请求。若使用 `--lazy`，一直轮询等待 `ready` 无法触发首次加载。 |
 | HTTP 200，`ready` | 可提交请求。即使 `warmup_state=warming`，服务也可以在后台预热锁页缓存期间推理。 |
-| HTTP 503，`fatal_gpu_error` | 停止向该进程发送推理请求，记录 `fatal_error` 并重启服务。新请求和仍在队列中等待执行的推理请求都会收到 503。 |
+| HTTP 503，`fatal_gpu_error` | 停止向该进程发送推理请求，记录 `fatal_error` 并重启服务。触发故障的请求保留原始错误。新请求、排队请求和其他正在生成的非流式请求返回 503。其他已开始的流通过 SSE 报错。 |
 
 推理请求也可能因队列已满收到 503。此时先查 `/health` 确认原因。若 `stalled=true`，可用 `stall_phase`、`stall_detail` 和 `stall_seconds` 定位停滞阶段。停滞告警本身不会终止生成，也不会单独使健康检查返回 503。
 
