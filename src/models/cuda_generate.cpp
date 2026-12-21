@@ -322,7 +322,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         if (progress.enabled() && !reuse) progress.start(0);
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace,
                                                    options.cancel, options.prefix_anchor_tokens, embeds, images,
-                                                   speculative ? provider : nullptr, progress.enabled())
+                                                   speculative ? provider : nullptr, progress.enabled(), options.internal_continuation)
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel,
                                              !provider, 0, 0, speculative ? provider : nullptr, progress.enabled());

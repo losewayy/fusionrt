@@ -1205,7 +1205,8 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
                                                OpTrace* op_trace, const std::atomic_bool* cancel,
                                                int prefix_anchor_tokens, std::span<const InputEmbedding> embeds,
-                                               std::span<const CudaPrefixImage> images, DraftProvider* draft, CudaPrefillProgress* progress) {
+                                               std::span<const CudaPrefixImage> images, DraftProvider* draft,
+                                               CudaPrefillProgress* progress, bool internal_continuation) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
@@ -1248,7 +1249,10 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                 qwen4_prefill::enabled() && embeds.empty() && fused && length - prefix >= 2 &&
                 qwen4_prefill::aligned_checkpoint(length) &&
                 (prefix == 0 || sessions_.is_canonical_prompt_checkpoint(prefix));
-            save_prefix_checkpoint(ctx, length, &work_.logits, false, canonical);
+            // A retry may contain noncanonical sampled IDs. Keep the external
+            // prompt available if the client re-encodes the answer differently.
+            if (internal_continuation) save_decode_checkpoint(ctx, length, &work_.logits);
+            else save_prefix_checkpoint(ctx, length, &work_.logits, false, canonical);
         }
         sessions_.retain_tokens(prompt, fused, images);
         if (prefilled_tokens) *prefilled_tokens = length - prefix;

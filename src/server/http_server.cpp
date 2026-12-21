@@ -340,6 +340,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.think_close_id = think_close_id;
     opts.open_thought = open_thought;
     opts.prefix_anchor_tokens = prefix_anchor_tokens;
+    opts.internal_continuation = continuation;
     opts.spec_tokenizer = &tokenizer;
     if (!continuation) turn.prefill(static_cast<int>(prompt.size()));
     if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(prompt.size()));

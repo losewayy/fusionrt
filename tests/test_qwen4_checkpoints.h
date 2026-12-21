@@ -272,6 +272,13 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     continuation.prefix_anchor_tokens = anchor;
     const auto reply = limited.generate_cuda(ctx, history, 5, true, false, nullptr, false, 0, -1, continuation);
     if (reply.size() != history.size() + 5) throw std::runtime_error("Missing checkpoint test continuation");
+    // A server-side retry closes a thought and generates again before the client
+    // sends the next turn. Its reconstructed history may differ inside that thought.
+    std::vector<int32_t> retry(reply.begin(), reply.begin() + 15);
+    retry.push_back((reply[15] + 1) % vocab);
+    continuation.internal_continuation = true;
+    const auto resumed = limited.generate_cuda(ctx, retry, 2, true, false, nullptr, false, 0, -1, continuation);
+    if (resumed.size() != retry.size() + 2) throw std::runtime_error("Missing retry continuation");
     history.resize(16, 9);
     history[12] = (reply[12] + 1) % vocab;
     request(12);

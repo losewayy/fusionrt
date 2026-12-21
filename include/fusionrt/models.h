@@ -70,6 +70,8 @@ struct GenerationOptions {
     // New prompt rows only. Layer-major execution can report equivalent
     // rows in the unfinished chunk separately from fully committed rows.
     std::function<void(int cached, int completed, double partial)> on_prefill_progress;
+    // The prompt includes generated output inside the same external request.
+    bool internal_continuation = false;
 };
 
 // Cooperative inference: one prefill chunk or one decode step per call.

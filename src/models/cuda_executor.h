@@ -46,7 +46,8 @@ public:
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,
                                       LayerTrace*, OpTrace*, const std::atomic_bool* cancel,
                                       int prefix_anchor_tokens = 0, std::span<const InputEmbedding> = {},
-                                      std::span<const CudaPrefixImage> = {}, DraftProvider* draft = nullptr, CudaPrefillProgress* progress = nullptr);
+                                      std::span<const CudaPrefixImage> = {}, DraftProvider* draft = nullptr,
+                                      CudaPrefillProgress* progress = nullptr, bool internal_continuation = false);
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false,
                                 bool canonical_prompt = false);

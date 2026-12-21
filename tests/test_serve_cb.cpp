@@ -834,6 +834,8 @@ void test_thinking_and_prefix_anchor() {
     }
 
     check(captured.size() == 8, "Expected 4 baseline calls, 2 reasoning retry calls and 2 text completions");
+    for (size_t i = 0; i < captured.size(); ++i)
+        check(captured[i].internal_continuation == (i == 5), "Only the reasoning retry is an internal continuation");
     const auto text_json = JsonValue::parse(plain.substr(plain.find("\r\n\r\n") + 4)).as_object();
     const auto& text_usage = text_json.at("usage").as_object();
     check(text_usage.at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 12,
