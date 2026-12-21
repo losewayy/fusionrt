@@ -227,7 +227,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
                 nullptr, capture && capture->enabled, false,
                 verify_graph_pos ? position : nullptr,
-                verify_graph_pos ? (position + rows) : nullptr,
+                verify_graph_pos ? (position + 1) : nullptr,
                 capture && (capture->sam_target || draft) ? capture->kv_end : 0,
                 nullptr, capture ? capture->rope_offset : 0, observation ? &*observation : nullptr);
         } else {

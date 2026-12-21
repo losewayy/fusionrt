@@ -21,6 +21,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../cuda/matmul/moe_device_dispatch.cuh"
+#include "../cuda/matmul/fp8_moe_tile.cuh"
 #include "../cuda/matmul/moe_router_fast.cuh"
 #include "../cuda/matmul/nvfp4_verify_tc.cuh"
 #ifdef FUSIONRT_NVFP4_SM120
@@ -1504,7 +1505,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 elastic_ring_parity = tile->window;
                 elastic_ring_prepared = true;
             } else {
-                if (shared_prefill && shared_prefill->hybrid_cpu_share() && !tile && !observed && !timing && !ranked) {
+                if (shared_prefill && shared_prefill->hybrid_cpu_share(pool) && !tile && !observed && !timing && !ranked) {
                     hybrid_prefill_active = true;
                     hybrid_layer_idx = static_cast<size_t>(std::max(0, pool_layer_index));
                     const bool measure_layer = (hybrid_layer_idx < 4) || ((hybrid_layer_idx & 3u) == 0);
@@ -1537,7 +1538,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                         }
                     }
                     std::sort(cold_routed.begin(), cold_routed.end());
-                    const double share = shared_prefill->next_hybrid_share(hybrid_layer_idx);
+                    const double share = shared_prefill->next_hybrid_share(pool, hybrid_layer_idx);
                     const int avg_rows = std::max(1, (M * K + E - 1) / std::max(1, E));
                     const int max_cpu_rows = std::max(8, 2 * avg_rows);
                     const int target_cpu = share > 0.0
@@ -1604,6 +1605,15 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 return;
             }
 #endif
+            if (!expert_opts.active() && use_fused && M >= 2 && M <= 8 &&
+                cuda_ops::try_fp8_moe_tile_decode(
+                    x_norm.ptr<float>(), indices, gate.ptr(), gate.dtype,
+                    up.data ? up.ptr() : nullptr, up.dtype, down.ptr(), down.dtype,
+                    topk_w.ptr<float>(), out.ptr<float>(), H, I, K, E,
+                    count, first, geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(),
+                    hot_map, M, arena, stream)) {
+                return;
+            }
             auto batch_scratch = arena.scoped_rewind();
             const auto row_bytes = static_cast<size_t>(K) * I * sizeof(float);
             const auto q8_bytes = ctx.cpu_moe_q8() && !expert_opts.active()
@@ -1759,7 +1769,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         if (hybrid_layer_t0 != Clock::time_point{}) {
             FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
             const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - hybrid_layer_t0).count();
-            shared_prefill->observe_hybrid_layer(hybrid_layer_idx, hybrid_cpu_experts, hybrid_gpu_experts,
+            shared_prefill->observe_hybrid_layer(pool, hybrid_layer_idx, hybrid_cpu_experts, hybrid_gpu_experts,
                                                  hybrid_cpu_ms, total_ms);
         }
     }

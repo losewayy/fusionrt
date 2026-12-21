@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -314,25 +315,65 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(entry.device_locations, loc,
             static_cast<size_t>(pool.E) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_.get()));
     }
+    pool_hybrid_.clear();
     const char* share_env = std::getenv("FUSIONRT_PREFILL_CPU_SHARE");
     const bool share_disabled = share_env && share_env[0] == '0';
     if (allow_hybrid_share && !share_disabled && tokens > 0 && tokens <= 2048 && layers_.size() >= 6) {
-        const auto& l0 = *layers_.front().weights;
-        const bool all_cpu_ready = std::ranges::all_of(layers_, [](const Layer& e) {
-            const auto& w = *e.weights;
-            return !w.cpu_down_w.bytes().empty() || (w.expert_store && w.expert_store->has_encoded_planes());
-        });
-        const int avg_rows = std::max(1, (tokens * l0.cfg.top_k + l0.cfg.num_experts - 1) /
-                                         std::max(1, l0.cfg.num_experts));
-        const bool native_fp4 = (l0.gpu_gate_up_w.dtype == DType::NVFP4);
-        const double init_share = select_moe_prefill_cpu_share(ctx_.cost_hardware(), native_fp4, avg_rows);
-        if (all_cpu_ready && init_share >= 0.20) {
-            hybrid_cpu_share_ = true;
-            hybrid_share_ = std::clamp(init_share, 0.15, 0.70);
+        const auto& hw = ctx_.cost_hardware();
+        for (const auto& entry : layers_) {
+            const auto* w = entry.weights;
+            if (!w || !w->global_pool) continue;
+            const auto* pool = w->global_pool.get();
+            if (find_pool_hybrid(pool)) continue;
+
+            bool pool_cpu_ready = true;
+            size_t pool_layers = 0;
+            for (const auto& le : layers_) {
+                if (!le.weights || le.weights->global_pool.get() != pool) continue;
+                ++pool_layers;
+                const auto& lw = *le.weights;
+                if (lw.cpu_down_w.bytes().empty() &&
+                    !(lw.expert_store && lw.expert_store->has_encoded_planes())) {
+                    pool_cpu_ready = false;
+                    break;
+                }
+            }
+            if (!pool_cpu_ready || pool_layers == 0) continue;
+
+            double total_bytes = 0.0;
+            double total_elems = 0.0;
+            auto add_plane = [&](const Tensor& t) {
+                if (!t.data || t.ndim < 1) return;
+                const double elems = static_cast<double>(t.numel());
+                if (elems <= 0.0) return;
+                total_elems += elems;
+                total_bytes += static_cast<double>(t.nbytes());
+            };
+            add_plane(w->gpu_gate_up_w);
+            add_plane(w->gpu_up_w);
+            add_plane(w->gpu_down_w);
+            const DType dt = w->gpu_gate_up_w.dtype;
+            const double bytes_per_weight = total_elems > 0.0
+                ? total_bytes / total_elems
+                : (static_cast<double>(dtype_type_size(dt)) /
+                   std::max<size_t>(1, dtype_block_size(dt)));
+            const double gpu_tc_tflops = dtype_is_fp8(dt)
+                ? hw.fp16_tc_tflops
+                : (hw.int8_tc_tflops > 0.0 ? hw.int8_tc_tflops : hw.fp16_tc_tflops);
+            const int avg_rows = std::max(1, (tokens * w->cfg.top_k + w->cfg.num_experts - 1) /
+                                             std::max(1, w->cfg.num_experts));
+            const double init_share = select_moe_prefill_cpu_share(hw, bytes_per_weight, gpu_tc_tflops, avg_rows);
+            if (init_share >= 0.20) {
+                PoolHybridState state;
+                state.pool = pool;
+                state.enabled = true;
+                state.share = std::clamp(init_share, 0.15, 0.70);
+                pool_hybrid_.push_back(state);
+            }
         }
     }
     upload_job_.store(0, std::memory_order_release);
-    if (hybrid_cpu_share_) {
+    if (hybrid_cpu_share()) {
         reserved_ = 0;
         prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
     } else {
@@ -351,7 +392,9 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
     std::clog << "MoE readonly prefill: shared double window layers=" << layers_.size()
               << " borrowed_slots=" << borrowed_slots
               << " borrowed_bytes=" << borrowed_bytes;
-    if (hybrid_cpu_share_) std::clog << " hybrid_cpu_share=" << hybrid_share_;
+    for (const auto& s : pool_hybrid_) {
+        if (s.enabled) std::clog << " hybrid_cpu_share=" << s.share;
+    }
     if (donors_.size() > 1) std::clog << " donor_pools=" << donors_.size();
     std::clog << '\n';
 }
@@ -371,7 +414,7 @@ void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& lay
 }
 
 void CudaSharedExpertPrefill::begin_chunk(bool has_next) {
-    if (hybrid_cpu_share_) return;
+    if (hybrid_cpu_share()) return;
     {
         std::lock_guard lock(mutex_);
         reserved_ = consumed_ + layers_.size() * (has_next ? 2 : 1);
@@ -384,34 +427,83 @@ std::span<const int32_t> CudaSharedExpertPrefill::host_locations(const CudaSpars
     return {entry.host_locations, static_cast<size_t>(layer.global_pool->E)};
 }
 
-double CudaSharedExpertPrefill::next_hybrid_share(size_t layer_index) const {
-    if (!hybrid_cpu_share_ || hybrid_share_ <= 0.0) return 0.0;
-    // Self-verifying A/B gate on the first two layer pairs: layers 0 and 2 run
-    // GPU-only (still skipping unrouted experts), layers 1 and 3 run hybrid.
-    if (layer_index == 0 || layer_index == 2) return 0.0;
-    return hybrid_share_;
+CudaSharedExpertPrefill::PoolHybridState* CudaSharedExpertPrefill::find_pool_hybrid(
+    const CudaMoePool* pool) noexcept {
+    if (!pool) return nullptr;
+    for (auto& s : pool_hybrid_) {
+        if (s.pool == pool) return &s;
+    }
+    return nullptr;
 }
 
-void CudaSharedExpertPrefill::observe_hybrid_layer(size_t layer_index, int cpu_experts, int gpu_experts,
-                                                   double cpu_ms, double total_ms) {
-    if (!hybrid_cpu_share_ || !(total_ms > 0.0) || !std::isfinite(total_ms)) return;
-    if (layer_index == 0 || layer_index == 2) {
-        ab_gpu_ms_ += total_ms;
-    } else if (layer_index == 1 || layer_index == 3) {
-        ab_hyb_ms_ += total_ms;
-        if (layer_index == 3 && ab_gpu_ms_ > 0.0 && ab_hyb_ms_ >= ab_gpu_ms_ * 0.98) {
-            hybrid_share_ = 0.0;
-            return;
+const CudaSharedExpertPrefill::PoolHybridState* CudaSharedExpertPrefill::find_pool_hybrid(
+    const CudaMoePool* pool) const noexcept {
+    if (!pool) return nullptr;
+    for (const auto& s : pool_hybrid_) {
+        if (s.pool == pool) return &s;
+    }
+    return nullptr;
+}
+
+bool CudaSharedExpertPrefill::hybrid_cpu_share() const noexcept {
+    return std::ranges::any_of(pool_hybrid_, [](const PoolHybridState& s) { return s.enabled; });
+}
+
+bool CudaSharedExpertPrefill::hybrid_cpu_share(const CudaMoePool* pool) const noexcept {
+    const auto* state = find_pool_hybrid(pool);
+    return state && state->enabled;
+}
+
+double CudaSharedExpertPrefill::next_hybrid_share(const CudaMoePool* pool,
+                                                  size_t pool_layer_index) const noexcept {
+    const auto* state = find_pool_hybrid(pool);
+    if (!state || !state->enabled || state->share <= 0.0) return 0.0;
+    // Self-verifying A/B gate on the first two layer pairs within this pool:
+    // pool layers 0 and 2 run GPU-only (still skipping unrouted experts),
+    // pool layers 1 and 3 run hybrid.
+    if (!state->ab_decided && (pool_layer_index == 0 || pool_layer_index == 2)) return 0.0;
+    return state->share;
+}
+
+void CudaSharedExpertPrefill::observe_hybrid_layer(const CudaMoePool* pool,
+                                                   size_t pool_layer_index,
+                                                   int cpu_experts, int gpu_experts,
+                                                   double cpu_ms, double total_ms) noexcept {
+    auto* state = find_pool_hybrid(pool);
+    if (!state || !state->enabled || !(total_ms > 0.0) || !std::isfinite(total_ms)) return;
+    if (!state->ab_decided) {
+        if (pool_layer_index == 0 || pool_layer_index == 2) {
+            state->ab_gpu_ms += total_ms;
+            ++state->ab_gpu_count;
+        } else if (pool_layer_index == 1 || pool_layer_index == 3) {
+            state->ab_hyb_ms += total_ms;
+            ++state->ab_hyb_count;
+            if (pool_layer_index == 3) {
+                if (state->ab_gpu_count > 0 && state->ab_hyb_count > 0 &&
+                    state->ab_gpu_ms > 0.0 &&
+                    (state->ab_hyb_ms / state->ab_hyb_count) >=
+                        (state->ab_gpu_ms / state->ab_gpu_count) * 0.98) {
+                    state->share = 0.0;
+                    state->ab_decided = true;
+                    state->enabled = false;
+                    return;
+                }
+                state->ab_decided = true;
+            }
         }
     }
-    if (cpu_experts > 0 && gpu_experts > 0 && cpu_ms > 0.0) {
+    if (cpu_experts > 0 && gpu_experts > 0 && cpu_ms > 0.0 && std::isfinite(cpu_ms)) {
         const double c = cpu_ms / static_cast<double>(cpu_experts);
         const double g = total_ms / static_cast<double>(gpu_experts);
         constexpr double kAlpha = 0.25;
-        ema_cpu_ms_per_exp_ = ema_cpu_ms_per_exp_ > 0.0 ? std::lerp(ema_cpu_ms_per_exp_, c, kAlpha) : c;
-        ema_gpu_ms_per_exp_ = ema_gpu_ms_per_exp_ > 0.0 ? std::lerp(ema_gpu_ms_per_exp_, g, kAlpha) : g;
-        if (ema_cpu_ms_per_exp_ + ema_gpu_ms_per_exp_ > 0.0) {
-            hybrid_share_ = std::clamp(ema_gpu_ms_per_exp_ / (ema_cpu_ms_per_exp_ + ema_gpu_ms_per_exp_), 0.10, 0.75);
+        state->ema_cpu_ms_per_exp = state->ema_cpu_ms_per_exp > 0.0
+            ? std::lerp(state->ema_cpu_ms_per_exp, c, kAlpha) : c;
+        state->ema_gpu_ms_per_exp = state->ema_gpu_ms_per_exp > 0.0
+            ? std::lerp(state->ema_gpu_ms_per_exp, g, kAlpha) : g;
+        if (state->ema_cpu_ms_per_exp + state->ema_gpu_ms_per_exp > 0.0) {
+            state->share = std::clamp(
+                state->ema_gpu_ms_per_exp / (state->ema_cpu_ms_per_exp + state->ema_gpu_ms_per_exp),
+                0.10, 0.75);
         }
     }
 }

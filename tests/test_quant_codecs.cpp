@@ -7,6 +7,7 @@
 #include "fusionrt/repack.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../src/cuda/matmul/fp8_moe_tile.cuh"
 #include "../src/cuda/matmul/moe_window_mmq.h"
 #include "../src/models/cuda_layer_prefill.h"
 #endif
@@ -522,8 +523,250 @@ static void test_indexed_moe_tiny_activation(CudaContext& ctx) {
     }
 }
 
+static void test_fp8_moe_tile_decode(CudaContext& ctx) {
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+
+    constexpr int E = 6;
+    constexpr int K = 4;
+    const std::array<DType, 3> fmts = {
+        DType::F8_E4M3_SCALED,
+        DType::F8_E4M3,
+        DType::F8_E5M2,
+    };
+
+    for (DType fmt : fmts) {
+        const auto* fit = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+            [fmt](const CodecFixture& fx) { return fx.type == fmt; });
+        if (fit == std::end(codec_fixtures))
+            throw std::runtime_error("Missing FP8 codec fixture");
+
+        // Use non-128-multiple dimensions for E4M3/E5M2 to cover the tail loop.
+        const int H = (fmt == DType::F8_E4M3_SCALED) ? 256 : 160;
+        const int I = (fmt == DType::F8_E4M3_SCALED) ? 128 : 132;
+        const int max_resident = 4;
+
+        const auto gate_split_h = packed_fixture(*fit, {max_resident, I, H});
+        const auto up_split_h = packed_fixture(*fit, {max_resident, I, H});
+        const auto gate_merged_h = packed_fixture(*fit, {max_resident, 2 * I, H});
+        const auto down_h = packed_fixture(*fit, {max_resident, H, I});
+
+        const auto d_gate_split = ctx.upload(gate_split_h, false);
+        const auto d_up_split = ctx.upload(up_split_h, false);
+        const auto d_gate_merged = ctx.upload(gate_merged_h, false);
+        const auto d_down = ctx.upload(down_h, false);
+
+        HostTensor gs_h({E}, DType::F32), us_h({E}, DType::F32);
+        for (int e = 0; e < E; ++e) {
+            gs_h.data<float>()[e] = 0.25f + 0.125f * static_cast<float>(e);
+            us_h.data<float>()[e] = 1.5f - 0.125f * static_cast<float>(e);
+        }
+        const auto d_gs = ctx.upload(gs_h, false);
+        const auto d_us = ctx.upload(us_h, false);
+
+        HostTensor map_h({E}, DType::I32);
+        // Permuted mapping testing eid != slot, raw < first_expert, raw - first_expert >= resident, and -1.
+        const int32_t perm_map[E] = {0, 2, 3, -1, 1, 4};
+        std::copy(std::begin(perm_map), std::end(perm_map), map_h.data<int32_t>());
+        const auto d_map = ctx.upload(map_h, false);
+
+        const auto x_vals = codec_input(8, H);
+        HostTensor x_h({8, H}, DType::F32);
+        std::copy(x_vals.begin(), x_vals.end(), x_h.data<float>());
+        const auto d_x = ctx.upload(x_h, false);
+
+        for (int rows : {2, 4, 8}) {
+            HostTensor ids_h({rows, K}, DType::I32);
+            HostTensor rw_h({rows, K}, DType::F32);
+            for (int r = 0; r < rows; ++r) {
+                for (int k = 0; k < K; ++k) {
+                    int32_t eid = 0;
+                    if (r == 0) {
+                        // Mix of hot, cold, invalid -1, and duplicate hot expert.
+                        constexpr int32_t row0[K] = {1, -1, 3, 1};
+                        eid = row0[k];
+                    } else if (r == 1) {
+                        // All-cold row (raw < first_expert, raw == -1, raw >= first_expert + resident).
+                        constexpr int32_t row1[K] = {0, 3, 5, -1};
+                        eid = row1[k];
+                    } else {
+                        // Repeat hot expert 1 across tokens so rows==8 exceeds 8 hits for one group.
+                        eid = (k == 0 || k == 1) ? 1 : ((k == 2) ? 2 : 4);
+                    }
+                    ids_h.data<int32_t>()[r * K + k] = eid;
+                    rw_h.data<float>()[r * K + k] = 0.125f * static_cast<float>(k + 1 + (r % 3));
+                }
+            }
+            const auto d_ids = ctx.upload(ids_h, false);
+            const auto d_rw = ctx.upload(rw_h, false);
+
+            const auto inter_ref = arena.alloc_tensor({rows, K, I}, DType::F32);
+            const auto out_ref = arena.alloc_tensor({rows, H}, DType::F32);
+            auto out_tile = arena.alloc_tensor({rows, H}, DType::F32);
+
+            for (bool merged : {false, true}) {
+                for (bool geglu : {false, true}) {
+                    for (bool use_scales : {false, true}) {
+                        const void* g_ptr = merged ? d_gate_merged.ptr() : d_gate_split.ptr();
+                        const void* u_ptr = merged ? nullptr : d_up_split.ptr();
+                        const float* gs_ptr = use_scales ? d_gs.ptr<float>() : nullptr;
+                        const float* us_ptr = use_scales ? d_us.ptr<float>() : nullptr;
+                        constexpr int resident = 3;
+                        constexpr int first_expert = 1;
+
+                        cuda_ops::moe_indexed_swiglu_gemv(
+                            d_x.ptr<float>(), d_ids.ptr<int32_t>(),
+                            g_ptr, fmt, u_ptr, fmt, d_down.ptr(), fmt,
+                            d_rw.ptr<float>(), out_ref.ptr<float>(), inter_ref.ptr<float>(),
+                            H, I, K, resident, ctx.stream(), first_expert, geglu,
+                            gs_ptr, us_ptr, d_map.ptr<int32_t>(), rows);
+
+                        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out_tile.ptr(), 0x5a, out_tile.nbytes(), ctx.stream()));
+                        if (!cuda_ops::try_fp8_moe_tile_decode(
+                                d_x.ptr<float>(), d_ids.ptr<int32_t>(),
+                                g_ptr, fmt, u_ptr, fmt, d_down.ptr(), fmt,
+                                d_rw.ptr<float>(), out_tile.ptr<float>(),
+                                H, I, K, E, resident, first_expert, geglu,
+                                gs_ptr, us_ptr, d_map.ptr<int32_t>(), rows,
+                                arena, ctx.stream(), /*accumulate_out=*/false)) {
+                            throw std::runtime_error("try_fp8_moe_tile_decode rejected supported geometry");
+                        }
+
+                        const auto ref_dl = ctx.download(out_ref);
+                        const auto tile_dl = ctx.download(out_tile);
+                        const size_t n = static_cast<size_t>(rows) * H;
+                        const double rel = codec_rel_l2({tile_dl.data<float>(), n}, {ref_dl.data<float>(), n});
+                        if (!(rel < 1e-6)) {
+                            throw std::runtime_error(
+                                std::string(dtype_name(fmt)) + " fp8_moe_tile rel_l2=" + std::to_string(rel));
+                        }
+                        // All-cold row (row 1) must be exact zero.
+                        for (int h = 0; h < H; ++h) {
+                            if (tile_dl.data<float>()[H + h] != 0.0f)
+                                throw std::runtime_error("fp8_moe_tile did not zero all-cold token");
+                        }
+                    }
+                }
+            }
+
+            if (rows == 4) {
+                // Verify accumulate_out = true and unmapped (expert_to_slot == nullptr) path.
+                HostTensor init_h({rows, H}, DType::F32);
+                for (int i = 0; i < rows * H; ++i) init_h.data<float>()[i] = -0.25f + 0.01f * static_cast<float>(i % 17);
+                HostTensor ids_unmapped_h({rows, K}, DType::I32);
+                for (int r = 0; r < rows; ++r) {
+                    for (int k = 0; k < K; ++k) {
+                        // first_expert=1, resident=3 -> eids {1,2,3} hot; {0,4,5} cold.
+                        ids_unmapped_h.data<int32_t>()[r * K + k] = (r == 1) ? 0 : ((r + k) % E);
+                    }
+                }
+                const auto d_ids_un = ctx.upload(ids_unmapped_h, false);
+                ctx.upload_into(init_h, out_tile);
+
+                cuda_ops::moe_indexed_swiglu_gemv(
+                    d_x.ptr<float>(), d_ids_un.ptr<int32_t>(),
+                    d_gate_split.ptr(), fmt, d_up_split.ptr(), fmt, d_down.ptr(), fmt,
+                    d_rw.ptr<float>(), out_ref.ptr<float>(), inter_ref.ptr<float>(),
+                    H, I, K, 3, ctx.stream(), 1, false, nullptr, nullptr, nullptr, rows);
+                if (!cuda_ops::try_fp8_moe_tile_decode(
+                        d_x.ptr<float>(), d_ids_un.ptr<int32_t>(),
+                        d_gate_split.ptr(), fmt, d_up_split.ptr(), fmt, d_down.ptr(), fmt,
+                        d_rw.ptr<float>(), out_tile.ptr<float>(),
+                        H, I, K, E, 3, 1, false, nullptr, nullptr, nullptr, rows,
+                        arena, ctx.stream(), /*accumulate_out=*/true)) {
+                    throw std::runtime_error("try_fp8_moe_tile_decode rejected unmapped accumulate_out case");
+                }
+                const auto ref_dl = ctx.download(out_ref);
+                const auto tile_dl = ctx.download(out_tile);
+                std::vector<float> expected(static_cast<size_t>(rows) * H);
+                for (size_t i = 0; i < expected.size(); ++i)
+                    expected[i] = init_h.data<float>()[i] + ref_dl.data<float>()[i];
+                const double rel = codec_rel_l2({tile_dl.data<float>(), expected.size()}, expected);
+                if (!(rel < 1e-6)) {
+                    throw std::runtime_error("fp8_moe_tile accumulate_out rel_l2=" + std::to_string(rel));
+                }
+
+                // Verify guard rejections: rows == 1 and insufficient arena.
+                if (cuda_ops::try_fp8_moe_tile_decode(
+                        d_x.ptr<float>(), d_ids_un.ptr<int32_t>(),
+                        d_gate_split.ptr(), fmt, d_up_split.ptr(), fmt, d_down.ptr(), fmt,
+                        d_rw.ptr<float>(), out_tile.ptr<float>(),
+                        H, I, K, E, 3, 1, false, nullptr, nullptr, nullptr, 1,
+                        arena, ctx.stream())) {
+                    throw std::runtime_error("try_fp8_moe_tile_decode must reject rows == 1");
+                }
+                CudaArena tiny;
+                tiny.init(256);
+                if (cuda_ops::try_fp8_moe_tile_decode(
+                        d_x.ptr<float>(), d_ids_un.ptr<int32_t>(),
+                        d_gate_split.ptr(), fmt, d_up_split.ptr(), fmt, d_down.ptr(), fmt,
+                        d_rw.ptr<float>(), out_tile.ptr<float>(),
+                        H, I, K, E, 3, 1, false, nullptr, nullptr, nullptr, rows,
+                        tiny, ctx.stream())) {
+                    throw std::runtime_error("try_fp8_moe_tile_decode must reject tiny arena");
+                }
+            }
+        }
+
+        // CUDA Graph capture once, then replay twice with mutated topk_idx routes.
+        {
+            constexpr int rows = 4;
+            HostTensor ids_a({rows, K}, DType::I32), ids_b({rows, K}, DType::I32), rw_g({rows, K}, DType::F32);
+            for (int r = 0; r < rows; ++r) {
+                for (int k = 0; k < K; ++k) {
+                    ids_a.data<int32_t>()[r * K + k] = (r == 0 && k == 2) ? -1 : ((r == 1) ? 0 : (1 + ((r + k) % 2) * 3));
+                    ids_b.data<int32_t>()[r * K + k] = (r == 2) ? 3 : ((r == 3 && k == 0) ? -1 : ((k & 1) ? 2 : 4));
+                    rw_g.data<float>()[r * K + k] = 0.25f * static_cast<float>(1 + (k % 2));
+                }
+            }
+            auto d_ids_g = ctx.upload(ids_a, false);
+            const auto d_rw_g = ctx.upload(rw_g, false);
+            const auto inter_ref = arena.alloc_tensor({rows, K, I}, DType::F32);
+            const auto out_ref = arena.alloc_tensor({rows, H}, DType::F32);
+            auto out_tile = arena.alloc_tensor({rows, H}, DType::F32);
+
+            CudaGraphExec graph;
+            graph.capture(ctx.stream(), [&] {
+                if (!cuda_ops::try_fp8_moe_tile_decode(
+                        d_x.ptr<float>(), d_ids_g.ptr<int32_t>(),
+                        d_gate_merged.ptr(), fmt, nullptr, fmt, d_down.ptr(), fmt,
+                        d_rw_g.ptr<float>(), out_tile.ptr<float>(),
+                        H, I, K, E, 3, 1, false, d_gs.ptr<float>(), d_us.ptr<float>(),
+                        d_map.ptr<int32_t>(), rows, arena, ctx.stream())) {
+                    throw std::runtime_error("try_fp8_moe_tile_decode failed during graph capture");
+                }
+            });
+
+            auto check_replay = [&](const HostTensor& cur_ids, const char* label) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_ids_g.ptr(), cur_ids.bytes().data(),
+                                                    cur_ids.bytes().size(), cudaMemcpyHostToDevice, ctx.stream()));
+                graph.launch(ctx.stream());
+                const auto tile_dl = ctx.download(out_tile);
+                cuda_ops::moe_indexed_swiglu_gemv(
+                    d_x.ptr<float>(), d_ids_g.ptr<int32_t>(),
+                    d_gate_merged.ptr(), fmt, nullptr, fmt, d_down.ptr(), fmt,
+                    d_rw_g.ptr<float>(), out_ref.ptr<float>(), inter_ref.ptr<float>(),
+                    H, I, K, 3, ctx.stream(), 1, false, d_gs.ptr<float>(), d_us.ptr<float>(),
+                    d_map.ptr<int32_t>(), rows);
+                const auto ref_dl = ctx.download(out_ref);
+                const size_t n = static_cast<size_t>(rows) * H;
+                const double rel = codec_rel_l2({tile_dl.data<float>(), n}, {ref_dl.data<float>(), n});
+                if (!(rel < 1e-6)) {
+                    throw std::runtime_error(
+                        std::string(dtype_name(fmt)) + " fp8_moe_tile graph " + label +
+                        " rel_l2=" + std::to_string(rel));
+                }
+            };
+            check_replay(ids_a, "replay A");
+            check_replay(ids_b, "replay B");
+        }
+    }
+    std::cout << "  [PASS] FP8 cross-token deduplicated MoE verify tile (eager + CUDA Graph replay)\n";
+}
+
 void test_cuda_weight_codecs(CudaContext& ctx) {
     test_indexed_moe_tiny_activation(ctx);
+    test_fp8_moe_tile_decode(ctx);
     test_cuda_cold_codec_batch(ctx);
     test_cuda_streamed_codec_experts(ctx);
     test_cuda_moe_window(ctx);

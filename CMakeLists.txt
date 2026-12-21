@@ -183,6 +183,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/mmq_prefill.cu
         src/cuda/matmul/moe_grouped_mmq.cu
         src/cuda/matmul/moe_device_dispatch.cu
+        src/cuda/matmul/fp8_moe_tile.cu
         src/cuda/matmul/ranked_moe.cu
         src/cuda/matmul/moe_router_fast.cu
         src/cuda/matmul/dit_linear_ops.cu

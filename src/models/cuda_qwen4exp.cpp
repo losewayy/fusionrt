@@ -758,13 +758,17 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     // reduction for its dense prefix and for short ungated prompt tails.
     // Gated prompts must retain their original prefill reduction order.
     const bool match_decode = verify || !c.gated_q_attn;
-    const int dense_rows = match_decode && !qsa_graph && has_indexer && kv_state.pages && !kv_state.latent &&
+    const bool dense_graph = qsa_graph && !use_sparse && has_indexer && kv_state.pages && !kv_state.latent &&
+                             M > 1 && M <= cuda_ops::kQsaVerifyMaxRows;
+    const int dense_rows = match_decode && (!qsa_graph || dense_graph) && has_indexer && kv_state.pages && !kv_state.latent &&
                            M > 1 && M <= cuda_ops::kQsaVerifyMaxRows
-        ? cuda_ops::qsa_dense_prefix(start_pos, M, block_tokens, q4.qsa_top_k) : 0;
+        ? (dense_graph ? M : cuda_ops::qsa_dense_prefix(start_pos, M, block_tokens, q4.qsa_top_k)) : 0;
     if (dense_rows) {
-        const int capacity = cuda_ops::qsa_dense_capacity(c.max_seq_len, block_tokens, q4.qsa_top_k);
+        const int capacity = dense_graph && qsa_cap > 0
+            ? qsa_cap : cuda_ops::qsa_dense_capacity(c.max_seq_len, block_tokens, q4.qsa_top_k);
         cuda_ops::qsa_verify_dense_f32(ctx, q_p, q_stride, kv_state, attn_raw.ptr<float>(), dense_rows,
-                                       nq, nkv, hd, start_pos, capacity, c.max_seq_len, scale, kMaxDecodeSplits);
+                                       nq, nkv, hd, start_pos, capacity, c.max_seq_len, scale, kMaxDecodeSplits,
+                                       dense_graph ? kv_len_dev : nullptr);
     }
     if (use_sparse) {
         pp_inner_time(g_pp_inner.qsa_idx, stream, [&]() {
@@ -1216,23 +1220,50 @@ void execute_qwen4exp_trunk_cuda(
         }
         return qsa_seen > 0;
     }();
+    const bool m8_qsa_dense_all = [&]() {
+        if (!(M > 1 && M <= cuda_ops::kQsaVerifyMaxRows && verify && q4_replay != nullptr &&
+              pos_dev != nullptr && kv_len_dev != nullptr && q4.qsa_top_k > 0 && !q4w.layers.empty()))
+            return false;
+        int qsa_seen = 0;
+        for (const auto& q4l : q4w.layers) {
+            if (q4l.kind == 1) continue;
+            ++qsa_seen;
+            if (q4l.qsa_index < 0 || !q4l.indexer_k_proj.data) return false;
+            const int bt = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
+            if (bt <= 0 || ((start_pos + M - 1) / bt) > q4.qsa_top_k) return false;
+            if (q4l.sub_index < 0) return false;
+            const auto kv_idx = static_cast<size_t>(q4l.sub_index);
+            if (kv_idx >= kv_states.size() || kv_states[kv_idx].pages == nullptr || kv_states[kv_idx].latent)
+                return false;
+            const auto qs_idx = static_cast<size_t>(q4l.qsa_index);
+            if (qs_idx >= q4_state.qsa.size() || !q4_state.qsa[qs_idx].pooled_k.data ||
+                !q4_state.qsa[qs_idx].raw_tail_k.data)
+                return false;
+        }
+        return qsa_seen > 0;
+    }();
     // Image offsets and partial image blocks belong to the live request.
     // Keep QSA eager between reusable segments so neither is captured.
     const bool qsa_in_graph = !rope_offset && !pending_mrope &&
-        ((M == 1 && pos_dev && kv_len_dev && !verify && !q4_replay && !gdn_replay) || m8_qsa_sparse_all);
+        ((M == 1 && pos_dev && kv_len_dev && !verify && !q4_replay && !gdn_replay) ||
+         m8_qsa_sparse_all || m8_qsa_dense_all);
     bool qsa_sparse_any = false;
     int qsa_cap = 0;
     if (can_graph && qsa_in_graph && !q4w.layers.empty()) {
-        int bt = q4.qsa_block_tokens > 0 ? q4.qsa_block_tokens : cuda_ops::kQsaBlockTokens;
+        const int default_bt = q4.qsa_block_tokens > 0 ? q4.qsa_block_tokens : cuda_ops::kQsaBlockTokens;
+        int bt = default_bt;
+        int max_bt = 0;
         int max_pooled = 0;
         for (const auto& q4l : q4w.layers) {
             if (q4l.kind != 1 && q4l.qsa_index >= 0 && q4l.indexer_k_proj.data) {
-                if (q4l.qsa_compress_ratio > 0) bt = q4l.qsa_compress_ratio;
+                const int layer_bt = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : default_bt;
+                bt = layer_bt;
+                max_bt = std::max(max_bt, layer_bt);
                 const auto qs_idx = static_cast<size_t>(q4l.qsa_index);
                 if (qs_idx < q4_state.qsa.size() && q4_state.qsa[qs_idx].pooled_k.data) {
                     max_pooled = std::max(max_pooled, static_cast<int>(q4_state.qsa[qs_idx].pooled_k.shape[0]));
                 }
-                if (q4.qsa_top_k > 0 && (start_pos / bt) > q4.qsa_top_k) qsa_sparse_any = true;
+                if (q4.qsa_top_k > 0 && (start_pos / layer_bt) > q4.qsa_top_k) qsa_sparse_any = true;
             }
         }
         if (qsa_sparse_any) {
@@ -1240,8 +1271,9 @@ void execute_qwen4exp_trunk_cuda(
             int cap = 1024;
             while (cap < needed) cap *= 2;
             qsa_cap = max_pooled > 0 ? std::min(cap, max_pooled) : cap;
-        } else if (q4.qsa_top_k > 0 && bt > 0) {
-            qsa_cap = std::min(cfg.dense.max_seq_len, (q4.qsa_top_k + 1) * bt);
+        } else if (q4.qsa_top_k > 0 && max_bt > 0) {
+            qsa_cap = static_cast<int>(std::min<int64_t>(
+                cfg.dense.max_seq_len, (int64_t{q4.qsa_top_k} + 1) * max_bt));
         } else {
             int cap = 256;
             while (cap < start_pos + 1 && cap < cfg.dense.max_seq_len) cap *= 2;

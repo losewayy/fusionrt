@@ -33,15 +33,17 @@ public:
     int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     int prepare_selected(const CudaSparseMoELayer&, cudaStream_t, std::span<const uint8_t> selected);
     std::span<const int32_t> host_locations(const CudaSparseMoELayer&) const;
-    bool hybrid_cpu_share() const { return hybrid_cpu_share_; }
+    bool hybrid_cpu_share() const noexcept;
+    bool hybrid_cpu_share(const CudaMoePool* pool) const noexcept;
     // Called by the dispatch thread after a successful nonempty CPU projection.
     void record_cpu_routes(size_t routes) {
         ++cpu_calls_;
         cpu_routes_ += routes;
     }
-    double next_hybrid_share(size_t layer_index) const;
-    void observe_hybrid_layer(size_t layer_index, int cpu_experts, int gpu_experts,
-                              double cpu_ms, double total_ms);
+    double next_hybrid_share(const CudaMoePool* pool, size_t pool_layer_index) const noexcept;
+    void observe_hybrid_layer(const CudaMoePool* pool, size_t pool_layer_index,
+                              int cpu_experts, int gpu_experts,
+                              double cpu_ms, double total_ms) noexcept;
     cuda_ops::MoeWindowBank bank(const CudaSparseMoELayer&, int index) const;
     void retire(const CudaSparseMoELayer&, int index, cudaStream_t);
     void mark_state_only_tail(const CudaSparseMoELayer&);
@@ -83,6 +85,21 @@ private:
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>
             ready{nullptr, cudaEventDestroy}, used{nullptr, cudaEventDestroy};
     };
+    struct PoolHybridState {
+        const CudaMoePool* pool = nullptr;
+        bool enabled = false;
+        bool ab_decided = false;
+        double share = 0.0;
+        double ab_gpu_ms = 0.0;
+        double ab_hyb_ms = 0.0;
+        int ab_gpu_count = 0;
+        int ab_hyb_count = 0;
+        double ema_cpu_ms_per_exp = 0.0;
+        double ema_gpu_ms_per_exp = 0.0;
+    };
+
+    PoolHybridState* find_pool_hybrid(const CudaMoePool* pool) noexcept;
+    const PoolHybridState* find_pool_hybrid(const CudaMoePool* pool) const noexcept;
 
     bool choose_donor(std::span<const std::shared_ptr<CudaMoePool>>, size_t extra_scratch_bytes,
                       size_t extra_aux_scratch_bytes);
@@ -127,12 +144,7 @@ private:
     bool drained_ = false;
     size_t cpu_calls_ = 0;
     size_t cpu_routes_ = 0;
-    bool hybrid_cpu_share_ = false;
-    double hybrid_share_ = 0.0;
-    double ab_gpu_ms_ = 0.0;
-    double ab_hyb_ms_ = 0.0;
-    double ema_cpu_ms_per_exp_ = 0.0;
-    double ema_gpu_ms_per_exp_ = 0.0;
+    std::vector<PoolHybridState> pool_hybrid_;
     std::atomic<bool> state_only_tail_{false};
 };
 

@@ -15,7 +15,8 @@ __global__ void k_dense_verify_rows(CudaPagedDecodeRow* rows, uint8_t** pages, i
 
 void qsa_verify_dense_f32(CudaContext& ctx, const float* q, int q_stride, CudaKvView kv,
                           float* out, int rows, int q_heads, int kv_heads, int head_dim,
-                          int first, int capacity, int max_seq, float scale, int max_splits) {
+                          int first, int capacity, int max_seq, float scale, int max_splits,
+                          const int* kv_len_dev) {
     if (!q || !out || !kv.pages || kv.latent || rows < 1 || rows > kQsaVerifyMaxRows ||
         first < 0 || capacity < rows || first > capacity - rows || capacity > max_seq || max_splits < 1 ||
         kv_heads < 1 || q_heads < kv_heads || q_heads % kv_heads != 0 || head_dim < 1 ||
@@ -33,13 +34,17 @@ void qsa_verify_dense_f32(CudaContext& ctx, const float* q, int q_stride, CudaKv
     auto stats = scratch.alloc_tensor({rows, q_heads, splits, 2}, DType::F32);
     CudaPagedDecodeBatch batch{};
     if (rows > 1) {
-        auto* metadata = static_cast<CudaPagedDecodeRow*>(scratch.alloc(rows * sizeof(CudaPagedDecodeRow)));
-        k_dense_verify_rows<<<1, 32, 0, stream>>>(metadata, kv.pages, first, splits, rows);
-        FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
-        batch = {metadata, rows, q_stride};
+        if (kv_len_dev) {
+            batch = {nullptr, rows, q_stride};
+        } else {
+            auto* metadata = static_cast<CudaPagedDecodeRow*>(scratch.alloc(rows * sizeof(CudaPagedDecodeRow)));
+            k_dense_verify_rows<<<1, 32, 0, stream>>>(metadata, kv.pages, first, splits, rows);
+            FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+            batch = {metadata, rows, q_stride};
+        }
     }
     gqa_splitk_decode_f32(q, nullptr, nullptr, out, partial.ptr<float>(), stats.ptr<float>(),
-                          q_heads, kv_heads, head_dim, nullptr, rows == 1 ? first + 1 : capacity,
+                          q_heads, kv_heads, head_dim, kv_len_dev, rows == 1 ? first + 1 : capacity,
                           max_seq, scale, splits, stream, true, kv.dtype, nullptr, nullptr, kv, 0, batch);
 }
 

@@ -29,7 +29,8 @@ inline constexpr int qsa_dense_capacity(int max_seq, int block_tokens, int top_k
 // use the current stream and scratch arena; no host staging or synchronization.
 void qsa_verify_dense_f32(CudaContext& ctx, const float* q, int q_stride, CudaKvView kv,
                           float* out, int rows, int q_heads, int kv_heads, int head_dim,
-                          int first, int capacity, int max_seq, float scale, int max_splits);
+                          int first, int capacity, int max_seq, float scale, int max_splits,
+                          const int* kv_len_dev = nullptr);
 
 }  // namespace fusionrt::cuda_ops
 #endif

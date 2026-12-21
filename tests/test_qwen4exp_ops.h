@@ -933,6 +933,124 @@ inline void test_qwen4exp_ops() {
         }
 #endif
     }
+    // ---------------------------------------------------------------------
+    // Deliverable 3: qsa_verify_dense_f32 device kv_len_dev & CUDA Graph replay
+    // ---------------------------------------------------------------------
+    {
+        constexpr int q_heads = 16, kv_heads = 2, head_dim = 256;
+        constexpr int q_dim = q_heads * head_dim;
+        constexpr int kv_dim = kv_heads * head_dim;
+        constexpr int q_stride = q_dim + 2 * kv_dim;
+        constexpr int max_rows = cuda_ops::kQsaVerifyMaxRows;
+        constexpr int max_seq = 128;
+        constexpr int cap = 64;
+        constexpr int max_splits = 128;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const auto sample_input = [](int rows, int cols, uint32_t seed) {
+            HostTensor data({rows, cols}, DType::F32);
+            for (int i = 0; i < rows * cols; ++i) {
+                seed = 1664525u * seed + 1013904223u;
+                data.data<float>()[i] = static_cast<float>(static_cast<int>(seed >> 16) - 32768) / 65536.0f;
+            }
+            return data;
+        };
+        const auto check_match = [&](const HostTensor& got_t, const HostTensor& ref_t, int count, const std::string& label) {
+            const float* g = got_t.data<float>();
+            const float* r = ref_t.data<float>();
+            double max_err = 0.0, dot = 0.0, ng = 0.0, nr = 0.0;
+            for (int i = 0; i < count; ++i) {
+                check(std::isfinite(g[i]) && std::isfinite(r[i]), label + ": non-finite output");
+                const double diff = std::abs(static_cast<double>(g[i]) - static_cast<double>(r[i]));
+                if (diff > max_err) max_err = diff;
+                dot += static_cast<double>(g[i]) * static_cast<double>(r[i]);
+                ng += static_cast<double>(g[i]) * static_cast<double>(g[i]);
+                nr += static_cast<double>(r[i]) * static_cast<double>(r[i]);
+            }
+            check(nr > 0.0 && ng > 0.0, label + ": zero norm output");
+            const double cosine = dot / (std::sqrt(ng) * std::sqrt(nr));
+            check(max_err < 1e-6 && cosine > 1.0 - 1e-6,
+                  label + ": max_err=" + std::to_string(max_err) + " cosine=" + std::to_string(cosine));
+        };
+
+        for (const DType kv_dtype : {DType::K4V4, DType::F16}) {
+            auto& arena = ctx.scratch_arena();
+            auto rewind = arena.scoped_rewind();
+            const std::string dt_tag = (kv_dtype == DType::K4V4) ? "K4V4" : "F16";
+            const auto d_q = ctx.upload(sample_input(max_rows, q_stride, 421), false);
+            const auto d_k = ctx.upload(sample_input(max_seq, kv_dim, 619), false);
+            const auto d_v = ctx.upload(sample_input(max_seq, kv_dim, 887), false);
+            auto kv = make_cuda_kv_view(arena, kv_dtype, max_seq, kv_heads, head_dim);
+            CudaKvPool kv_pool;
+            CudaKvPool::Table pages;
+            kv_pool.ensure(ctx, std::span(&kv, 1), pages, 0, max_seq);
+            cuda_ops::batched_qk_norm_rope_kv_append_f32(
+                nullptr, d_k.ptr<float>(), d_v.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+                max_seq, 0, kv_heads, head_dim, 0, 0, max_seq, 1000000.0f, 1e-6f, true, ctx.stream(),
+                0, kv_dim, kv_dim, nullptr, kv_dtype, kv, false);
+
+            auto kv_len_dev = arena.alloc_tensor({max_rows}, DType::I32);
+            auto out_ref16 = arena.alloc_tensor({max_rows, q_dim}, DType::F32);
+            auto out_ref40 = arena.alloc_tensor({max_rows, q_dim}, DType::F32);
+            auto out_dev = arena.alloc_tensor({max_rows, q_dim}, DType::F32);
+            auto out_graph = arena.alloc_tensor({max_rows, q_dim}, DType::F32);
+
+            for (const int M : {2, 4, 8}) {
+                const int elems = M * q_dim;
+                const std::string tag = "qsa_verify_dense_f32 " + dt_tag + " M=" + std::to_string(M);
+                auto set_kv_lens = [&](int start_pos) {
+                    int lens[max_rows]{};
+                    for (int i = 0; i < M; ++i) lens[i] = start_pos + i + 1;
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                        kv_len_dev.ptr<int>(), lens, static_cast<size_t>(M) * sizeof(int),
+                        cudaMemcpyHostToDevice, ctx.stream()));
+                };
+
+                // Eager host-length references at start_pos=16 and start_pos=40
+                cuda_ops::qsa_verify_dense_f32(ctx, d_q.ptr<float>(), q_stride, kv, out_ref16.ptr<float>(),
+                                               M, q_heads, kv_heads, head_dim, 16, cap, max_seq, scale, max_splits, nullptr);
+                cuda_ops::qsa_verify_dense_f32(ctx, d_q.ptr<float>(), q_stride, kv, out_ref40.ptr<float>(),
+                                               M, q_heads, kv_heads, head_dim, 40, cap, max_seq, scale, max_splits, nullptr);
+                const auto h_ref16 = ctx.download(out_ref16.slice_dim0(0, M));
+                const auto h_ref40 = ctx.download(out_ref40.slice_dim0(0, M));
+
+                // 1. Eager kv_len_dev vs host path
+                for (const int sp : {16, 40}) {
+                    FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out_dev.ptr(), 0, static_cast<size_t>(elems) * sizeof(float), ctx.stream()));
+                    set_kv_lens(sp);
+                    cuda_ops::qsa_verify_dense_f32(ctx, d_q.ptr<float>(), q_stride, kv, out_dev.ptr<float>(),
+                                                   M, q_heads, kv_heads, head_dim, sp, cap, max_seq, scale, max_splits,
+                                                   kv_len_dev.ptr<int>());
+                    const auto h_dev = ctx.download(out_dev.slice_dim0(0, M));
+                    check_match(h_dev, sp == 16 ? h_ref16 : h_ref40, elems, tag + " eager sp=" + std::to_string(sp));
+                }
+
+                // 2. Capture once at start_pos=16, replay at start_pos=16 and after updating kv_len_dev to start_pos=40
+                CudaGraphExec graph;
+                set_kv_lens(16);
+                ctx.synchronize();
+                graph.capture(ctx.stream(), [&] {
+                    cuda_ops::qsa_verify_dense_f32(ctx, d_q.ptr<float>(), q_stride, kv, out_graph.ptr<float>(),
+                                                   M, q_heads, kv_heads, head_dim, 16, cap, max_seq, scale, max_splits,
+                                                   kv_len_dev.ptr<int>());
+                });
+
+                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out_graph.ptr(), 0, static_cast<size_t>(elems) * sizeof(float), ctx.stream()));
+                graph.launch(ctx.stream());
+                const auto h_g16 = ctx.download(out_graph.slice_dim0(0, M));
+                check_match(h_g16, h_ref16, elems, tag + " graph sp=16");
+
+                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out_graph.ptr(), 0, static_cast<size_t>(elems) * sizeof(float), ctx.stream()));
+                set_kv_lens(40);
+                graph.launch(ctx.stream());
+                const auto h_g40 = ctx.download(out_graph.slice_dim0(0, M));
+                check_match(h_g40, h_ref40, elems, tag + " graph replay sp=40");
+                check(std::memcmp(h_g40.data<float>(), h_ref16.data<float>(),
+                                  static_cast<size_t>(elems) * sizeof(float)) != 0,
+                      tag + " graph replay ignored updated kv_len_dev");
+            }
+        }
+    }
+    std::cout << "  [PASS] qsa_verify_dense_f32 kv_len_dev & CUDA Graph replay (M=2,4,8; K4V4,F16)\n";
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";
 }

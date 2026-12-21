@@ -882,24 +882,30 @@ inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, siz
 // cores stay fed by the elastic streaming ring. Expresses both CPU and GPU pipelines
 // in identical physical units (effective model weight bytes/s for a prefill batch)
 // via Roofline analysis rather than mixing TFLOP/s and GB/s directly.
-inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_native,
-                                           int tokens_per_expert = 32) {
+inline double select_moe_prefill_cpu_share(const CostHardware& hw, double bytes_per_weight,
+                                           double gpu_tc_tflops, int tokens_per_expert = 32) {
     const double cpu_gbps = hw.cpu_q4_gemv_gbps;
     const double pcie_gbps = hw.pcie_h2d_gbps;
-    const double tflops = hw.int8_tc_tflops > 0 ? hw.int8_tc_tflops
-                                               : (hw.fp16_tc_tflops > 0 ? hw.fp16_tc_tflops : 0.0);
-    if (!(cpu_gbps > 0.0) || !(pcie_gbps > 0.0) || !(tflops > 0.0)) return 0.0;
+    if (!(cpu_gbps > 0.0) || !(pcie_gbps > 0.0) || !(gpu_tc_tflops > 0.0) ||
+        !(bytes_per_weight > 0.0)) return 0.0;
     const int batch = std::max(1, tokens_per_expert);
     // Arithmetic intensity in FLOPs per weight byte: ~2 FLOPs/weight * batch / bytes_per_weight.
-    const double bytes_per_weight = nvfp4_native ? 0.5625 : 0.625;
     const double flops_per_byte = (2.0 * static_cast<double>(batch)) / bytes_per_weight;
-    const double tc_gbps = (tflops * 1000.0) / flops_per_byte;
+    const double tc_gbps = (gpu_tc_tflops * 1000.0) / flops_per_byte;
     const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : tc_gbps;
     const double gpu_eff_gbps = std::min({pcie_gbps, hbm_gbps, tc_gbps});
     // CPU tiles ~8 rows per pass over an expert's weights during prefill.
     const double cpu_passes = std::max(1.0, std::ceil(static_cast<double>(batch) / 8.0));
     const double cpu_eff_gbps = cpu_gbps / cpu_passes;
     return std::clamp(cpu_eff_gbps / (cpu_eff_gbps + gpu_eff_gbps), 0.0, 0.85);
+}
+
+inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_native,
+                                           int tokens_per_expert = 32) {
+    const double tflops = hw.int8_tc_tflops > 0 ? hw.int8_tc_tflops
+                                               : (hw.fp16_tc_tflops > 0 ? hw.fp16_tc_tflops : 0.0);
+    const double bytes_per_weight = nvfp4_native ? 0.5625 : 0.625;
+    return select_moe_prefill_cpu_share(hw, bytes_per_weight, tflops, tokens_per_expert);
 }
 
 }  // namespace fusionrt

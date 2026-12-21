@@ -10,6 +10,12 @@ inline bool float_moe_projections(DType gate, DType up, DType down) {
     return dtype_is_fp8(gate) && dtype_is_fp8(up) && dtype_is_fp8(down);
 }
 
+inline constexpr int fp8_grouped_tile_rows(int rows, int routes, int slots) {
+    if (rows >= 1024 && slots > 0 && routes / slots >= 32) return 64;
+    if (rows >= 16 && slots > 0 && routes / slots >= 8) return 32;
+    return 16;
+}
+
 inline bool native_fp4_moe(DType type) {
     return (type == DType::NVFP4 || type == DType::NVFP4_SCALED) && nvfp4_native_supported();
 }
