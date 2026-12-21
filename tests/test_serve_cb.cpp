@@ -646,6 +646,7 @@ void test_thinking_and_prefix_anchor() {
     backend.backend_name = "mock";
     backend.max_context = cfg.dense.max_seq_len;
     backend.slots = 1;
+    backend.request_warmup = [] { return JsonObject{{"pinned_l2_slots", 17}}; };
     backend.health = [] { return JsonObject{{"kv_dtype", "mock"}}; };
     backend.generate = [&](const std::vector<int32_t>& prompt, int limit, GenerationStats& stats, const GenerationOptions& opts) {
         {
@@ -769,6 +770,9 @@ void test_thinking_and_prefix_anchor() {
               "/v1/telemetry exposes effective per-request sampling and source");
         const auto off_json = JsonValue::parse(chat_off.substr(chat_off.find("\r\n\r\n") + 4)).as_object();
         const auto& diag = off_json.at("fusionrt_diagnostics").as_object();
+        check(diag.at("warmup_at_start").as_object().at("pinned_l2_slots").as_int() == 17 &&
+              recent0.at("warmup_at_start").as_object().at("pinned_l2_slots").as_int() == 17,
+              "Report start-of-turn warmup in response diagnostics and history");
         check(diag.at("fused_decode_steps").as_int() == 0, "Scalar decode must report zero fused steps");
         check(diag.contains("cuda_graph") && !std::get<bool>(diag.at("cuda_graph").val),
               "Eager requests must report graph use independently of speculation");

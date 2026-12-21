@@ -53,6 +53,16 @@ void Telemetry::Turn::prepare() {
     row_->phase = "preparing";
 }
 
+void Telemetry::Turn::record_warmup(JsonObject snapshot) {
+    if (snapshot.empty()) return;
+    std::lock_guard lock(owner_.mutex_);
+    row_->warmup = std::make_shared<const JsonObject>(std::move(snapshot));
+}
+
+void Telemetry::Turn::append_warmup(JsonObject& out) const {
+    if (row_->warmup) out["warmup_at_start"] = *row_->warmup;
+}
+
 void Telemetry::Turn::vision() {
     std::lock_guard lock(owner_.mutex_);
     row_->phase = "vision";
@@ -158,6 +168,7 @@ JsonObject Telemetry::Row::json(Time now) const {
                    {"queue_ms", ms((started == Time{} ? at : started) - admitted)}, {"generated_tokens", generated},
                    {"speculative_mode", mode}};
     if (reasoning) out["reasoning"] = *reasoning;
+    if (warmup) out["warmup_at_start"] = *warmup;
     if (sampling) out["sampling"] = *sampling;
     if (resident >= 0) out["gpu_resident_experts"] = resident;
     if (first != Time{}) out["first_token_ms"] = ms(first - admitted);

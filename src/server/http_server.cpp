@@ -269,7 +269,7 @@ const char* draft_fallback(DraftFallback reason) {
     }
 }
 
-JsonObject diagnostics(const Completion& result, const ServeSpeculation& speculation, bool image) {
+JsonObject diagnostics(const Completion& result, const ServeSpeculation& speculation, bool image, const Telemetry::Turn& turn) {
     const auto& stats = result.stats;
     const char* reason = draft_fallback(stats.draft_fallback);
     const bool active = stats.speculative_active;
@@ -278,6 +278,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
                         image && speculation.enabled() && !speculation.supports_images() ? "vision" : "disabled"}};
     http::append_draft_window(data, stats);
+    turn.append_warmup(data);
     if (!result.aborted_reason.empty()) {
         data["aborted_reason"] = result.aborted_reason;
     }
@@ -488,7 +489,7 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     const bool stopped = completion.finish == agent::Finish::stop || completion.finish == agent::Finish::stop_sequence;
     auto payload = response({{"finish_reason", stopped ? "stop" : "length"},
                              {"text", std::move(result)}});
-    payload["fusionrt_diagnostics"] = diagnostics(completion, speculation, !embeds.empty());
+    payload["fusionrt_diagnostics"] = diagnostics(completion, speculation, !embeds.empty(), turn);
     if (params.stream && !event(payload)) co_return;
     if (!params.stream || params.stream_usage) {
         const auto& stats = completion.stats;
@@ -599,7 +600,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         }
         const auto reason = completion.finish == agent::Finish::length && parser.truncated_call()
             ? agent::Finish::truncated_tool_call : completion.finish;
-        auto details = diagnostics(completion, speculation, !embeds.empty());
+        auto details = diagnostics(completion, speculation, !embeds.empty(), turn);
         details["reasoning"] = rendered.reasoning;
         if (!sampling_info.empty()) details["sampling"] = std::move(sampling_info);
         details["template"] = JsonObject{
@@ -764,6 +765,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         // after each synchronous stage before starting the next one.
         const auto activate = [&] {
             if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
+            if (backend.request_warmup) turn.record_warmup(backend.request_warmup());
             return std::pair{backend.active_max_context ? backend.active_max_context() : backend.max_context,
                              backend.active_speculation ? backend.active_speculation() : speculation};
         };
@@ -1249,18 +1251,11 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;
     };
-    backend.live_health_overlay = [&model](JsonObject& health) {
-        const auto w = model.cuda_warmup_status();
-        const bool loaded = health.count("loaded") && health["loaded"].is_bool() && std::get<bool>(health["loaded"].val);
-        const bool sleeping = health.count("sleeping") && health["sleeping"].is_bool() && std::get<bool>(health["sleeping"].val);
-        const bool service_ready = loaded && !sleeping;
-        health["service_ready"] = service_ready;
-        const char* warmup_state = !service_ready ? "idle" : (w.pinned_l2_active ? "warming" : "complete");
-        health["warmup_state"] = warmup_state;
+    const auto warmup_json = [](const CudaWarmupStatus& w) {
         const double progress = (w.pinned_l2_target_slots > 0)
             ? std::clamp(static_cast<double>(w.pinned_l2_slots) / static_cast<double>(w.pinned_l2_target_slots), 0.0, 1.0)
             : (w.complete ? 1.0 : 0.0);
-        health["warmup"] = JsonObject{
+        return JsonObject{
             {"complete", w.complete},
             {"pinned_l2_enabled", w.pinned_l2_enabled},
             {"pinned_l2_active", w.pinned_l2_active},
@@ -1270,6 +1265,20 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
             {"pinned_l2_target_bytes", static_cast<int64_t>(w.pinned_l2_target_bytes)},
             {"progress", progress},
         };
+    };
+    backend.request_warmup = [&model, warmup_json] {
+        const auto w = model.cuda_warmup_status();
+        return w.pinned_l2_enabled ? warmup_json(w) : JsonObject{};
+    };
+    backend.live_health_overlay = [&model, warmup_json](JsonObject& health) {
+        const auto w = model.cuda_warmup_status();
+        const bool loaded = health.count("loaded") && health["loaded"].is_bool() && std::get<bool>(health["loaded"].val);
+        const bool sleeping = health.count("sleeping") && health["sleeping"].is_bool() && std::get<bool>(health["sleeping"].val);
+        const bool service_ready = loaded && !sleeping;
+        health["service_ready"] = service_ready;
+        const char* warmup_state = !service_ready ? "idle" : (w.pinned_l2_active ? "warming" : "complete");
+        health["warmup_state"] = warmup_state;
+        health["warmup"] = warmup_json(w);
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         if (auto it = health.find("placement"); it != health.end() && it->second.is_object()) {
             auto& placement = std::get<JsonObject>(it->second.val);
