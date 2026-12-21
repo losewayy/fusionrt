@@ -103,6 +103,12 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 复测预填时，分开记录服务就绪后的首次长请求、连续长请求和长解码后的长请求。即便三者均为零前缀命中，耗时也可能不同。比较相同输入的 `prefill_ms`，再查看客户端收到首个非空片段和首段正文的时间。若生成提前结束，保留实际输出长度，单独报告该条结果。
 
+用 [bench_regression_suite.py](../scripts/bench_regression_suite.py) 做回归检查时，先用基线程序加 `--output base.json` 保存结果，再用候选程序加 `--compare base.json --output candidate.json`。两次都要传 `--bin` 和相同的 `--models-root`，保持模型文件、筛选条件和 `--quick` 设置一致。旧报告若缺少 `args`，需用基线程序重新采集。脚本只比较本次选中的用例，仍需核对两次的用例清单和实际放置。
+
+- `bench-model` 分别比较 `pp` 和 `tg` 的中位吞吐。快速模式跳过 28K 和 64K 用例。256K 长会话需另测。
+- `bench-real` 逐项比较各输入的首次预填吞吐，另比较各项热解码吞吐的平均值。查看 JSON 中的 `runs` 可核对具体输入长度和生成长度。
+- 排查 CUDA MoE 等待时，设置 `FUSIONRT_MOE_WAIT_PROFILE=1`，正常退出释放专家池后查看 `MoE async wait`。计数按单行和多行分组，累计各层 GPU 等待异步专家结果的纳秒数。它包含调度和计算等待，无法单独推算磁盘或 PCIe 耗时。正式计速前取消诊断变量。
+
 - **DFlash 2** 会根据实测耗时等信息选择验证宽度。宽度改变后，草稿提案和随机抽样的顺序可能变化。可加 `--no-adaptive-draft` 关闭宽度自适应，保留原采样参数，对比 `spec_proposed`、`spec_accepted` 和输出文本。两次文本不同本身不能证明采样分布有偏。
 - **动态 MoE** 即使关闭投机，专家在 CPU 和 GPU 上的计算也可能有数值差异。先比较两次普通解码，再比较投机解码。若普通解码已经分叉，用相同输入词元[对照冷热路径的 logits](MODEL_COMPATIBILITY.md#3-check-cuda-moe-placement)。
 
