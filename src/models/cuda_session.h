@@ -202,7 +202,11 @@ private:
         int tokens;
         std::shared_ptr<GdnSnapshot> snapshot;
         bool pinned = false;
-        bool canonical_prompt = false;
+        CheckpointKind kind = CheckpointKind::intermediate;
+
+        auto retention_priority() const {
+            return std::pair{kind != CheckpointKind::intermediate, tokens};
+        }
     };
     struct CudaSession {
         CudaArena storage;

@@ -290,6 +290,33 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     history[anchor] = 12;
     request(anchor);
 
+    // Measure room for the anchor, a prompt and one generated tail. A second
+    // tail may replace the first, but must leave the external prompt available.
+    limited.reset_kv_and_state(ctx);
+    budget = std::numeric_limits<size_t>::max();
+    continuation.internal_continuation = false;
+    const auto tail = limited.generate_cuda(ctx, history, 5, true, false, nullptr, false, 0, -1, continuation);
+    if (tail.size() != history.size() + 5) throw std::runtime_error("Missing generated tail");
+    budget = limited.cuda_cache_memory().host_ssm_bytes;
+    continuation.internal_continuation = true;
+    limited.generate_cuda(ctx, tail, 2, true, false, nullptr, false, 0, -1, continuation);
+    const auto boundary = history.size();
+    history.push_back((tail[boundary] + 1) % vocab);
+    request(static_cast<int>(boundary));
+    if (limited.cuda_cache_memory().host_ssm_bytes > budget) throw std::runtime_error("Retry exceeded host budget");
+
+    // Exercise the slot count limit independently of host memory pressure.
+    limited.reset_kv_and_state(ctx);
+    budget = std::numeric_limits<size_t>::max();
+    continuation.internal_continuation = false;
+    auto chain = limited.generate_cuda(ctx, history, 2, true, false, nullptr, false, 0, -1, continuation);
+    continuation.internal_continuation = true;
+    for (int i = 0; i < 12; ++i)
+        chain = limited.generate_cuda(ctx, chain, 2, true, false, nullptr, false, 0, -1, continuation);
+    const auto original = history.size();
+    history.push_back((chain.at(original) + 1) % vocab);
+    request(static_cast<int>(original));
+
     // Reuse the same graph width across two different image offsets and
     // an intervening text request. Include a partial indexer block at decode.
     const std::array wide_image{InputEmbedding{.start = 4, .rows = ctx.upload(weight({6, H}), true),

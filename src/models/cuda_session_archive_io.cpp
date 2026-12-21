@@ -145,7 +145,7 @@ const CudaSessionManager::GdnCheckpoint* CudaSessionManager::canonical_disk_chec
     if (!uses_canonical_disk_math() || !kv_disk_cache_) return nullptr;
     const GdnCheckpoint* best = nullptr;
     for (const auto& entry : entries) {
-        if (!entry.snapshot || !entry.canonical_prompt || !qwen4_prefill::aligned_checkpoint(entry.tokens))
+        if (!entry.snapshot || entry.kind != CheckpointKind::canonical_prompt || !qwen4_prefill::aligned_checkpoint(entry.tokens))
             continue;
         const auto length = static_cast<size_t>(entry.tokens);
         if (length < kv_disk_cache_->min_tokens() || length > tokens ||
@@ -175,7 +175,7 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
             if (!latest) return false;
             tokens = tokens.first(static_cast<size_t>(latest->tokens));
             mtp_valid = std::min(mtp_valid, latest->tokens);
-            if (anchor && (!anchor->canonical_prompt || anchor->tokens > latest->tokens)) anchor = nullptr;
+            if (anchor && (anchor->kind != CheckpointKind::canonical_prompt || anchor->tokens > latest->tokens)) anchor = nullptr;
         }
         if (anchor == latest) anchor = nullptr;
         // With no explicit anchor, preserve a retry of the question as well
@@ -296,7 +296,8 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
                 gdn->qsa_tail_rope.push_back({tail.block, tail.offset, tail.explicit_positions != 0});
             GdnCheckpoint checkpoint{static_cast<int>(state.tokens), std::move(gdn), state.pinned,
                                      uses_canonical_disk_math() &&
-                                         qwen4_prefill::aligned_checkpoint(static_cast<int>(state.tokens))};
+                                         qwen4_prefill::aligned_checkpoint(static_cast<int>(state.tokens))
+                                         ? CheckpointKind::canonical_prompt : CheckpointKind::intermediate};
             if (checkpoint_complete(slot, checkpoint, false)) loaded.checkpoints.push_back(std::move(checkpoint));
         }
         if (needs_checkpoint(slot) && loaded.checkpoints.empty()) {

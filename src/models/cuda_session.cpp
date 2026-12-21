@@ -9,6 +9,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <tuple>
 #include <unordered_map>
@@ -16,6 +17,16 @@
 #include <utility>
 
 namespace fusionrt {
+
+static bool trace_cuda_prefix() {
+    const auto* trace = std::getenv("FUSIONRT_TRACE_PREFIX");
+    return trace && *trace == '1';
+}
+
+static void trace_checkpoint_eviction(int tokens, const char* reason) {
+    if (trace_cuda_prefix())
+        std::clog << "CUDA checkpoint: evicted=" << tokens << " reason=" << reason << '\n';
+}
 
 void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
     if (tokens < 0) throw std::invalid_argument("KV commitment must be nonnegative");
@@ -618,12 +629,14 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
         return std::pair{total, pinned};
     };
     auto evict_older = [](std::vector<GdnCheckpoint>& entries) {
-        const auto newest = std::max_element(entries.begin(), entries.end(),
-            [](const auto& a, const auto& b) { return a.tokens < b.tokens; });
+        // Generated tails can be newer than the last client prompt. They may
+        // contain logits too, so use the original checkpoint kind to rank them.
+        const auto keep = std::ranges::max_element(entries, {}, &GdnCheckpoint::retention_priority);
         const auto victim = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
-            return &entry != &*newest && !entry.pinned && entry.snapshot && entry.snapshot->on_host();
+            return &entry != &*keep && !entry.pinned && entry.snapshot && entry.snapshot->on_host();
         });
         if (victim == entries.end()) return false;
+        trace_checkpoint_eviction(victim->tokens, "host_budget");
         entries.erase(victim);
         return true;
     };
@@ -657,6 +670,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
                            checkpoint_complete(*saving_slot, entry, mtp);
                 }))
                 return nullptr;
+            trace_checkpoint_eviction(latest->tokens, "prompt_rollover");
             entries.erase(latest);
         }
         std::tie(used, pinned) = usage();
@@ -1386,7 +1400,7 @@ bool CudaSessionManager::pin_checkpoint(int tokens) {
 
 bool CudaSessionManager::is_canonical_prompt_checkpoint(int tokens) const {
     return std::ranges::any_of(active().checkpoints, [tokens](const auto& entry) {
-        return entry.tokens == tokens && entry.snapshot && entry.canonical_prompt;
+        return entry.tokens == tokens && entry.snapshot && entry.kind == CheckpointKind::canonical_prompt;
     });
 }
 
@@ -1481,15 +1495,18 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         checkpoints.erase(oldest_pinned);
     }
     if (checkpoints.size() >= max_checkpoints) {
+        const auto keep = std::ranges::max_element(checkpoints, {}, &GdnCheckpoint::retention_priority);
         auto oldest = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto& entry) {
-            return !entry.pinned && entry.tokens != slot.mtp_kv_valid_len;
+            return !entry.pinned && &entry != &*keep && entry.tokens != slot.mtp_kv_valid_len;
         });
         if (oldest == checkpoints.end())
             oldest = std::find_if(checkpoints.begin(), checkpoints.end(),
                 [](const auto& entry) { return !entry.pinned; });
-        checkpoints.erase(oldest == checkpoints.end() ? checkpoints.begin() : oldest);
+        if (oldest == checkpoints.end()) oldest = checkpoints.begin();
+        trace_checkpoint_eviction(oldest->tokens, "slot_capacity");
+        checkpoints.erase(oldest);
     }
-    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned, kind == CheckpointKind::canonical_prompt});
+    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned, kind});
 }
 
 ModelMemory CudaSessionManager::cache_memory() const {
@@ -1569,6 +1586,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         uint64_t last_used = 0;
         std::shared_ptr<GdnSnapshot> snapshot;
     } best;
+    int longest_common = 0;
     auto evaluate_candidate = [&](size_t index, bool from_archive, const std::vector<int32_t>& cached_tokens,
                                   std::span<const CudaPrefixImage> cached_images, bool cached_fused,
                                   uint64_t last_used, const CudaKvPool::Table& pages,
@@ -1576,6 +1594,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                                   const CudaSession& layout) {
         if (cached_fused != use_fused || cached_tokens.empty()) return;
         const int common = matching_cuda_prefix(prompt, images, cached_tokens, cached_images);
+        longest_common = std::max(longest_common, common);
         // Live recurrent state is only usable when staying in place on the same live slot.
         const bool append = !from_archive && common == static_cast<int>(cached_tokens.size()) &&
                             (!weights_.config().qwen4exp.enabled() || layout.qwen4exp.committed_tokens == common) &&
@@ -1938,6 +1957,11 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     if (imported_prefix && prefix > 0) {
         ++disk_prefix_.hits;
         disk_prefix_.restored_tokens += prefix;
+    }
+    if (trace_cuda_prefix()) {
+        std::clog << "CUDA prefix: input=" << length << " longest_common=" << longest_common
+                  << " selected_common=" << best.common << " restored=" << prefix
+                  << " archive=" << best.from_archive << " append=" << best.append << '\n';
     }
     return {prefix, needs_checkpoint(slot) || mtp_hidden != nullptr};
 }

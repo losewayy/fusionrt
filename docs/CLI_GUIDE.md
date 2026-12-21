@@ -121,6 +121,8 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 排查时，先在 `GET /v1/telemetry` 的 `recent` 中确认原请求的 `phase` 为 `cancelled`，再查看重试请求的 `cached_tokens` 和 `prefilled_tokens`。如果客户端断开前服务端已经完成生成，记录可能是 `completed`。
 
+启动前设置 `FUSIONRT_TRACE_PREFIX=1` 可查看 CUDA 前缀选择。日志中 `longest_common` 是本次评估的候选里最长的公共前缀，`selected_common` 是选中候选的公共前缀，`restored` 是实际复用量。若公共前缀很长但恢复很短，可结合 `CUDA checkpoint` 日志检查主机预算淘汰、提示滚动替换和槽内数量限制。该诊断只记录长度、来源标志和原因，不记录词元内容。已淘汰的历史不参与比较。
+
 在 `active` 中看到 `phase=prefill` 时，`prefill_progress` 表示这次需要新计算的提示部分完成了多少。若同时有 `prefill_partial=true`，进度还计入了当前块已完成的层。即使进度大于零，`prefilled_tokens` 也可能仍为零。不要用这个百分比预测重试能命中多少词元。
 
 Qwen4 的 CUDA 长提示逐层预填会在层边界检查取消。已经提交的 GPU 工作需要收尾，借用的专家显存也要恢复。以同一条 4155 词元提示为例，预填到约 2.48% 时断开，重试需重新处理全部提示。改在收到首批生成片段后断开，重试命中了全部 4155 个词元。两次都使用 Qwen4-35B-A3B NVFP4 与 DFlash 2，实际命中量还取决于保留的检查点。
