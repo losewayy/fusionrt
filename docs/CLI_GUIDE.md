@@ -50,7 +50,7 @@ fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 26
 fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --kv-dtype nvfp4 --max-seq 262144
 ```
 
-在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。实际请求使用短提示和[多轮缓存回放](#多轮-agent-缓存回归)，尚未验证该版本的 256K 满长任务和 DFlash 2。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
+在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用 FP8 分组预填与解码加速，基础文本、视觉、工具调用、[多轮缓存回放](#多轮-agent-缓存回归)及 RadixArk DFlash 2 基础冒烟（`3/3`）均已通过；256K 满长任务和与原版 Qwen4 的长任务质量对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
 
 ---
 

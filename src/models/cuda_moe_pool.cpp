@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_dma_coalesce.h"
 #include "cuda_moe_async_dispatcher.h"
 #include "cuda_ranked_moe.h"
 #include "fusionrt/elastic_host_memory.h"
@@ -85,44 +86,25 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
         return;
     }
 
-    struct CopyOp {
-        void* dst;
-        const void* src_host;
-        const void* src_dev;
-        size_t bytes;
-    };
     thread_local std::vector<CopyOp> ops;
     ops.clear();
-
-    auto append_coalesced = [&](void* dst, const void* src_host, const void* src_dev, size_t bytes) {
-        if (!bytes || !dst || !src_host) return;
-        if (!ops.empty()) {
-            auto& prev = ops.back();
-            const uint8_t* prev_dst_end = static_cast<const uint8_t*>(prev.dst) + prev.bytes;
-            const uint8_t* prev_host_end = static_cast<const uint8_t*>(prev.src_host) + prev.bytes;
-            const uint8_t* prev_dev_end = prev.src_dev ? (static_cast<const uint8_t*>(prev.src_dev) + prev.bytes) : nullptr;
-            if (prev_dst_end == static_cast<const uint8_t*>(dst) &&
-                prev_host_end == static_cast<const uint8_t*>(src_host) &&
-                ((!prev_dev_end && !src_dev) || (prev_dev_end && prev_dev_end == static_cast<const uint8_t*>(src_dev)))) {
-                prev.bytes += bytes;
-                return;
-            }
-        }
-        ops.push_back({dst, src_host, src_dev, bytes});
-    };
 
     if (pool.disjoint_l2 && pool_layer >= 0 && static_cast<size_t>(pool_layer) < pool.layers.size()) {
         const auto& e2l2 = pool.layers[static_cast<size_t>(pool_layer)].expert_to_l2_slot;
         auto emit_plane = [&](const Tensor& dst_t, size_t unit, int plane_idx) {
             if (!unit || !dst_t.data) return;
             uint8_t* dbase = dst_t.ptr<uint8_t>();
+            const auto dst_id = static_cast<uint32_t>(plane_idx);
             for (int k = 0; k < n; ++k) {
                 const int eid = expert_ids[static_cast<size_t>(k)];
                 const int cur_s = layer.expert_to_slot[static_cast<size_t>(eid)];
                 const uint8_t* src_h = nullptr;
                 const uint8_t* src_d = nullptr;
+                int32_t src_id = 0;
                 if (cur_s >= pool.borrow_backup_begin) {
                     const size_t boff = static_cast<size_t>(cur_s - pool.borrow_backup_begin) * unit;
+                    // Distinct negative allocation id per backup plane.
+                    src_id = -(plane_idx + 1);
                     if (plane_idx == 0) {
                         src_h = pool.borrow_backup_gate.get() + boff;
                         src_d = pool.borrow_backup_gate_dev ? pool.borrow_backup_gate_dev + boff : nullptr;
@@ -138,6 +120,8 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
                     if (l2s < 0) continue;
                     const size_t slab = static_cast<size_t>(l2s / pool.l2_slab_slots);
                     const size_t off = static_cast<size_t>(l2s % pool.l2_slab_slots) * unit;
+                    // Encode both slab and plane because each plane owns its own cudaHostAlloc buffer.
+                    src_id = static_cast<int32_t>(slab * 3u + static_cast<size_t>(plane_idx));
                     const auto& sl = pool.l2_slabs[slab];
                     if (plane_idx == 0) {
                         src_h = sl.gate_host.get() + off;
@@ -150,14 +134,15 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
                         src_d = sl.down_dev ? sl.down_dev + off : nullptr;
                     }
                 }
-                append_coalesced(dbase + static_cast<size_t>(dst_slot_start + k) * unit, src_h, src_d, unit);
+                append_coalesced(ops, dbase + static_cast<size_t>(dst_slot_start + k) * unit,
+                                 src_h, src_d, unit, dst_id, src_id);
             }
         };
         emit_plane(pool.gpu_gate_up_w, pool.unit_gate, 0);
         emit_plane(pool.gpu_up_w, pool.unit_up, 1);
         emit_plane(pool.gpu_down_w, pool.unit_down, 2);
     } else {
-        auto collect_plane = [&](const HostTensor& src, const Tensor& dst, size_t unit) {
+        auto collect_plane = [&](const HostTensor& src, const Tensor& dst, size_t unit, int plane_idx) {
             if (!unit || !dst.data || src.bytes().empty()) return;
             const uint8_t* sbase = src.bytes().data();
             const uint8_t* sbase_dev = nullptr;
@@ -172,6 +157,8 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
             }
 #endif
             uint8_t* dbase = dst.ptr<uint8_t>();
+            const auto dst_id = static_cast<uint32_t>(plane_idx);
+            const auto src_id = static_cast<int32_t>(plane_idx);
             int run_begin = 0;
             while (run_begin < n) {
                 int run_end = run_begin + 1;
@@ -179,16 +166,19 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
                 const size_t run_count = static_cast<size_t>(run_end - run_begin);
                 const size_t src_off = static_cast<size_t>(expert_ids[run_begin]) * unit;
                 append_coalesced(
+                    ops,
                     dbase + static_cast<size_t>(dst_slot_start + run_begin) * unit,
                     sbase + src_off,
                     sbase_dev ? (sbase_dev + src_off) : nullptr,
-                    run_count * unit);
+                    run_count * unit,
+                    dst_id,
+                    src_id);
                 run_begin = run_end;
             }
         };
-        collect_plane(layer.cpu_gate_up_w, pool.gpu_gate_up_w, pool.unit_gate);
-        collect_plane(layer.cpu_up_w, pool.gpu_up_w, pool.unit_up);
-        collect_plane(layer.cpu_down_w, pool.gpu_down_w, pool.unit_down);
+        collect_plane(layer.cpu_gate_up_w, pool.gpu_gate_up_w, pool.unit_gate, 0);
+        collect_plane(layer.cpu_up_w, pool.gpu_up_w, pool.unit_up, 1);
+        collect_plane(layer.cpu_down_w, pool.gpu_down_w, pool.unit_down, 2);
     }
 
 // On Windows WDDM CUDA 13, cudaMemcpyBatchAsync with UVA aliases falls back

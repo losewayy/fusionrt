@@ -40,7 +40,7 @@ OpenAI / Anthropic compatible server (NVFP4 KV on Blackwell, auto pinned L2 expe
 
 For Qwen4-35B-A3B, [use a matching DFlash 2 draft with either split GGUF or RadixArk NVFP4 Safetensors](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2). The GGUF row in the four-engine benchmark used autoregressive decoding.
 
-The [mixed NVFP4/FP8 Swift-Qwen4 checkpoint](docs/MODEL_COMPATIBILITY.md#swift-qwen4) loads directly on CUDA. Text, vision and tool calls passed basic checks with autoregressive decoding. Its FP8 layers currently make long prompts slow. The Qwen4 benchmark numbers below apply to different weights.
+The [mixed NVFP4/FP8 Swift-Qwen4 checkpoint](docs/MODEL_COMPATIBILITY.md#swift-qwen4) loads directly on CUDA using FP8 grouped BF16 Tensor Core prefill, hardware FP8 CUDA decode with M=2..8 verify dedup, and zero-copy AVX-512/AVX2 CPU cold-expert execution. Text, vision, tool calls, and a basic RadixArk DFlash 2 smoke check passed; full 256K long-context and head-to-head quality comparisons against original Qwen4 remain unverified. The Qwen4 benchmark numbers below apply to different weights.
 
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for speculative decoding (`--dflash2`, `--spec-mtp`, `--mtp-model`), vision (`--mmproj`), placement, and server options. On supported CUDA models, native MTP and DFlash 2 also work after image inputs.
 

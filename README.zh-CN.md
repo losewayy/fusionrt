@@ -38,7 +38,7 @@ ctest --test-dir build --output-on-failure
 
 Qwen4-35B-A3B 的分片 GGUF 和 RadixArk NVFP4 Safetensors 都能[搭配匹配的 DFlash 2 草稿](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2)。下方四引擎对比中的 GGUF 成绩采用普通自回归解码。
 
-CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)。普通自回归解码已通过文本、视觉和工具调用基础检查。当前 FP8 层会拖慢长输入预填，下方 Qwen4 性能数据不适用于该版本。
+CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)，已启用 FP8 分组 BF16 Tensor Core 预填、带 M=2..8 验证去重的硬件 FP8 CUDA 解码以及零拷贝 AVX-512/AVX2 CPU 冷专家执行。文本、视觉、工具调用和 RadixArk DFlash 2 基础冒烟已通过；256K 满长上下文及与原版 Qwen4 的质量对比尚未验证。下方 Qwen4 性能数据不适用于该版本。
 
 投机解码（`--dflash2`、`--spec-mtp`、`--mtp-model`）、视觉输入（`--mmproj`）与显存调度选项见 [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)。在支持的 CUDA 模型上，多模态图片输入后同样可以使用原生 MTP 或 DFlash 2。
 

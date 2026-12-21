@@ -316,6 +316,12 @@ k_fp8_moe_combine(const uint8_t* __restrict__ is_hot,
     reinterpret_cast<float4*>(out + static_cast<size_t>(tok) * hidden)[col4] = acc;
 }
 
+bool fp8_tile_supported(DType fmt) {
+    return fmt == DType::F8_E4M3 ||
+           fmt == DType::F8_E5M2 ||
+           fmt == DType::F8_E4M3_SCALED;
+}
+
 bool fp8_k_aligned(DType fmt, int k) {
     if (fmt == DType::F8_E4M3_SCALED) return (k % 128) == 0;
     return (k % 4) == 0;
@@ -352,7 +358,7 @@ bool try_fp8_moe_tile_decode(
     if (n_routes > kMaxRoutes) return false;
     if (hidden <= 0 || inter <= 0 || num_experts <= 0 || resident <= 0) return false;
     if ((hidden % 4) != 0) return false;
-    if (!dtype_is_fp8(gate_type) || !dtype_is_fp8(down_type)) return false;
+    if (!fp8_tile_supported(gate_type) || !fp8_tile_supported(down_type)) return false;
     if (up_w && up_type != gate_type) return false;
     if (!fp8_k_aligned(gate_type, hidden) || !fp8_k_aligned(down_type, inter)) return false;
 

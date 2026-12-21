@@ -748,6 +748,8 @@ float avx512_fp8_dot_impl(const uint8_t* w, const float* row_scale_ptr,
     if (nblocks <= 0) return 0.0f;
     constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
     float row_scale = 0.0f;
+    // BlockPacked F8_E4M3_SCALED assumes uniform per-row channel scale
+    // (ChannelFp8 invariant from ExpertStore); reading block 0's trailing float suffices.
     if constexpr (BlockPacked) std::memcpy(&row_scale, w + 128, sizeof(float));
     else row_scale = load_fp8_scale(row_scale_ptr);
     __m512 acc0 = _mm512_setzero_ps();
@@ -776,6 +778,8 @@ inline void avx512_fp8_rows_dot_f32(const uint8_t* const* w_ptrs, const float* r
     constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
     float scales[R];
     for (int k = 0; k < R; ++k) {
+        // BlockPacked F8_E4M3_SCALED assumes uniform per-row channel scale
+        // (ChannelFp8 invariant from ExpertStore); reading block 0's trailing float suffices.
         if constexpr (BlockPacked) std::memcpy(&scales[k], w_ptrs[k] + 128, sizeof(float));
         else scales[k] = row_scales[k];
     }

@@ -318,6 +318,8 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
     pool_hybrid_.clear();
     const char* share_env = std::getenv("FUSIONRT_PREFILL_CPU_SHARE");
     const bool share_disabled = share_env && share_env[0] == '0';
+    // Enable hybrid CPU/GPU split only on multi-layer pools over small/medium
+    // prefill windows (<= 2048 tokens) where host compute can overlap GPU DMA.
     if (allow_hybrid_share && !share_disabled && tokens > 0 && tokens <= 2048 && layers_.size() >= 6) {
         const auto& hw = ctx_.cost_hardware();
         for (const auto& entry : layers_) {
@@ -363,10 +365,16 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
             const int avg_rows = std::max(1, (tokens * w->cfg.top_k + w->cfg.num_experts - 1) /
                                              std::max(1, w->cfg.num_experts));
             const double init_share = select_moe_prefill_cpu_share(hw, bytes_per_weight, gpu_tc_tflops, avg_rows);
+            // Require >= 20% analytical CPU share so split/sync overhead pays off,
+            // and clamp the initial share into [0.15, 0.70] before EMA feedback settles.
             if (init_share >= 0.20) {
                 PoolHybridState state;
                 state.pool = pool;
                 state.enabled = true;
+                // A/B exploration pairs pool layers (0,2) GPU-only vs (1,3) hybrid.
+                // Pools with fewer than 4 layers cannot complete the pair test, so skip
+                // exploration and trust the analytical init_share directly.
+                state.ab_decided = (pool_layers < 4);
                 state.share = std::clamp(init_share, 0.15, 0.70);
                 pool_hybrid_.push_back(state);
             }
@@ -479,6 +487,8 @@ void CudaSharedExpertPrefill::observe_hybrid_layer(const CudaMoePool* pool,
             state->ab_hyb_ms += total_ms;
             ++state->ab_hyb_count;
             if (pool_layer_index == 3) {
+                // Require hybrid mode to beat GPU-only by at least 2% on average
+                // across the A/B pair before keeping it enabled.
                 if (state->ab_gpu_count > 0 && state->ab_hyb_count > 0 &&
                     state->ab_gpu_ms > 0.0 &&
                     (state->ab_hyb_ms / state->ab_hyb_count) >=
@@ -495,6 +505,8 @@ void CudaSharedExpertPrefill::observe_hybrid_layer(const CudaMoePool* pool,
     if (cpu_experts > 0 && gpu_experts > 0 && cpu_ms > 0.0 && std::isfinite(cpu_ms)) {
         const double c = cpu_ms / static_cast<double>(cpu_experts);
         const double g = total_ms / static_cast<double>(gpu_experts);
+        // EMA smoothing balances adaptation to routing skew against per-layer jitter;
+        // clamp runtime share to [0.10, 0.75] so neither side is starved.
         constexpr double kAlpha = 0.25;
         state->ema_cpu_ms_per_exp = state->ema_cpu_ms_per_exp > 0.0
             ? std::lerp(state->ema_cpu_ms_per_exp, c, kAlpha) : c;

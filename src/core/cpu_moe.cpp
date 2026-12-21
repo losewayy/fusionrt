@@ -1367,24 +1367,27 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         const auto* x = scratch.activation_q8_small.data() + j * inter_small_blocks;
         return [projection, x](size_t row) { return projection(row, x); };
     };
-    auto fp8_down = [&](size_t j) {
-        const auto& job = jobs[j];
-        const bool blk = job.down != nullptr;
-        const uint8_t* d_val = nullptr;
-        const float* d_scl = nullptr;
-        size_t row_stride = 0;
-        if (blk) {
-            d_val = job.down;
-            row_stride = down_stride;
-        } else {
-            const auto& dm = mapped_fp8.down[indices[job.row]];
-            d_val = dm.values.bytes().data();
-            d_scl = reinterpret_cast<const float*>(dm.block_scales.bytes().data());
-            row_stride = static_cast<size_t>(inter);
+    struct Fp8DownView {
+        const uint8_t* values;
+        const float* scales;
+        size_t row_stride;
+        bool blk;
+    };
+    auto resolve_fp8_down = [&](const auto& job) -> Fp8DownView {
+        if (job.down != nullptr) {
+            return {job.down, nullptr, down_stride, true};
         }
+        const auto& dm = mapped_fp8.down[indices[job.row]];
+        return {dm.values.bytes().data(),
+                reinterpret_cast<const float*>(dm.block_scales.bytes().data()),
+                static_cast<size_t>(inter),
+                false};
+    };
+    auto fp8_down = [&](size_t j) {
+        const auto dv = resolve_fp8_down(jobs[j]);
         const auto* x = act.data() + j * inter;
-        return [=, dot = mapped_fp8.dot](size_t row) {
-            return dot(d_val + row * row_stride, d_scl ? d_scl + row : nullptr, x, inter, blk);
+        return [dv, x, inter, dot = mapped_fp8.dot](size_t row) {
+            return dot(dv.values + row * dv.row_stride, dv.scales ? dv.scales + row : nullptr, x, inter, dv.blk);
         };
     };
     auto gate_up = [&](int64_t begin, int64_t end) {
@@ -1633,16 +1636,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                         }
                     } else if (mapped) project_rows(mapped_down(j));
                     else if (fp8_active && mapped_fp8.down_chunk) {
-                        const bool blk = jobs[j].down != nullptr;
-                        const uint8_t* d_val = nullptr;
-                        const float* d_scl = nullptr;
-                        if (blk) {
-                            d_val = jobs[j].down;
-                        } else {
-                            const auto& dm = mapped_fp8.down[indices[jobs[j].row]];
-                            d_val = dm.values.bytes().data();
-                            d_scl = reinterpret_cast<const float*>(dm.block_scales.bytes().data());
-                        }
+                        const auto dv = resolve_fp8_down(jobs[j]);
                         const float* x_ptr = act.data() + static_cast<size_t>(j) * inter;
                         float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
                         while (cursor.load(std::memory_order_relaxed) < hidden) {
@@ -1650,8 +1644,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                             const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
                             if (begin >= end) break;
                             float* dst_slice = dst_ptr + begin;
-                            mapped_fp8.down_chunk(d_val, d_scl, &x_ptr, inter, 1,
-                                                  static_cast<int>(begin), static_cast<int>(end), &dst_slice, blk);
+                            mapped_fp8.down_chunk(dv.values, dv.scales, &x_ptr, inter, 1,
+                                                  static_cast<int>(begin), static_cast<int>(end), &dst_slice, dv.blk);
                         }
                     } else if (fp8_active) project_rows(fp8_down(j));
                     else if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
@@ -1728,24 +1722,14 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                         quantize_down_rows(scratch.grouped[p], scratch.grouped[p] + 1);
                     const auto* ids = scratch.grouped.data() + start;
                     if (fp8_batched) {
-                        const bool blk = jobs[ids[0]].down != nullptr;
-                        const uint8_t* d_val = nullptr;
-                        const float* d_scl = nullptr;
-                        if (blk) {
-                            d_val = jobs[ids[0]].down;
-                        } else {
-                            const int expert = indices[jobs[ids[0]].row];
-                            const auto& dm = mapped_fp8.down[expert];
-                            d_val = dm.values.bytes().data();
-                            d_scl = reinterpret_cast<const float*>(dm.block_scales.bytes().data());
-                        }
+                        const auto dv = resolve_fp8_down(jobs[ids[0]]);
                         const float* xs[kMaxMappedTile];
                         float* out_ptrs[kMaxMappedTile];
                         for (int m = 0; m < count; ++m) {
                             xs[m] = act.data() + static_cast<size_t>(ids[m]) * inter;
                             out_ptrs[m] = projection(ids[m]);
                         }
-                        mapped_fp8.down_chunk(d_val, d_scl, xs, inter, count, 0, hidden, out_ptrs, blk);
+                        mapped_fp8.down_chunk(dv.values, dv.scales, xs, inter, count, 0, hidden, out_ptrs, dv.blk);
                         continue;
                     }
                     const CpuQ8Small* xs[kMaxMappedTile];
@@ -1875,20 +1859,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                             }
                         }
                     } else if (fp8_batched) {
-                        const bool blk = jobs[ids[0]].down != nullptr;
-                        const uint8_t* d_val = nullptr;
-                        const float* d_scl = nullptr;
-                        size_t row_stride = 0;
-                        if (blk) {
-                            d_val = jobs[ids[0]].down;
-                            row_stride = down_stride;
-                        } else {
-                            const int expert = indices[jobs[ids[0]].row];
-                            const auto& dm = mapped_fp8.down[expert];
-                            d_val = dm.values.bytes().data();
-                            d_scl = reinterpret_cast<const float*>(dm.block_scales.bytes().data());
-                            row_stride = static_cast<size_t>(inter);
-                        }
+                        const auto dv = resolve_fp8_down(jobs[ids[0]]);
                         const float* xs[kMaxMappedTile];
                         float* out_ptrs[kMaxMappedTile];
                         for (int m = 0; m < count; ++m) {
@@ -1902,16 +1873,16 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                             if (mapped_fp8.down_chunk) {
                                 float* slice_ptrs[kMaxMappedTile];
                                 for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
-                                mapped_fp8.down_chunk(d_val, d_scl, xs, inter, count,
-                                                      static_cast<int>(begin), static_cast<int>(end), slice_ptrs, blk);
+                                mapped_fp8.down_chunk(dv.values, dv.scales, xs, inter, count,
+                                                      static_cast<int>(begin), static_cast<int>(end), slice_ptrs, dv.blk);
                             } else {
                                 for (auto row = begin; row < end; ++row) {
                                     float dst[kMaxMappedTile];
                                     const size_t r = static_cast<size_t>(row);
                                     if (count == 1)
-                                        dst[0] = mapped_fp8.dot(d_val + r * row_stride, d_scl ? d_scl + r : nullptr, xs[0], inter, blk);
+                                        dst[0] = mapped_fp8.dot(dv.values + r * dv.row_stride, dv.scales ? dv.scales + r : nullptr, xs[0], inter, dv.blk);
                                     else
-                                        mapped_fp8.rows(d_val + r * row_stride, d_scl ? d_scl + r : nullptr, xs, inter, count, dst, blk);
+                                        mapped_fp8.rows(dv.values + r * dv.row_stride, dv.scales ? dv.scales + r : nullptr, xs, inter, count, dst, dv.blk);
                                     for (int m = 0; m < count; ++m)
                                         out_ptrs[m][r] = dst[m];
                                 }
@@ -2043,20 +2014,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                             continue;
                         }
                         if (fp8_batched) {
-                            const bool blk = jobs[ids[0]].down != nullptr;
-                            const uint8_t* d_val = nullptr;
-                            const float* d_scl = nullptr;
-                            size_t row_stride = 0;
-                            if (blk) {
-                                d_val = jobs[ids[0]].down;
-                                row_stride = down_stride;
-                            } else {
-                                const int expert = indices[jobs[ids[0]].row];
-                                const auto& dm = mapped_fp8.down[expert];
-                                d_val = dm.values.bytes().data();
-                                d_scl = reinterpret_cast<const float*>(dm.block_scales.bytes().data());
-                                row_stride = static_cast<size_t>(inter);
-                            }
+                            const auto dv = resolve_fp8_down(jobs[ids[0]]);
                             const float* xs[kMaxMappedTile];
                             for (int m = 0; m < count; ++m)
                                 xs[m] = act.data() + static_cast<size_t>(ids[m]) * inter;
@@ -2064,16 +2022,16 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                                 float* out_ptrs[kMaxMappedTile];
                                 for (int m = 0; m < count; ++m)
                                     out_ptrs[m] = dots + static_cast<size_t>(ids[m]) * width;
-                                mapped_fp8.down_chunk(d_val, d_scl, xs, inter, count,
-                                                      static_cast<int>(row), static_cast<int>(row + channels), out_ptrs, blk);
+                                mapped_fp8.down_chunk(dv.values, dv.scales, xs, inter, count,
+                                                      static_cast<int>(row), static_cast<int>(row + channels), out_ptrs, dv.blk);
                             } else {
                                 for (int c = 0; c < channels; ++c) {
                                     float dst[kMaxMappedTile];
                                     const size_t r = static_cast<size_t>(row + c);
                                     if (count == 1)
-                                        dst[0] = mapped_fp8.dot(d_val + r * row_stride, d_scl ? d_scl + r : nullptr, xs[0], inter, blk);
+                                        dst[0] = mapped_fp8.dot(dv.values + r * dv.row_stride, dv.scales ? dv.scales + r : nullptr, xs[0], inter, dv.blk);
                                     else
-                                        mapped_fp8.rows(d_val + r * row_stride, d_scl ? d_scl + r : nullptr, xs, inter, count, dst, blk);
+                                        mapped_fp8.rows(dv.values + r * dv.row_stride, dv.scales ? dv.scales + r : nullptr, xs, inter, count, dst, dv.blk);
                                     for (int m = 0; m < count; ++m)
                                         dots[static_cast<size_t>(ids[m]) * width + c] = dst[m];
                                 }

@@ -135,6 +135,7 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
         std::array<void*, max_copies> destinations{};
         std::array<void*, max_copies> sources{};
         std::array<size_t, max_copies> sizes{};
+        std::array<size_t, max_copies> dst_groups{};
         size_t count = 0, used = 0;
         slot.task_count = 0;
         const auto pack_start = Clock::now();
@@ -159,6 +160,7 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             }
             destinations[count] = copy.destination + offset;
             sources[count] = host;
+            dst_groups[count] = entry;
             sizes[count++] = len;
             used += len;
             offset += len;
@@ -195,9 +197,11 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             while (i < count) {
                 auto* dst = static_cast<uint8_t*>(destinations[i]);
                 auto* src = static_cast<uint8_t*>(sources[i]);
+                const size_t dst_group = dst_groups[i];
                 size_t total_len = sizes[i];
                 ++i;
                 while (i < count &&
+                       dst_groups[i] == dst_group &&
                        static_cast<uint8_t*>(destinations[i]) == dst + total_len &&
                        static_cast<uint8_t*>(sources[i]) == src + total_len) {
                     total_len += sizes[i];

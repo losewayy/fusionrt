@@ -2,6 +2,7 @@
 #include "../src/core/host_pin_budget.h"
 #include "../src/core/unified_cost_planner.h"
 #include "../src/io/direct_mapped_reader.h"
+#include "../src/models/cuda_dma_coalesce.h"
 #include "../src/models/cuda_elastic_pinned_l2.h"
 #include "../src/models/expert_store.h"
 #include "../src/cuda/qwen4_prefill_policy.h"
@@ -505,6 +506,50 @@ void unified_cost_planner_tests() {
                 "Both planes must be contiguous");
         run = {dst, src, 2, 0};
         require(!run.can_extend(dst + 2, src + 2), "DMA must stop at a pinned allocation boundary");
+    }
+
+    // DMA CopyOp coalescing must respect dst_id, src_id, and src_dev continuity.
+    {
+        uint8_t src[8]{}, src_dev[8]{}, dst[8]{};
+        std::vector<fusionrt::CopyOp> ops;
+
+        // Contiguous dst/src/src_dev with identical dst_id & src_id MUST coalesce.
+        fusionrt::append_coalesced(ops, dst, src, src_dev, 2, 0, 3);
+        fusionrt::append_coalesced(ops, dst + 2, src + 2, src_dev + 2, 2, 0, 3);
+        require(ops.size() == 1 && ops[0].bytes == 4 && ops[0].dst_id == 0 && ops[0].src_id == 3,
+                "Contiguous DMA spans with identical allocation IDs must coalesce");
+
+        // Different src_id (e.g. slab 0 vs slab 1) MUST NOT coalesce even if addresses are contiguous.
+        fusionrt::append_coalesced(ops, dst + 4, src + 4, src_dev + 4, 1, 0, 6);
+        require(ops.size() == 2 && ops[1].src_id == 6,
+                "Contiguous DMA spans across different slabs must not coalesce");
+
+        // Backup vs slab (negative vs non-negative src_id) MUST NOT coalesce.
+        fusionrt::append_coalesced(ops, dst + 5, src + 5, src_dev + 5, 1, 0, -1);
+        require(ops.size() == 3 && ops[2].src_id == -1,
+                "Contiguous DMA spans across backup and slab must not coalesce");
+
+        // Different dst_id (plane 0 vs plane 1) MUST NOT coalesce even with identical src_id.
+        fusionrt::append_coalesced(ops, dst + 6, src + 6, src_dev + 6, 1, 1, -1);
+        require(ops.size() == 4 && ops[3].dst_id == 1,
+                "Contiguous DMA spans across different destination planes must not coalesce");
+
+        // src_dev mismatch / presence mismatch MUST NOT coalesce.
+        fusionrt::append_coalesced(ops, dst + 7, src + 7, nullptr, 1, 1, -1);
+        require(ops.size() == 5 && ops[4].src_dev == nullptr,
+                "DMA coalescing must preserve src_dev nullness matching");
+
+        ops.clear();
+        fusionrt::append_coalesced(ops, dst, src, src_dev, 2, 1, 2);
+        fusionrt::append_coalesced(ops, dst + 2, src + 2, src_dev + 3, 2, 1, 2);
+        require(ops.size() == 2,
+                "DMA coalescing must reject non-contiguous src_dev aliases");
+
+        ops.clear();
+        fusionrt::append_coalesced(ops, dst, src, nullptr, 2, 2, 2);
+        fusionrt::append_coalesced(ops, dst + 2, src + 2, nullptr, 2, 2, 2);
+        require(ops.size() == 1 && ops[0].bytes == 4 && ops[0].src_dev == nullptr,
+                "Contiguous DMA spans with both src_dev null and matching IDs must coalesce");
     }
 
     // 7. Elastic pinned L2 physical floor and borrow-cover width (no hardcoded 5632 MiB or 1500 slots).
