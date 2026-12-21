@@ -423,6 +423,8 @@ fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --pre
 
 设置 `FUSIONRT_PREFILL_PROFILE=1` 后，Qwen4 的非图路径会输出 `PREFILL_PROF` 和 `PREFILL_INNER` 分段时间。符合 CUDA Graph 执行条件的调用跳过同步分段计时，避免打断捕获。日志中的 `PREFILL_GRAPH` 表示该宽度至少成功捕获了一个片段。仍需检查后续是否有捕获失败或回退日志。诊断会改变同步和调度，测端到端速度前请移除该环境变量并重启进程。
 
+排查 Qwen4 的预填数值差异时，可在启动前设 `FUSIONRT_CANONICAL_PREFILL=1`。此模式在共享专家窗口中禁用随驻留和耗时变化的 CPU 分担，可能增加短提示的预填延迟。它使用独立的磁盘缓存版本，旧版该模式的快照需重新生成。比较恢复与重算时仍要保持相同的分段位置，不同长度的计算块可能走不同的内核。
+
 ### Vulkan Q4_K INT8 预填充对照
 
 `FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` 为符合条件的 Vulkan 文本模型 Q4_K 线性层启用 KHR INT8 候选。设备需支持 16×16×32 的 INT8×INT8→INT32 合作矩阵和 subgroup32 算术。候选覆盖每批 16–512 行、输出宽度至少 32、K 为 256 的倍数的连续矩阵。激活工作区上限为 32 MiB，每个 K32 激活块打包一次，供全部输出 tile 复用。其他形状沿用原有调度。

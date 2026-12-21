@@ -89,7 +89,7 @@ inline constexpr size_t qsa_dequant_scratch_bytes(
     return (packed_cells ? plane_bytes : plane_bytes * 2) + (16ULL << 20);
 }
 
-inline constexpr uint64_t kCacheRecipe = 0x4652544350463031ULL;
+inline constexpr uint64_t kCacheRecipe = 0x4652544350463032ULL;
 inline bool enabled() noexcept {
     static const bool value = [] {
         const char* env = std::getenv("FUSIONRT_CANONICAL_PREFILL");

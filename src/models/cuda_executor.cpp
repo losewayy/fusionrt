@@ -499,6 +499,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const int end = start_pos + count;
     const auto& pools = weights_.moe_pools();
     CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
+    // Adaptive CPU routing depends on current residency and observed timings.
+    // Keep it out of both shared-window paths for reproducible prompt state.
+    const bool allow_adaptive_share = !(weights_.config().qwen4exp.enabled() && qwen4_prefill::enabled());
     std::unique_ptr<CudaPromptSuffix> prompt_suffix;
     CudaArena::BorrowedScope borrowed_scratch_scope;
     // A cached system prompt can leave one dense image sweep. Unlike a short
@@ -718,7 +721,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
             const bool rows_ok = grouped_rows_fit(target_rows, 0);
             if (rows_ok && prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
-                                                    need_scratch, res_hc_bytes, target_rows <= kMoePrefillUntiledRows) &&
+                                                    need_scratch, res_hc_bytes,
+                                                    allow_adaptive_share && target_rows <= kMoePrefillUntiledRows) &&
                 prefill_pool_guard.borrowed_scratch() != nullptr) {
                 // Only the final unreserved tile after an explicit checkpoint
                 // can share this sweep. Leave the live logits row untouched.
@@ -841,7 +845,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
         prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes,
                                  /*require_shared=*/count < kWindowPrefillRows, 0, 0,
-                                 !(layered && capacity > kMoePrefillUntiledRows));
+                                 allow_adaptive_share && !(layered && capacity > kMoePrefillUntiledRows));
     }
     bool route_tail = false;
     for (int begin = 0; begin < count;) {
