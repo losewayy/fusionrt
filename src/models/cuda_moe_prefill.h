@@ -5,6 +5,7 @@
 #include "fusionrt/cost_model.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../cuda/matmul/moe_window_mmq.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -15,6 +16,13 @@ namespace fusionrt {
 inline int resident_expert_slot(int expert, int experts, std::span<const int32_t> mapping) {
     if (expert < 0 || expert >= experts) return -1;
     return mapping.empty() ? expert : mapping[expert];
+}
+
+inline cuda_ops::MoeExpertOptions moe_expert_options(const CudaSparseMoELayer& layer) {
+    const auto& cfg = layer.cfg;
+    return {cfg.swiglu_limit, cfg.swiglu_alpha, cfg.swiglu_up_bias, cfg.scale_expert_input,
+            layer.experts_gate_up_bias.data ? layer.experts_gate_up_bias.ptr<float>() : nullptr,
+            layer.experts_down_bias.data ? layer.experts_down_bias.ptr<float>() : nullptr};
 }
 
 inline size_t streamed_expert_stride(const CudaSparseMoELayer& layer, const CudaContext& ctx,
@@ -29,14 +37,19 @@ inline size_t streamed_expert_stride(const CudaSparseMoELayer& layer, const Cuda
     const int64_t borrowed = layer.borrowed_gate_up_w.data ? layer.borrowed_gate_up_w.shape[0] : 0;
     const int64_t host_count = layer.expert_to_slot.empty()
         ? int64_t{layer.cfg.num_experts} - layer.cfg.gpu_resident_experts + borrowed : layer.cfg.num_experts;
+    const auto gate_type = layer.cpu_gate_up_w.desc.dtype;
+    const bool fp = cuda_ops::float_moe_projections(gate_type,
+        layer.cpu_up_w.desc.ndim ? layer.cpu_up_w.desc.dtype : gate_type, layer.cpu_down_w.desc.dtype);
+    if (moe_expert_options(layer).active() || inter > INT_MAX / 2 ||
+        layer.cfg.top_k <= 0 || layer.cfg.top_k > layer.cfg.num_experts) return 0;
     const auto expert_bytes = [&](const HostTensor& weight, int64_t out, int64_t in) -> size_t {
         const auto& d = weight.desc;
         // MMQ reads whole codec and activation blocks. Output tiles may have tails.
         if (d.ndim != 3 || d.shape[0] != host_count || d.shape[1] != out || d.shape[2] != in ||
             host_count <= 0 || out <= 0 || out > INT_MAX || in <= 0 ||
-            !supports_cuda_mmq_prefill(d.dtype) ||
+            (!fp && !supports_cuda_mmq_prefill(d.dtype)) ||
             in % dtype_block_size(d.dtype) || in % dtype_block_size(DType::Q8_1) ||
-            d.hadamard_block || weight.hadamard_signs || d.byte_offset || !d.is_contiguous() ||
+            d.hadamard_block || d.hadamard_signs || weight.hadamard_signs || d.byte_offset || !d.is_contiguous() ||
             d.nbytes() > weight.bytes().size()) return 0;
         return detail::checked_align_up(d.nbytes() / host_count, size_t{256});
     };

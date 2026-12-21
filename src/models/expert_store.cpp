@@ -21,6 +21,7 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
     const auto experts = static_cast<int64_t>(encoded_[0].size());
     if (!experts || encoded_[2].empty()) throw std::invalid_argument("Incomplete encoded expert bank");
     bool modelopt = true;
+    bool ch_fp8 = true;
     for (size_t p = 0; p < encoded_.size(); ++p) {
         const auto& plane = encoded_[p];
         if (plane.empty()) continue;
@@ -43,11 +44,22 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
                     throw std::invalid_argument("Invalid ModelOpt NVFP4 expert views");
             }
             modelopt &= native;
+            const bool fp8 = expert.layout == MappedWeightLayout::ChannelFp8;
+            if (fp8) {
+                const auto count = static_cast<size_t>(expert.desc.numel());
+                if (d.dtype != DType::F8_E4M3_SCALED || (d.shape[1] % 128) != 0 ||
+                    expert.values.bytes().size() != count ||
+                    expert.block_scales.bytes().empty() ||
+                    expert.block_scales.bytes().size() != static_cast<size_t>(d.shape[0]) * sizeof(float))
+                    throw std::invalid_argument("Invalid ChannelFp8 expert views");
+            }
+            ch_fp8 &= fp8;
         }
         planes_[p].desc = Tensor::make_contiguous({experts, d.shape[0], d.shape[1]}, d.dtype, Backend::CPU);
         sizes_[p] = d.nbytes();
     }
     modelopt_nvfp4_ = modelopt;
+    channel_fp8_ = ch_fp8;
 }
 
 CpuMoeMappedNvfp4 ExpertStore::cpu_mapped_nvfp4(CpuMoeMode mode) const {
@@ -55,6 +67,15 @@ CpuMoeMappedNvfp4 ExpertStore::cpu_mapped_nvfp4(CpuMoeMode mode) const {
         if (const auto dot = cpu_moe_mapped_nvfp4_dot(mode))
             return {encoded_[0], encoded_[1], encoded_[2], dot, cpu_moe_mapped_nvfp4_rows(mode),
                     cpu_moe_mapped_nvfp4_gate_up_chunk(mode), cpu_moe_mapped_nvfp4_down_chunk(mode)};
+    }
+    return {};
+}
+
+CpuMoeMappedFp8 ExpertStore::cpu_mapped_fp8(CpuMoeMode mode) const {
+    if (channel_fp8_) {
+        if (const auto dot = cpu_moe_mapped_fp8_dot(mode))
+            return {encoded_[0], encoded_[1], encoded_[2], dot, cpu_moe_mapped_fp8_rows(mode),
+                    cpu_moe_mapped_fp8_gate_up_chunk(mode), cpu_moe_mapped_fp8_down_chunk(mode)};
     }
     return {};
 }

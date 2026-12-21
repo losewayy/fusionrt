@@ -10,6 +10,7 @@ class CpuWorkers;
 struct CpuMoeWorkspace;
 struct CpuMoeL2Slabs;
 struct CpuMoeMappedNvfp4;
+struct CpuMoeMappedFp8;
 enum class CpuMoeMode;
 
 // Immutable mapped weight bank for one routed layer. Residency does not
@@ -62,13 +63,16 @@ public:
     // Matrix and scale spans stay owned by the store, including while
     // resident experts are temporarily borrowed for prompt scratch.
     MappedWeightLayout mapped_layout() const noexcept {
-        return modelopt_nvfp4_ ? MappedWeightLayout::ModelOptNvfp4 : MappedWeightLayout::Other;
+        if (modelopt_nvfp4_) return MappedWeightLayout::ModelOptNvfp4;
+        if (channel_fp8_) return MappedWeightLayout::ChannelFp8;
+        return MappedWeightLayout::Other;
     }
     const MappedQuantizedMatrix& mapped_expert(size_t plane, size_t id) const {
         return encoded_.at(plane).at(id);
     }
 
     CpuMoeMappedNvfp4 cpu_mapped_nvfp4(CpuMoeMode mode) const;
+    CpuMoeMappedFp8 cpu_mapped_fp8(CpuMoeMode mode) const;
 
     // Only the unique experts used by this CPU call are packed into ordinary
     // scratch, never the model's entire cold complement.
@@ -85,6 +89,7 @@ private:
     const EncodedPlanes encoded_{};
     std::array<size_t, 3> sizes_{};
     bool modelopt_nvfp4_ = false;
+    bool channel_fp8_ = false;
 };
 
 }  // namespace fusionrt

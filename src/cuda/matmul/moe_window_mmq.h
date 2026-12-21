@@ -5,6 +5,11 @@
 
 namespace fusionrt::cuda_ops {
 
+// Keep mixed integer/float projections on the existing indexed path.
+inline bool float_moe_projections(DType gate, DType up, DType down) {
+    return dtype_is_fp8(gate) && dtype_is_fp8(up) && dtype_is_fp8(down);
+}
+
 inline bool native_fp4_moe(DType type) {
     return (type == DType::NVFP4 || type == DType::NVFP4_SCALED) && nvfp4_native_supported();
 }

@@ -3,6 +3,7 @@
 #include "../core/moe_window_layout.h"
 #include "../core/elastic_working_set.h"
 #include "cuda_dispatch.h"
+#include "cuda_moe_prefill.h"
 #include "cuda_moe_pool.h"
 #include "expert_store.h"
 
@@ -118,6 +119,7 @@ std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
     const int min_rows = cuda_mmq_prefill_min_rows(ctx);
     for (const auto& layer : ordered_layers) {
         const auto& cfg = layer.cfg;
+        if (moe_expert_options(layer).active()) return {};
         if (!cuda_ops::moe_grouped_window_fits(layer.gpu_gate_up_w, layer.gpu_up_w, layer.gpu_down_w,
                 min_rows, cfg.hidden_size, cfg.intermediate_size, cfg.top_k, cfg.num_experts,
                 {layer.gate_scale.ptr<float>(), layer.up_scale.ptr<float>()}, workspace_for_moe)) return {};

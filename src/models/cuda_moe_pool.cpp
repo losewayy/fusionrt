@@ -2003,13 +2003,15 @@ bool CudaMoePool::poll_async_layer(int l) {
         CpuMoeL2Slabs l2s{};
         const CpuMoeL2Slabs* l2_ptr = nullptr;
         CpuMoeMappedNvfp4 mapped;
+        CpuMoeMappedFp8 mapped_fp8;
         if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
             mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
+            if (!mapped) mapped_fp8 = layer->expert_store->cpu_mapped_fp8(cpu_mode);
         }
-        const bool can_partial_l2 = static_cast<bool>(mapped) || !layer->cpu_gate_up_w.bytes().empty();
+        const bool can_partial_l2 = static_cast<bool>(mapped) || static_cast<bool>(mapped_fp8) || !layer->cpu_gate_up_w.bytes().empty();
         if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s, /*allow_partial=*/can_partial_l2)) {
             l2_ptr = &l2s;
-        } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
+        } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped && !mapped_fp8) {
             layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
                 routes, first_cold, mapping, {}, l2s);
             l2_ptr = &l2s;
@@ -2039,7 +2041,7 @@ bool CudaMoePool::poll_async_layer(int l) {
             cpu_mode, layer->geglu,
             layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
             layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
-            mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, rank_output);
+            mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, rank_output, mapped_fp8);
         if (m->keep_ranks)
             ranked_moe::publish(*async_cpu_ws_, *m, *async_ring, !rank_output.empty());
         std::atomic_thread_fence(std::memory_order_release);

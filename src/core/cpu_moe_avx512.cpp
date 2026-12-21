@@ -710,6 +710,367 @@ CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype) {
     }
 }
 
+namespace {
+
+constexpr int kFp8MaxT = 8;
+
+// Branchless EVEX FP8 E4M3 -> F32 / 256 conversion matching
+// codec_detail::fp8_value<DType::F8_E4M3> across all 256 code points
+// (+0.0, -0.0, subnormals, normals, +-448, +qNaN 0x7fc00000, -qNaN 0xffc00000).
+// VCVTPH2PS handles FP16 subnormals directly in hardware with zero denormal penalty.
+inline __m512 fp8_e4m3_x16_to_f32_div256(const uint8_t* p) {
+    const __m128i raw8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m256i u16 = _mm256_cvtepu8_epi16(raw8);
+    const __m256i sign_hi = _mm256_slli_epi16(_mm256_and_si256(u16, _mm256_set1_epi16(0x0080)), 8);
+    const __m256i mag = _mm256_and_si256(u16, _mm256_set1_epi16(0x007f));
+    const __m256i h_val = _mm256_or_si256(sign_hi, _mm256_slli_epi16(mag, 7));
+    const __mmask16 is_nan = _mm256_cmpeq_epi16_mask(mag, _mm256_set1_epi16(127));
+    const __m256i h_nan = _mm256_or_si256(sign_hi, _mm256_set1_epi16(0x7e00));
+    const __m256i h = _mm256_mask_blend_epi16(is_nan, h_val, h_nan);
+    return _mm512_cvtph_ps(h);
+}
+
+inline float finish_fp8_scale(float sum, float row_scale) {
+    const float eff = row_scale * 256.0f;
+    return std::isfinite(eff) ? (sum * eff) : ((sum * row_scale) * 256.0f);
+}
+
+inline float load_fp8_scale(const float* p) {
+    float s = 0.0f;
+    std::memcpy(&s, p, sizeof(float));
+    return s;
+}
+
+template <bool BlockPacked>
+float avx512_fp8_dot_impl(const uint8_t* w, const float* row_scale_ptr,
+                          const float* input, int cols) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0) return 0.0f;
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    float row_scale = 0.0f;
+    if constexpr (BlockPacked) std::memcpy(&row_scale, w + 128, sizeof(float));
+    else row_scale = load_fp8_scale(row_scale_ptr);
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
+    for (int b = 0; b < nblocks; ++b) {
+        const uint8_t* wp = w + static_cast<size_t>(b) * kBlockStep;
+        const float* xp = input + static_cast<size_t>(b) * 128;
+        acc0 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 0), _mm512_loadu_ps(xp + 0), acc0);
+        acc1 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 16), _mm512_loadu_ps(xp + 16), acc1);
+        acc2 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 32), _mm512_loadu_ps(xp + 32), acc2);
+        acc3 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 48), _mm512_loadu_ps(xp + 48), acc3);
+        acc0 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 64), _mm512_loadu_ps(xp + 64), acc0);
+        acc1 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 80), _mm512_loadu_ps(xp + 80), acc1);
+        acc2 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 96), _mm512_loadu_ps(xp + 96), acc2);
+        acc3 = _mm512_fmadd_ps(fp8_e4m3_x16_to_f32_div256(wp + 112), _mm512_loadu_ps(xp + 112), acc3);
+    }
+    const __m512 sum = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    return finish_fp8_scale(_mm512_reduce_add_ps(sum), row_scale);
+}
+
+template <int R, int NT, bool BlockPacked>
+inline void avx512_fp8_rows_dot_f32(const uint8_t* const* w_ptrs, const float* row_scales,
+                                    int nblocks, const float* const* inputs, float (*res)[kFp8MaxT]) {
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    float scales[R];
+    for (int k = 0; k < R; ++k) {
+        if constexpr (BlockPacked) std::memcpy(&scales[k], w_ptrs[k] + 128, sizeof(float));
+        else scales[k] = row_scales[k];
+    }
+    __m512 acc[R][NT];
+    for (int k = 0; k < R; ++k)
+        for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
+    for (int b = 0; b < nblocks; ++b) {
+        const size_t blk_off = static_cast<size_t>(b) * kBlockStep;
+        const size_t x_base = static_cast<size_t>(b) * 128;
+        for (int j = 0; j < 128; j += 16) {
+            __m512 w[R];
+            for (int k = 0; k < R; ++k) w[k] = fp8_e4m3_x16_to_f32_div256(w_ptrs[k] + blk_off + j);
+            for (int t = 0; t < NT; ++t) {
+                const __m512 x = _mm512_loadu_ps(inputs[t] + x_base + j);
+                for (int k = 0; k < R; ++k) acc[k][t] = _mm512_fmadd_ps(w[k], x, acc[k][t]);
+            }
+        }
+    }
+    for (int k = 0; k < R; ++k)
+        for (int t = 0; t < NT; ++t)
+            res[k][t] = finish_fp8_scale(_mm512_reduce_add_ps(acc[k][t]), scales[k]);
+}
+
+template <int Rows, bool BlockPacked>
+void avx512_fp8_rows_impl(const uint8_t* w, const float* row_scale_ptr,
+                          const float* const* inputs, int cols, float* out) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0) {
+        for (int m = 0; m < Rows; ++m) out[m] = 0.0f;
+        return;
+    }
+    const float sc = BlockPacked ? 0.0f : load_fp8_scale(row_scale_ptr);
+    const uint8_t* wp[1] = {w};
+    float res[1][kFp8MaxT];
+    avx512_fp8_rows_dot_f32<1, Rows, BlockPacked>(wp, &sc, nblocks, inputs, res);
+    for (int m = 0; m < Rows; ++m) out[m] = res[0][m];
+}
+
+template <int NT, bool BlockPacked>
+void avx512_fp8_gate_up_chunk_impl(
+    const uint8_t* g_w, const float* g_scales,
+    const uint8_t* u_w, const float* u_scales,
+    const float* const* inputs, int cols,
+    int row_begin, int row_end, int up_row_offset,
+    bool geglu, float g_proj_scale, float u_proj_scale,
+    float* const* acts) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0 || row_begin >= row_end) return;
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    const size_t row_stride = static_cast<size_t>(nblocks) * kBlockStep;
+    int r = row_begin;
+    if constexpr (NT == 1) {
+        float res[4][kFp8MaxT];
+        for (; r + 2 <= row_end; r += 2) {
+            const size_t gr0 = static_cast<size_t>(r);
+            const size_t ur0 = static_cast<size_t>(up_row_offset + r);
+            if (r + 4 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(g_w + (gr0 + 2) * row_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(u_w + (ur0 + 2) * row_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[4] = {
+                g_w + gr0 * row_stride, g_w + (gr0 + 1) * row_stride,
+                u_w + ur0 * row_stride, u_w + (ur0 + 1) * row_stride
+            };
+            const float sc[4] = {
+                BlockPacked ? 0.0f : load_fp8_scale(g_scales + gr0),
+                BlockPacked ? 0.0f : load_fp8_scale(g_scales + gr0 + 1),
+                BlockPacked ? 0.0f : load_fp8_scale(u_scales + ur0),
+                BlockPacked ? 0.0f : load_fp8_scale(u_scales + ur0 + 1)
+            };
+            avx512_fp8_rows_dot_f32<4, NT, BlockPacked>(wp, sc, nblocks, inputs, res);
+            acts[0][r] = activate_glu(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r + 1] = activate_glu(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
+        }
+    }
+    if constexpr (NT <= 4) {
+        float res2[2][kFp8MaxT];
+        for (; r < row_end; ++r) {
+            const size_t gr = static_cast<size_t>(r);
+            const size_t ur = static_cast<size_t>(up_row_offset + r);
+            if (r + 2 < row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(g_w + (gr + 2) * row_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(u_w + (ur + 2) * row_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[2] = {g_w + gr * row_stride, u_w + ur * row_stride};
+            const float sc[2] = {
+                BlockPacked ? 0.0f : load_fp8_scale(g_scales + gr),
+                BlockPacked ? 0.0f : load_fp8_scale(u_scales + ur)
+            };
+            avx512_fp8_rows_dot_f32<2, NT, BlockPacked>(wp, sc, nblocks, inputs, res2);
+            for (int t = 0; t < NT; ++t)
+                acts[t][r] = activate_glu(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
+        }
+    } else {
+        float resg[1][kFp8MaxT];
+        float resu[1][kFp8MaxT];
+        for (; r < row_end; ++r) {
+            const size_t gr = static_cast<size_t>(r);
+            const size_t ur = static_cast<size_t>(up_row_offset + r);
+            if (r + 2 < row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(g_w + (gr + 2) * row_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(u_w + (ur + 2) * row_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wpg[1] = {g_w + gr * row_stride};
+            const uint8_t* wpu[1] = {u_w + ur * row_stride};
+            const float sg = BlockPacked ? 0.0f : load_fp8_scale(g_scales + gr);
+            const float su = BlockPacked ? 0.0f : load_fp8_scale(u_scales + ur);
+            avx512_fp8_rows_dot_f32<1, NT, BlockPacked>(wpg, &sg, nblocks, inputs, resg);
+            avx512_fp8_rows_dot_f32<1, NT, BlockPacked>(wpu, &su, nblocks, inputs, resu);
+            for (int t = 0; t < NT; ++t)
+                acts[t][r] = activate_glu(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
+        }
+    }
+}
+
+template <int NT, bool BlockPacked>
+void avx512_fp8_down_chunk_impl(
+    const uint8_t* d_w, const float* d_scales,
+    const float* const* inputs, int cols,
+    int row_begin, int row_end,
+    float* const* outs) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0 || row_begin >= row_end) return;
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    const size_t row_stride = static_cast<size_t>(nblocks) * kBlockStep;
+    int r = row_begin;
+    if constexpr (NT == 1) {
+        float res4[4][kFp8MaxT];
+        for (; r + 4 <= row_end; r += 4) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 8 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(d_w + (rr + 4) * row_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(d_w + (rr + 6) * row_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[4] = {
+                d_w + rr * row_stride, d_w + (rr + 1) * row_stride,
+                d_w + (rr + 2) * row_stride, d_w + (rr + 3) * row_stride
+            };
+            const float sc[4] = {
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr),
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr + 1),
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr + 2),
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr + 3)
+            };
+            avx512_fp8_rows_dot_f32<4, NT, BlockPacked>(wp, sc, nblocks, inputs, res4);
+            const int o = r - row_begin;
+            outs[0][o + 0] = res4[0][0];
+            outs[0][o + 1] = res4[1][0];
+            outs[0][o + 2] = res4[2][0];
+            outs[0][o + 3] = res4[3][0];
+        }
+    }
+    if constexpr (NT <= 4) {
+        float res2[2][kFp8MaxT];
+        for (; r + 2 <= row_end; r += 2) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 4 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(d_w + (rr + 2) * row_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[2] = {d_w + rr * row_stride, d_w + (rr + 1) * row_stride};
+            const float sc[2] = {
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr),
+                BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr + 1)
+            };
+            avx512_fp8_rows_dot_f32<2, NT, BlockPacked>(wp, sc, nblocks, inputs, res2);
+            const int o = r - row_begin;
+            for (int t = 0; t < NT; ++t) {
+                outs[t][o] = res2[0][t];
+                outs[t][o + 1] = res2[1][t];
+            }
+        }
+    }
+    float res1[1][kFp8MaxT];
+    for (; r < row_end; ++r) {
+        const size_t rr = static_cast<size_t>(r);
+        if (r + 2 < row_end) {
+            _mm_prefetch(reinterpret_cast<const char*>(d_w + (rr + 2) * row_stride), _MM_HINT_T0);
+        }
+        const uint8_t* wp[1] = {d_w + rr * row_stride};
+        const float sc = BlockPacked ? 0.0f : load_fp8_scale(d_scales + rr);
+        avx512_fp8_rows_dot_f32<1, NT, BlockPacked>(wp, &sc, nblocks, inputs, res1);
+        const int o = r - row_begin;
+        for (int t = 0; t < NT; ++t) outs[t][o] = res1[0][t];
+    }
+}
+
+template <bool BlockPacked>
+void avx512_fp8_rows_dispatch(const uint8_t* w, const float* row_scale,
+                              const float* const* inputs, int cols, int count, float* out) {
+    for (int i = 0; i < count;) {
+        const int n = std::min(kFp8MaxT, count - i);
+        switch (n) {
+            case 1: avx512_fp8_rows_impl<1, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 2: avx512_fp8_rows_impl<2, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 3: avx512_fp8_rows_impl<3, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 4: avx512_fp8_rows_impl<4, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 5: avx512_fp8_rows_impl<5, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 6: avx512_fp8_rows_impl<6, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 7: avx512_fp8_rows_impl<7, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            default: avx512_fp8_rows_impl<8, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+        }
+        i += n;
+    }
+}
+
+template <bool BlockPacked>
+void avx512_fp8_gate_up_dispatch(
+    const uint8_t* g_w, const float* g_scales,
+    const uint8_t* u_w, const float* u_scales,
+    const float* const* inputs, int cols, int count,
+    int row_begin, int row_end, int up_row_offset,
+    bool geglu, float g_proj_scale, float u_proj_scale,
+    float* const* acts) {
+    for (int i = 0; i < count;) {
+        const int n = std::min(kFp8MaxT, count - i);
+        switch (n) {
+            case 1: avx512_fp8_gate_up_chunk_impl<1, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 2: avx512_fp8_gate_up_chunk_impl<2, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 3: avx512_fp8_gate_up_chunk_impl<3, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 4: avx512_fp8_gate_up_chunk_impl<4, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 5: avx512_fp8_gate_up_chunk_impl<5, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 6: avx512_fp8_gate_up_chunk_impl<6, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            case 7: avx512_fp8_gate_up_chunk_impl<7, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            default: avx512_fp8_gate_up_chunk_impl<8, BlockPacked>(g_w, g_scales, u_w, u_scales, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+        }
+        i += n;
+    }
+}
+
+template <bool BlockPacked>
+void avx512_fp8_down_dispatch(
+    const uint8_t* d_w, const float* d_scales,
+    const float* const* inputs, int cols, int count,
+    int row_begin, int row_end,
+    float* const* outs) {
+    for (int i = 0; i < count;) {
+        const int n = std::min(kFp8MaxT, count - i);
+        switch (n) {
+            case 1: avx512_fp8_down_chunk_impl<1, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 2: avx512_fp8_down_chunk_impl<2, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 3: avx512_fp8_down_chunk_impl<3, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 4: avx512_fp8_down_chunk_impl<4, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 5: avx512_fp8_down_chunk_impl<5, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 6: avx512_fp8_down_chunk_impl<6, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            case 7: avx512_fp8_down_chunk_impl<7, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+            default: avx512_fp8_down_chunk_impl<8, BlockPacked>(d_w, d_scales, inputs + i, cols, row_begin, row_end, outs + i); break;
+        }
+        i += n;
+    }
+}
+
+}  // namespace
+
+CpuMoeMappedFp8::Dot cpu_moe_avx512_mapped_fp8_dot() {
+    return [](const uint8_t* w, const float* row_scale, const float* input, int cols, bool block_packed) {
+        return block_packed ? avx512_fp8_dot_impl<true>(w, row_scale, input, cols)
+                            : avx512_fp8_dot_impl<false>(w, row_scale, input, cols);
+    };
+}
+
+CpuMoeMappedFp8::Rows cpu_moe_avx512_mapped_fp8_rows() {
+    return [](const uint8_t* w, const float* row_scale, const float* const* inputs,
+              int cols, int count, float* out, bool block_packed) {
+        if (block_packed) avx512_fp8_rows_dispatch<true>(w, row_scale, inputs, cols, count, out);
+        else avx512_fp8_rows_dispatch<false>(w, row_scale, inputs, cols, count, out);
+    };
+}
+
+CpuMoeMappedFp8::GateUpChunk cpu_moe_avx512_mapped_fp8_gate_up_chunk() {
+    return [](const uint8_t* g_w, const float* g_scales,
+              const uint8_t* u_w, const float* u_scales,
+              const float* const* inputs, int cols, int count,
+              int row_begin, int row_end, int up_row_offset,
+              bool geglu, float g_proj_scale, float u_proj_scale,
+              float* const* acts, bool block_packed) {
+        if (block_packed)
+            avx512_fp8_gate_up_dispatch<true>(g_w, g_scales, u_w, u_scales, inputs, cols, count,
+                                              row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts);
+        else
+            avx512_fp8_gate_up_dispatch<false>(g_w, g_scales, u_w, u_scales, inputs, cols, count,
+                                               row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts);
+    };
+}
+
+CpuMoeMappedFp8::DownChunk cpu_moe_avx512_mapped_fp8_down_chunk() {
+    return [](const uint8_t* d_w, const float* d_scales,
+              const float* const* inputs, int cols, int count,
+              int row_begin, int row_end, float* const* outs, bool block_packed) {
+        if (block_packed)
+            avx512_fp8_down_dispatch<true>(d_w, d_scales, inputs, cols, count, row_begin, row_end, outs);
+        else
+            avx512_fp8_down_dispatch<false>(d_w, d_scales, inputs, cols, count, row_begin, row_end, outs);
+    };
+}
+
 namespace cpu_moe_repack {
 namespace {
 

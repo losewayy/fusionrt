@@ -444,6 +444,122 @@ CpuMoeMappedNvfp4::Rows cpu_moe_avx2_mapped_nvfp4_rows() {
 #endif
 }
 
+#ifdef __AVX2__
+namespace {
+
+// Exact branchless bias-add FP8 E4M3 -> F32 conversion without F16C or
+// subnormal F32 penalties, matching codec_detail::fp8_value<DType::F8_E4M3>
+// across all 256 code points (+0.0, -0.0, subnormals, normals, +-448, +-qNaN).
+inline __m256 fp8_e4m3_x8_to_f32(const uint8_t* p) {
+    const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    const __m256i u = _mm256_cvtepu8_epi32(raw);
+    const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x80)), 24);
+    const __m256i mag = _mm256_and_si256(u, _mm256_set1_epi32(0x7f));
+    const __m256i norm_bits = _mm256_add_epi32(_mm256_set1_epi32(0x3c000000), _mm256_slli_epi32(mag, 20));
+    const __m256i sub_bits = _mm256_or_si256(_mm256_set1_epi32(0x3c800000), _mm256_slli_epi32(mag, 20));
+    const __m256 sub_f = _mm256_sub_ps(_mm256_castsi256_ps(sub_bits), _mm256_set1_ps(1.0f / 64.0f));
+    const __m256 is_sub = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), mag));
+    __m256 val = _mm256_blendv_ps(_mm256_castsi256_ps(norm_bits), sub_f, is_sub);
+    const __m256 is_nan = _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, _mm256_set1_epi32(127)));
+    val = _mm256_blendv_ps(val, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000)), is_nan);
+    return _mm256_or_ps(val, _mm256_castsi256_ps(sign));
+}
+
+inline float load_fp8_scale(const float* p) {
+    float s = 0.0f;
+    std::memcpy(&s, p, sizeof(float));
+    return s;
+}
+
+template <bool BlockPacked>
+float avx2_mapped_fp8_dot_impl(const uint8_t* w, const float* row_scale_ptr,
+                               const float* input, int cols) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0) return 0.0f;
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    float row_scale = 0.0f;
+    if constexpr (BlockPacked) std::memcpy(&row_scale, w + 128, sizeof(float));
+    else row_scale = load_fp8_scale(row_scale_ptr);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int b = 0; b < nblocks; ++b) {
+        const uint8_t* wp = w + static_cast<size_t>(b) * kBlockStep;
+        const float* xp = input + static_cast<size_t>(b) * 128;
+        for (int j = 0; j < 128; j += 16) {
+            acc0 = _mm256_fmadd_ps(fp8_e4m3_x8_to_f32(wp + j), _mm256_loadu_ps(xp + j), acc0);
+            acc1 = _mm256_fmadd_ps(fp8_e4m3_x8_to_f32(wp + j + 8), _mm256_loadu_ps(xp + j + 8), acc1);
+        }
+    }
+    return horizontal_sum(_mm256_add_ps(acc0, acc1)) * row_scale;
+}
+
+template <int Rows, bool BlockPacked>
+void avx2_mapped_fp8_rows_impl(const uint8_t* w, const float* row_scale_ptr,
+                               const float* const* inputs, int cols, float* out) {
+    const int nblocks = cols / 128;
+    if (nblocks <= 0) {
+        for (int m = 0; m < Rows; ++m) out[m] = 0.0f;
+        return;
+    }
+    constexpr size_t kBlockStep = BlockPacked ? 132 : 128;
+    float row_scale = 0.0f;
+    if constexpr (BlockPacked) std::memcpy(&row_scale, w + 128, sizeof(float));
+    else row_scale = load_fp8_scale(row_scale_ptr);
+    __m256 acc[Rows];
+    for (int m = 0; m < Rows; ++m) acc[m] = _mm256_setzero_ps();
+    for (int b = 0; b < nblocks; ++b) {
+        const uint8_t* wp = w + static_cast<size_t>(b) * kBlockStep;
+        const size_t x_base = static_cast<size_t>(b) * 128;
+        for (int j = 0; j < 128; j += 8) {
+            const __m256 wv = fp8_e4m3_x8_to_f32(wp + j);
+            for (int m = 0; m < Rows; ++m)
+                acc[m] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(inputs[m] + x_base + j), acc[m]);
+        }
+    }
+    for (int m = 0; m < Rows; ++m) out[m] = horizontal_sum(acc[m]) * row_scale;
+}
+
+template <bool BlockPacked>
+void avx2_mapped_fp8_rows_dispatch(const uint8_t* w, const float* row_scale,
+                                   const float* const* inputs, int cols, int count, float* out) {
+    for (int i = 0; i < count;) {
+        const int n = std::min(4, count - i);
+        switch (n) {
+            case 1: avx2_mapped_fp8_rows_impl<1, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 2: avx2_mapped_fp8_rows_impl<2, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            case 3: avx2_mapped_fp8_rows_impl<3, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+            default: avx2_mapped_fp8_rows_impl<4, BlockPacked>(w, row_scale, inputs + i, cols, out + i); break;
+        }
+        i += n;
+    }
+}
+
+}  // namespace
+#endif
+
+CpuMoeMappedFp8::Dot cpu_moe_avx2_mapped_fp8_dot() {
+#ifdef __AVX2__
+    return [](const uint8_t* w, const float* row_scale, const float* input, int cols, bool block_packed) {
+        return block_packed ? avx2_mapped_fp8_dot_impl<true>(w, row_scale, input, cols)
+                            : avx2_mapped_fp8_dot_impl<false>(w, row_scale, input, cols);
+    };
+#else
+    return nullptr;
+#endif
+}
+
+CpuMoeMappedFp8::Rows cpu_moe_avx2_mapped_fp8_rows() {
+#ifdef __AVX2__
+    return [](const uint8_t* w, const float* row_scale, const float* const* inputs,
+              int cols, int count, float* out, bool block_packed) {
+        if (block_packed) avx2_mapped_fp8_rows_dispatch<true>(w, row_scale, inputs, cols, count, out);
+        else avx2_mapped_fp8_rows_dispatch<false>(w, row_scale, inputs, cols, count, out);
+    };
+#else
+    return nullptr;
+#endif
+}
+
 CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
 #ifdef __AVX2__
     const auto visit = []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; };

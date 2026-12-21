@@ -275,6 +275,205 @@ static void test_cuda_layer_prefill_plan() {
     std::cout << "  [PASS] MoE layer-major prefill IR boundary proof\n";
 }
 
+static void test_grouped_float_experts(CudaContext& ctx, int minimum, DType type, bool split) {
+    constexpr int M = 35, H = 256, I = 128, E = 4, K = 3;
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+    CudaSparseMoELayer layer;
+    layer.model_layer_index = 0;
+    layer.cfg.hidden_size = H;
+    layer.cfg.intermediate_size = I;
+    layer.cfg.num_experts = E;
+    layer.cfg.top_k = K;
+    layer.cfg.gpu_resident_experts = 0;
+    layer.cfg.has_shared_expert = false;
+    layer.geglu = split;
+    // Give each row and expert distinct finite FP8 codes. Non-half-exact
+    // scales make inadvertent FP16 staging observable on the scaled path.
+    auto make_plane = [&](int n, int k, uint32_t seed) {
+        HostTensor t({E, n, k}, type);
+        const int block = static_cast<int>(dtype_block_size(type));
+        const size_t stride = dtype_type_size(type);
+        for (size_t j = 0; j < t.storage.size(); j += stride) {
+            for (int i = 0; i < block; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                t.storage[j + i] = static_cast<uint8_t>(((seed >> 24) & 0x8f) | 0x20);
+            }
+            if (type == DType::F8_E4M3_SCALED) {
+                const float scale = (1 + seed % 13) / 17.0f;
+                std::memcpy(t.storage.data() + j + block, &scale, sizeof(scale));
+            }
+        }
+        return t;
+    };
+    layer.cpu_gate_up_w = make_plane(split ? I : 2 * I, H, 1);
+    if (split) layer.cpu_up_w = make_plane(I, H, 2);
+    layer.cpu_down_w = make_plane(H, I, 3);
+    HostTensor input({M, H}, DType::F32), ids({M, K}, DType::I32), weights({M, K}, DType::F32);
+    const auto values = codec_input(M, H);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    // Expert zero has two full 16-route tiles plus a tail. The last row
+    // contains no active route. Dyadic weights isolate projection parity
+    // from contraction of the final route multiply and add.
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            ids.data<int32_t>()[m * K + k] = m == M - 1 ? -1 : (k ? 1 + (m + k) % 3 : 0);
+            weights.data<float>()[m * K + k] = k ? 0.25f : 0.5f;
+        }
+    }
+    const auto x = ctx.upload(input, false), di = ctx.upload(ids, false), dw = ctx.upload(weights, false);
+    constexpr std::array hot{2, 0}, cold{3, 1};
+    HostTensor locations({E}, DType::I32);
+    for (int s = 0; s < E / 2; ++s) {
+        locations.data<int32_t>()[hot[s]] = s;
+        locations.data<int32_t>()[cold[s]] = ~s;
+    }
+    const auto loc = ctx.upload(locations, false);
+    const auto upload = [&](const auto& order) {
+        const auto plane = [&](const HostTensor& t) {
+            if (!t.desc.ndim) return Tensor{};
+            HostTensor bank({static_cast<int64_t>(order.size()), t.desc.shape[1], t.desc.shape[2]}, type);
+            const size_t unit = t.storage.size() / E;
+            for (size_t i = 0; i < order.size(); ++i)
+                std::memcpy(bank.storage.data() + i * unit, t.storage.data() + order[i] * unit, unit);
+            return ctx.upload(bank, false);
+        };
+        return std::array{plane(layer.cpu_gate_up_w), plane(layer.cpu_up_w), plane(layer.cpu_down_w)};
+    };
+    const auto full = upload(std::array{0, 1, 2, 3}), fixed = upload(hot), streamed = upload(cold);
+    const auto ref = cuda_scratch(ctx, {M, H}), out = cuda_scratch(ctx, {M, H});
+    const auto scratch = cuda_scratch(ctx, {M * K, I});
+    // A null arena forces the indexed FP32 oracle, even if Q8 dispatch changes.
+    cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(), full[0].ptr(), type,
+        full[1].ptr(), type, full[2].ptr(), type, dw.ptr<float>(), ref.ptr<float>(), scratch.ptr<float>(),
+        H, I, K, E, ctx.stream(), 0, layer.geglu, nullptr, nullptr, nullptr, M, nullptr);
+    const auto expected = ctx.download(ref);
+    const auto* y = expected.data<float>();
+    if (!std::all_of(y, y + M * H, [](float v) { return std::isfinite(v); }) ||
+        std::all_of(y, y + M * H, [](float v) { return v == 0.f; }))
+        throw std::runtime_error("Degenerate indexed FP8 expert reference");
+    const auto poison = [&]() {
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0xff, out.nbytes(), ctx.stream()));
+    };
+    const auto check = [&](bool launched, const char* path) {
+        if (!launched) throw std::runtime_error(std::string(path) + " declined FP8 expert fixture");
+        const auto actual = ctx.download(out);
+        if (!std::ranges::equal(expected.bytes(), actual.bytes()))
+            throw std::runtime_error(std::string(path) + " differs from indexed FP32 expert projection");
+    };
+    poison();
+    check(cuda_ops::moe_grouped_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
+        full[0], full[1], full[2], out.ptr<float>(), M, H, I, K, E, layer.geglu, arena, ctx.stream()), "Grouped");
+    const auto available = arena.capacity() - detail::checked_align_up(arena.used(), size_t{256});
+    if (!cuda_ops::moe_grouped_window_fits(fixed[0], fixed[1], fixed[2], M, H, I, K, E, {}, available))
+        throw std::runtime_error("FP8 grouped window preflight declined");
+    const cuda_ops::MoeWindowBank bank{loc.ptr<int32_t>(), streamed[0].ptr(), streamed[1].ptr(), streamed[2].ptr()};
+    poison();
+    check(cuda_ops::moe_grouped_window_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
+        fixed[0], fixed[1], fixed[2], bank, out.ptr<float>(), M, H, I, K, E, layer.geglu, arena, ctx.stream()),
+        "Signed window");
+    const auto stride = streamed_expert_stride(layer, ctx, M, minimum);
+    if (!stride) throw std::runtime_error("FP8 cold expert stride declined");
+    const auto bytes = detail::checked_align_up(E * sizeof(int32_t), size_t{256}) + E * stride;
+    const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{2 * bytes, 2, 1});
+    if (!window || !window->can_stream_full_layer(ctx, layer, M, minimum, false))
+        throw std::runtime_error("FP8 full-layer streaming preflight declined");
+    poison();
+    check(window->stream_layer(ctx, layer, M, minimum, {}, nullptr, x.ptr<float>(), di.ptr<int32_t>(),
+        dw.ptr<float>(), out.ptr<float>(), false, nullptr), "Full-layer streaming");
+
+    // Verify non-dyadic softmax-normalized routing weights match the indexed oracle.
+    HostTensor softmax_weights({M, K}, DType::F32);
+    for (int m = 0; m < M; ++m) {
+        std::array<float, K> raw{};
+        float denom = 0.f;
+        for (int k = 0; k < K; ++k) {
+            raw[k] = std::exp(0.37f * static_cast<float>((m * 7 + k * 5) % 11) - 1.5f);
+            denom += raw[k];
+        }
+        for (int k = 0; k < K; ++k) softmax_weights.data<float>()[m * K + k] = raw[k] / denom;
+    }
+    const auto dsw = ctx.upload(softmax_weights, false);
+    cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(), full[0].ptr(), type,
+        full[1].ptr(), type, full[2].ptr(), type, dsw.ptr<float>(), ref.ptr<float>(), scratch.ptr<float>(),
+        H, I, K, E, ctx.stream(), 0, layer.geglu, nullptr, nullptr, nullptr, M, nullptr);
+    poison();
+    if (!cuda_ops::moe_grouped_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dsw.ptr<float>(), nullptr,
+            full[0], full[1], full[2], out.ptr<float>(), M, H, I, K, E, layer.geglu, arena, ctx.stream()))
+        throw std::runtime_error("Grouped FP8 softmax-weight fixture declined");
+    const auto soft_ref = ctx.download(ref), soft_got = ctx.download(out);
+    if (!(codec_rel_l2({soft_got.data<float>(), static_cast<size_t>(M * H)},
+                       {soft_ref.data<float>(), static_cast<size_t>(M * H)}) < 1e-6))
+        throw std::runtime_error("Grouped FP8 softmax-weight output differs from indexed FP32 oracle");
+}
+
+static void test_moe_decode_down_parallel_multirow(CudaContext& ctx) {
+    constexpr int max_rows = 8, H = 256, I = 128, E = 4, K = 4;
+    constexpr DType type = DType::F8_E4M3_SCALED;
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+    auto make_plane = [&](int n, int k, uint32_t seed) {
+        HostTensor t({E, n, k}, type);
+        const int block = static_cast<int>(dtype_block_size(type));
+        const size_t stride = dtype_type_size(type);
+        for (size_t j = 0; j < t.storage.size(); j += stride) {
+            for (int i = 0; i < block; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                t.storage[j + i] = static_cast<uint8_t>(((seed >> 24) & 0x8f) | 0x20);
+            }
+            const float scale = (1 + seed % 13) / 17.0f;
+            std::memcpy(t.storage.data() + j + block, &scale, sizeof(scale));
+        }
+        return ctx.upload(t, false);
+    };
+    const auto gate = make_plane(I, H, 11), up = make_plane(I, H, 23), down = make_plane(H, I, 37);
+    HostTensor input({max_rows, H}, DType::F32), ids({max_rows, K}, DType::I32), weights({max_rows, K}, DType::F32);
+    const auto values = codec_input(max_rows, H);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    for (int m = 0; m < max_rows; ++m) {
+        float denom = 0.f;
+        for (int k = 0; k < K; ++k) {
+            ids.data<int32_t>()[m * K + k] = (m == max_rows - 1 && k == K - 1) ? -1 : (m + k) % E;
+            const float w = std::exp(0.29f * static_cast<float>((m * 3 + k * 7) % 9) - 1.0f);
+            weights.data<float>()[m * K + k] = w;
+            denom += w;
+        }
+        for (int k = 0; k < K; ++k) weights.data<float>()[m * K + k] /= denom;
+    }
+    HostTensor map_host({E}, DType::I32);
+    constexpr std::array<int, E> perm{2, 0, 3, 1};
+    for (int e = 0; e < E; ++e) map_host.data<int32_t>()[e] = perm[e];
+    const auto dx = ctx.upload(input, false), di = ctx.upload(ids, false), dw = ctx.upload(weights, false);
+    const auto dmap = ctx.upload(map_host, false);
+    const auto ref = cuda_scratch(ctx, {max_rows, H}), out = cuda_scratch(ctx, {max_rows, H});
+    const auto scratch = cuda_scratch(ctx, {max_rows * K, I});
+    for (bool mapped : {false, true}) {
+        const int32_t* slot_map = mapped ? dmap.ptr<int32_t>() : nullptr;
+        for (int m = 0; m < max_rows; ++m) {
+            cuda_ops::moe_indexed_swiglu_gemv(
+                dx.ptr<float>() + m * H, di.ptr<int32_t>() + m * K,
+                gate.ptr(), type, up.ptr(), type, down.ptr(), type,
+                dw.ptr<float>() + m * K, ref.ptr<float>() + m * H, scratch.ptr<float>(),
+                H, I, K, E, ctx.stream(), 0, false, nullptr, nullptr, slot_map, 1, nullptr);
+        }
+        const auto expected = ctx.download(ref);
+        for (int rows = 2; rows <= max_rows; ++rows) {
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0xff, static_cast<size_t>(rows) * H * sizeof(float), ctx.stream()));
+            cuda_ops::moe_indexed_swiglu_gemv(
+                dx.ptr<float>(), di.ptr<int32_t>(),
+                gate.ptr(), type, up.ptr(), type, down.ptr(), type,
+                dw.ptr<float>(), out.ptr<float>(), scratch.ptr<float>(),
+                H, I, K, E, ctx.stream(), 0, false, nullptr, nullptr, slot_map, rows, nullptr);
+            const auto actual = ctx.download(out);
+            const size_t nbytes = static_cast<size_t>(rows) * H * sizeof(float);
+            if (std::memcmp(expected.bytes().data(), actual.bytes().data(), nbytes) != 0)
+                throw std::runtime_error("Parallel MoE decode down M=" + std::to_string(rows) +
+                    " differs from M=1 row-by-row");
+        }
+    }
+    std::cout << "  [PASS] Parallel MoE decode down M=2..8 bitwise parity with M=1\n";
+}
+
 void test_cuda_moe_window(CudaContext& ctx) {
     const auto device = ctx.activate();
     test_cuda_layer_prefill_plan();
@@ -300,6 +499,10 @@ void test_cuda_moe_window(CudaContext& ctx) {
     ctx.set_device_profile(profile);
     ctx.set_cpu_moe_q8(true);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    for (const auto type : {DType::F8_E4M3_SCALED, DType::F8_E4M3, DType::F8_E5M2})
+        for (bool split : {false, true}) test_grouped_float_experts(ctx, minimum, type, split);
+    std::cout << "  [PASS] FP8 grouped, signed window, softmax weights and full-layer parity with indexed FP32 experts\n";
+    test_moe_decode_down_parallel_multirow(ctx);
     const auto& f = *std::ranges::find(codec_fixtures, DType::Q3_K, &CodecFixture::type);
     constexpr int H = 256, I = 256, E = 8, K = 2;
     const auto gate = packed_fixture(f, {E, I, H});

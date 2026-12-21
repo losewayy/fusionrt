@@ -180,12 +180,29 @@ __device__ float codec_warp_dot(const float* x, const uint8_t* weight, int row, 
     const int blocks = cols / Codec::kBlockSize;
     const auto* b = weight + static_cast<size_t>(row) * blocks * Codec::kBlockBytes;
     float sum = 0.0f;
+    if constexpr (Codec::kFloatOnly && Codec::kBlockSize == 1) {
+        int base = 0;
+        for (; base + 128 <= cols; base += 128) {
+            const float4 w = codec_detail::fp8x4_to_float4<Codec::kFormat>(
+                codec_detail::le32(b + base + lane * 4));
+            const float* xp = x + base + lane * 4;
+            const float4 a = (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u
+                ? __ldg(reinterpret_cast<const float4*>(xp))
+                : make_float4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+            sum = __fadd_rn(sum, codec_detail::fp8x4_dot(a, w));
+        }
+        for (int col = base + lane; col < cols; col += 32) {
+            const float w = codec_detail::fp8_value<Codec::kFormat>(b[col]);
+            sum += __ldg(x + col) * w;
+        }
+        return warp_reduce_sum(sum);
+    }
     constexpr int lanes = Codec::kWarpBlockLanes;
     constexpr int step = 32 / lanes;
     const int lane_block = lane / lanes;
     for (int block = lane_block; block < blocks; block += step)
-        sum += Codec::warp_dot_block(b + block * Codec::kBlockBytes,
-                                     x + block * Codec::kBlockSize, lane % lanes);
+        sum = __fadd_rn(sum, Codec::warp_dot_block(b + block * Codec::kBlockBytes,
+                                                   x + block * Codec::kBlockSize, lane % lanes));
     return warp_reduce_sum(sum);
 }
 
@@ -565,6 +582,11 @@ __global__ void k_moe_decode_down_parallel(const float* scratch_inter, const int
     const void* down_w, DType down_type, const float* weights, float* out, int hidden, int inter,
     int top_k, int resident, int first, const int32_t* map) {
     constexpr int routes_per_channel = 4, channels = 2, max_k = 32;
+    const auto token = static_cast<int64_t>(blockIdx.y);
+    scratch_inter += token * top_k * inter;
+    ids += token * top_k;
+    weights += token * top_k;
+    out += token * hidden;
     __shared__ float dots[channels][max_k];
     __shared__ int slots[max_k];
     if (threadIdx.x < top_k) {
@@ -1036,8 +1058,9 @@ void moe_indexed_swiglu_gemv(
         }
         const dim3 down_blocks((hidden + WARPS - 1) / WARPS, rows);
         auto down = [&]<bool CodecWeights>() {
-            if (!custom_ops && rows == 1 && top_k >= 4 && top_k <= 32 && resident > 1) {
-                k_moe_decode_down_parallel<CodecWeights, MappedSlots><<<(hidden + 1) / 2, 256, 0, stream>>>(
+            if (!custom_ops && rows <= 8 && top_k >= 4 && top_k <= 32 && resident > 1) {
+                const dim3 parallel_blocks((hidden + 1) / 2, rows);
+                k_moe_decode_down_parallel<CodecWeights, MappedSlots><<<parallel_blocks, 256, 0, stream>>>(
                     scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
                     first_expert, expert_to_slot);
             } else {

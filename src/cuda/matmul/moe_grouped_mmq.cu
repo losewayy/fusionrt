@@ -1,5 +1,6 @@
 #include "moe_grouped_mmq.cuh"
 #include "moe_window_mmq.h"
+#include "fusionrt/weight_codec.h"
 #include "nvfp4_sm120.cuh"
 #include "../epilogue/epilogue_common.cuh"
 #include "../epilogue/q8_1_store.cuh"
@@ -162,6 +163,106 @@ __global__ void k_quantize_gate_panel(const float* gate_up, BlockQ8_1* activated
                activated + static_cast<int64_t>(route) * (inter / 32) + (first_column + column) / 32);
 }
 
+// One warp projects one output column for a tile of routes to the same expert.
+// Decode each coefficient once per tile, retaining codec_warp_dot's per-block
+// rounding, lane assignment and warp reduction. No activation quantization.
+template<class Codec>
+__global__ void k_float_expert_tiles(const float* x, const uint8_t* bank, float* output,
+                                      const MoeExpertTile* tasks, const int* total, const int32_t* order,
+                                      int n, int k, int divisor, int input_stride, int output_stride,
+                                      const int32_t* locations, const uint8_t* window) {
+    if (blockIdx.y >= *total) return;
+    const auto tile = tasks[blockIdx.y];
+    const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (col >= n) return;
+    const int lane = threadIdx.x % 32;
+    int slot = locations ? locations[tile.slot] : tile.slot;
+    if (slot < 0) { bank = window; slot = ~slot; }
+    constexpr int block = Codec::kBlockSize;
+    static_assert(Codec::kFloatOnly && (block == 1 || block % 32 == 0));
+    const int blocks = k / block;
+    const auto* w = bank + (int64_t{slot} * n + col) * blocks * Codec::kBlockBytes;
+    int rows[kMoeTileRows];
+    float sums[kMoeTileRows]{};
+    #pragma unroll
+    for (int r = 0; r < kMoeTileRows; ++r)
+        rows[r] = r < tile.count ? order[tile.first + r] / divisor : -1;
+    if constexpr (Codec::kFormat == DType::F8_E4M3_SCALED) {
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t* blk = w + int64_t{b} * Codec::kBlockBytes;
+            const float4 raw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(
+                codec_detail::le32(blk + lane * 4));
+            const float scale = codec_detail::float_bits(codec_detail::le32(blk + block));
+            const float4 ws = make_float4(raw.x * scale, raw.y * scale, raw.z * scale, raw.w * scale);
+            #pragma unroll
+            for (int r = 0; r < kMoeTileRows; ++r) {
+                if (rows[r] < 0) continue;
+                const float* xp = x + int64_t{rows[r]} * input_stride + b * block + lane * 4;
+                const float4 a = (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u
+                    ? __ldg(reinterpret_cast<const float4*>(xp))
+                    : make_float4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+                sums[r] = __fadd_rn(sums[r], codec_detail::fp8x4_dot(a, ws));
+            }
+        }
+    } else if constexpr (Codec::kBlockSize == 1) {
+        int base = 0;
+        for (; base + 128 <= k; base += 128) {
+            const float4 fw = codec_detail::fp8x4_to_float4<Codec::kFormat>(
+                codec_detail::le32(w + base + lane * 4));
+            #pragma unroll
+            for (int r = 0; r < kMoeTileRows; ++r) {
+                if (rows[r] < 0) continue;
+                const float* xp = x + int64_t{rows[r]} * input_stride + base + lane * 4;
+                const float4 a = (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u
+                    ? __ldg(reinterpret_cast<const float4*>(xp))
+                    : make_float4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+                sums[r] = __fadd_rn(sums[r], codec_detail::fp8x4_dot(a, fw));
+            }
+        }
+        for (int c = base + lane; c < k; c += 32) {
+            const float fw = codec_detail::fp8_value<Codec::kFormat>(w[c]);
+            #pragma unroll
+            for (int r = 0; r < kMoeTileRows; ++r) {
+                if (rows[r] < 0) continue;
+                sums[r] += __ldg(x + int64_t{rows[r]} * input_stride + c) * fw;
+            }
+        }
+    } else {
+        constexpr int step = 32 / Codec::kWarpBlockLanes;
+        constexpr int values = block / Codec::kWarpBlockLanes;
+        for (int b = lane / Codec::kWarpBlockLanes; b < blocks; b += step) {
+            const int offset = lane % Codec::kWarpBlockLanes;
+            float coeff[values];
+            #pragma unroll
+            for (int i = 0; i < values; ++i)
+                coeff[i] = Codec::value(w + int64_t{b} * Codec::kBlockBytes, offset + 32 * i);
+            #pragma unroll
+            for (int r = 0; r < kMoeTileRows; ++r) {
+                if (rows[r] < 0) continue;
+                const auto* row = x + int64_t{rows[r]} * input_stride + b * block + offset;
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < values; ++i) partial += row[32 * i] * coeff[i];
+                sums[r] += partial;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < kMoeTileRows; ++r) {
+        if (rows[r] < 0) continue;
+        const float sum = warp_reduce_sum(sums[r]);
+        if (lane == 0) output[int64_t{order[tile.first + r]} * output_stride + col] = sum;
+    }
+}
+
+// Reuse the gate half in place. Down reads the same 2*inter row stride.
+__global__ void k_float_gate(float* gu, int inter, bool geglu) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= inter) return;
+    auto* g = gu + static_cast<int64_t>(blockIdx.y) * 2 * inter + col;
+    *g = geglu ? gated_activation<true>(*g, g[inter]) : gated_activation<false>(*g, g[inter]);
+}
+
 auto grouped_workspace(int rows, int hidden, int inter, int routes, int slots, int capacity) {
     return std::array<Tensor, 9>{
         Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
@@ -172,6 +273,18 @@ auto grouped_workspace(int rows, int hidden, int inter, int routes, int slots, i
         Tensor::make_contiguous({rows, hidden}, DType::Q8_1, Backend::CUDA),
         Tensor::make_contiguous({routes, 2LL * inter}, DType::F32, Backend::CUDA),
         Tensor::make_contiguous({routes, inter}, DType::Q8_1, Backend::CUDA),
+        Tensor::make_contiguous({routes, hidden}, DType::F32, Backend::CUDA),
+    };
+}
+
+auto grouped_float_workspace(int hidden, int inter, int routes, int slots, int capacity) {
+    return std::array<Tensor, 7>{
+        Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({routes}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({capacity, static_cast<int64_t>(sizeof(MoeExpertTile) / sizeof(int))}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({1}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({routes, 2LL * inter}, DType::F32, Backend::CUDA),
         Tensor::make_contiguous({routes, hidden}, DType::F32, Backend::CUDA),
     };
 }
@@ -196,12 +309,21 @@ std::optional<size_t> workspace_end(size_t offset, size_t capacity, const std::a
     return workspace_end(offset, capacity, sizes);
 }
 
-bool grouped_mmq_fits(size_t offset, size_t bytes, int rows, int hidden, int inter, int top_k, int slots) {
-    // The Q8 activation kernel uses routes as its grid-Y dimension.
-    if (rows <= 0 || top_k <= 0 || slots <= 0 || rows > 65535 / top_k) return false;
+bool grouped_dimensions(int rows, int hidden, int inter, int top_k) {
+    // The activation and float tile kernels index routes via grid.y. The
+    // output reduction uses signed 32-bit indices including launch padding.
+    return rows > 0 && top_k > 0 && rows <= 65535 / top_k &&
+        hidden > 0 && hidden % 32 == 0 && int64_t{rows} * hidden <= INT_MAX - 255 &&
+        inter > 0 && inter % 32 == 0 && inter <= INT_MAX / 2;
+}
+
+bool grouped_mmq_fits(size_t offset, size_t bytes, int rows, int hidden, int inter, int top_k, int slots,
+                      bool fp = false) {
+    if (!grouped_dimensions(rows, hidden, inter, top_k) || slots <= 0) return false;
     const int routes = rows * top_k;
     const int capacity = tile_capacity(routes, slots);
     if (int64_t{capacity} * ((std::max<int64_t>(hidden, 2LL * inter) - 1) / 64 + 1) > INT_MAX) return false;
+    if (fp) return workspace_end(offset, bytes, grouped_float_workspace(hidden, inter, routes, slots, capacity)).has_value();
     return workspace_end(offset, bytes, grouped_workspace(rows, hidden, inter, routes, slots, capacity)).has_value();
 }
 
@@ -234,6 +356,22 @@ bool grouped_integer_weight(DType type) {
         (is_weight_codec_dtype(type) && !dtype_is_fp8(type));
 }
 
+bool valid_grouped_projections(const Tensor& gate, const Tensor& up, const Tensor& down,
+                               int rows, int hidden, int inter, int top_k, int experts) {
+    if (!grouped_dimensions(rows, hidden, inter, top_k) || experts < top_k ||
+        gate.ndim != 3 || gate.shape[0] <= 0 || gate.shape[0] > INT_MAX) return false;
+    const auto packed = [&](const Tensor& t, int64_t out, int in) {
+        return t.data && t.ndim == 3 && t.shape[0] == gate.shape[0] &&
+            t.shape[1] == out && t.shape[2] == in && in % dtype_block_size(t.dtype) == 0 &&
+            !t.hadamard_block && !t.hadamard_signs && t.is_contiguous();
+    };
+    if (!packed(gate, up.data ? inter : 2LL * inter, hidden) ||
+        (up.data && !packed(up, inter, hidden)) || !packed(down, hidden, inter)) return false;
+    return float_moe_projections(gate.dtype, up.data ? up.dtype : gate.dtype, down.dtype) ||
+        (grouped_integer_weight(gate.dtype) && (!up.data || grouped_integer_weight(up.dtype)) &&
+         grouped_integer_weight(down.dtype));
+}
+
 }  // namespace
 
 void accumulate_moe_route_counts(const int32_t* ids, int routes, int32_t* counts, int experts, cudaStream_t stream) {
@@ -250,16 +388,9 @@ bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inte
 bool moe_grouped_window_fits(const Tensor& gate, const Tensor& up, const Tensor& down,
                              int rows, int hidden, int inter, int top_k, int experts,
                              MoeProjectionScales scales, size_t workspace_bytes) {
-    if (rows <= 0 || hidden <= 0 || inter <= 0 || hidden % 32 || inter % 32 ||
-        top_k <= 0 || experts < top_k || rows > 65535 / top_k) return false;
-    const auto packed = [](const Tensor& t, int64_t out, int in) {
-        return t.data && t.ndim == 3 && t.shape[1] == out && t.shape[2] == in &&
-            in % dtype_block_size(t.dtype) == 0 && t.is_contiguous() && !t.hadamard_block && !t.hadamard_signs;
-    };
-    if (!packed(gate, up.data ? inter : 2LL * inter, hidden) ||
-        (up.data && !packed(up, inter, hidden)) || !packed(down, hidden, inter)) return false;
+    if (!valid_grouped_projections(gate, up, down, rows, hidden, inter, top_k, experts)) return false;
 #ifdef FUSIONRT_NVFP4_SM120
-    if (supports_native_grouped(gate, up, down, hidden, inter, scales) && int64_t{rows} * hidden <= INT_MAX - 255) {
+    if (supports_native_grouped(gate, up, down, hidden, inter, scales)) {
         const int routes = rows * top_k;
         const int capacity = tile_capacity(routes, experts,
             nvfp4_sm120::grouped_tile_rows(rows, routes, experts, hidden, inter, gate.dtype));
@@ -267,9 +398,9 @@ bool moe_grouped_window_fits(const Tensor& gate, const Tensor& up, const Tensor&
             native_grouped_workspace(rows, hidden, inter, routes, experts, capacity))) return true;
     }
 #endif
-    return !scales.gate && !scales.up && grouped_integer_weight(gate.dtype) &&
-        (!up.data || grouped_integer_weight(up.dtype)) && grouped_integer_weight(down.dtype) &&
-        grouped_mmq_fits(0, workspace_bytes, rows, hidden, inter, top_k, experts);
+    const bool fp = float_moe_projections(gate.dtype, up.data ? up.dtype : gate.dtype, down.dtype);
+    return !scales.gate && !scales.up &&
+        grouped_mmq_fits(0, workspace_bytes, rows, hidden, inter, top_k, experts, fp);
 }
 
 static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* route_weights,
@@ -277,11 +408,13 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                             const Tensor& down, float* output, int rows, int hidden, int inter,
                             int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
                             int first_slot, const MoeWindowBank* window, MoeProjectionScales scales) {
+    if (!valid_grouped_projections(gate, up, down, rows, hidden, inter, top_k, experts) ||
+        !x || !ids || !route_weights || !output || first_slot < 0 ||
+        (window && (!window->locations || !window->gate || (up.data && !window->up) || !window->down)))
+        return false;
     const int slots = window ? experts : static_cast<int>(gate.shape[0]);
 #ifdef FUSIONRT_NVFP4_SM120
     if (supports_native_grouped(gate, up, down, hidden, inter, scales) &&
-        (!window || (window->locations && window->gate && (!up.data || window->up) && window->down)) &&
-        rows > 0 && top_k > 0 && slots > 0 && rows <= 65535 / top_k && int64_t{rows} * hidden <= INT_MAX - 255 &&
         reinterpret_cast<uintptr_t>(x) % 16 == 0) {
         const int routes = rows * top_k;
         const int tile_rows = nvfp4_sm120::grouped_tile_rows(rows, routes, slots, hidden, inter, gate.dtype);
@@ -406,15 +539,56 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
 #endif
     if (window && window->streamed_layout != MappedWeightLayout::Other) return false;
     if (scales.gate || scales.up) return false;
-    if (!moe_grouped_mmq_fits(arena, rows, hidden, inter, top_k, slots)) return false;
+    const bool fp = float_moe_projections(gate.dtype, up.data ? up.dtype : gate.dtype, down.dtype);
+    if (!grouped_mmq_fits(arena.used(), arena.capacity(), rows, hidden, inter, top_k, slots, fp)) return false;
     const int routes = rows * top_k;
     // Number of nonempty tiles is at most one tail per slot plus full tiles.
     const int capacity = tile_capacity(routes, slots);
-    auto work = grouped_workspace(rows, hidden, inter, routes, slots, capacity);
     auto rewind = arena.scoped_rewind();
+    const int blocks = (routes + 255) / 256;
+    const auto* locations = window ? window->locations : nullptr;
+    if (fp) {
+        auto work = grouped_float_workspace(hidden, inter, routes, slots, capacity);
+        for (auto& t : work) t.data = arena.alloc(t.nbytes());
+        auto& [counts, offsets, order, tiles, total, gate_up, projected] = work;
+        auto* tasks = tiles.ptr<MoeExpertTile>();
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(counts.ptr(), 0, counts.nbytes(), stream));
+        k_bin_moe_routes<false><<<blocks, 256, 0, stream>>>(
+            ids, expert_to_slot, counts.ptr<int>(), nullptr, nullptr, routes, experts, first_slot, slots);
+        k_plan_moe_tiles<<<1, plan_warps * 32, 0, stream>>>(
+            counts.ptr<int>(), offsets.ptr<int>(), tasks, total.ptr<int>(), slots);
+        k_bin_moe_routes<true><<<blocks, 256, 0, stream>>>(
+            ids, expert_to_slot, counts.ptr<int>(), offsets.ptr<int>(), order.ptr<int32_t>(), routes, experts, first_slot, slots);
+        const auto* indices = order.ptr<int32_t>();
+        const auto* sizes = total.ptr<int>();
+        auto* gu = gate_up.ptr<float>();
+        // Inactive routes must not read stale gate/up data in the activation kernel.
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(gu, 0, gate_up.nbytes(), stream));
+        const auto project = [&](const Tensor& w, const void* bank, const float* input, int divisor,
+                                 int input_stride, float* out, int stride) {
+            visit_weight_codec(w.dtype, [&]<class Codec>() {
+                if constexpr (Codec::kFloatOnly) {
+                    constexpr int warps = 4;
+                    const int n = static_cast<int>(w.shape[1]);
+                    const dim3 grid(1 + (n - 1) / warps, capacity);
+                    k_float_expert_tiles<Codec><<<grid, warps * 32, 0, stream>>>(
+                        input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, static_cast<int>(w.shape[2]),
+                        divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank));
+                }
+            });
+        };
+        project(gate, window ? window->gate : nullptr, x, top_k, hidden, gu, 2 * inter);
+        if (up.data) project(up, window ? window->up : nullptr, x, top_k, hidden, gu + inter, 2 * inter);
+        k_float_gate<<<dim3(1 + (inter - 1) / 256, routes), 256, 0, stream>>>(gu, inter, geglu);
+        project(down, window ? window->down : nullptr, gu, 1, 2 * inter, projected.ptr<float>(), hidden);
+        FUSIONRT_CUDA_CHECK(cudaGetLastError());
+        k_sum_moe_routes<<<(rows * hidden + 255) / 256, 256, 0, stream>>>(projected.ptr<float>(), route_weights,
+            ids, expert_to_slot, output, rows, hidden, top_k, experts, first_slot, slots, 0, hidden, false);
+        return true;
+    }
+    auto work = grouped_workspace(rows, hidden, inter, routes, slots, capacity);
     for (auto& t : work) t.data = arena.alloc(t.nbytes());
     auto& [counts, offsets, order, tiles, total, qx, gate_up, activated, projected] = work;
-    const int blocks = (routes + 255) / 256;
     auto* tasks = tiles.ptr<MoeExpertTile>();
     FUSIONRT_CUDA_CHECK(cudaMemsetAsync(counts.ptr(), 0, counts.nbytes(), stream));
     k_bin_moe_routes<false><<<blocks, 256, 0, stream>>>(
@@ -428,7 +602,6 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
     auto* gu = gate_up.ptr<float>();
     // Inactive routes must not read stale gate/up data in the activation kernel.
     FUSIONRT_CUDA_CHECK(cudaMemsetAsync(gu, 0, gate_up.nbytes(), stream));
-    const auto* locations = window ? window->locations : nullptr;
     launch_mmq_expert_tiles(qx.ptr<BlockQ8_1>(), gate, gu, tasks, sizes, capacity, indices, top_k,
                             2 * inter, stream, locations, window ? window->gate : nullptr);
     if (up.data)

@@ -10,6 +10,7 @@
 #include "fusionrt/weight_codec.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +20,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 namespace fusionrt::test {
 
@@ -253,6 +258,255 @@ inline void test_nvfp4_safetensors_loader() {
         catch (const std::runtime_error&) { rejected = true; }
         check(rejected, "FP8 mismatched source shape");
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        auto cpu_has_avx2 = []() {
+#if defined(_MSC_VER)
+            int regs[4];
+            __cpuid(regs, 0);
+            if (regs[0] < 7) return false;
+            __cpuid(regs, 1);
+            constexpr int mask = (1 << 12) | (1 << 27) | (1 << 28);
+            if ((regs[2] & mask) != mask || (_xgetbv(0) & 6) != 6) return false;
+            __cpuidex(regs, 7, 0);
+            return (regs[1] & (1 << 5)) != 0;
+#else
+            return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+        };
+        auto cpu_has_avx512 = []() {
+#if defined(_MSC_VER)
+            int regs[4];
+            __cpuid(regs, 0);
+            if (regs[0] < 7) return false;
+            __cpuid(regs, 1);
+            if (!(regs[2] & (1 << 27)) || (_xgetbv(0) & 0xe6) != 0xe6) return false;
+            __cpuidex(regs, 7, 0);
+            constexpr unsigned mask = (1u << 16) | (1u << 30) | (1u << 31);
+            return (static_cast<unsigned>(regs[1]) & mask) == mask && (regs[2] & (1 << 11));
+#else
+            return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                   __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+#endif
+        };
+
+        auto check_all_fp8_codes = [&](const char* label, CpuMoeMappedFp8::Dot dot_fn) {
+            constexpr int kCols = 128;
+            alignas(64) std::array<uint8_t, kCols> raw_row{};
+            alignas(64) std::array<uint8_t, 132> packed_row{};
+            alignas(64) std::array<float, kCols> unit{};
+            const float one = 1.0f;
+            for (bool blk : {false, true}) {
+                for (int code = 0; code < 256; ++code) {
+                    const float expected = codec_detail::fp8_value<DType::F8_E4M3>(static_cast<uint8_t>(code));
+                    const uint32_t expected_bits = std::bit_cast<uint32_t>(expected);
+                    for (int lane : {0, 7, 15, 127}) {
+                        raw_row.fill(0x00);
+                        raw_row[static_cast<size_t>(lane)] = static_cast<uint8_t>(code);
+                        unit.fill(0.0f);
+                        unit[static_cast<size_t>(lane)] = 1.0f;
+                        const uint8_t* w = raw_row.data();
+                        if (blk) {
+                            std::copy_n(raw_row.data(), kCols, packed_row.data());
+                            std::memcpy(packed_row.data() + kCols, &one, sizeof(float));
+                            w = packed_row.data();
+                        }
+                        const float actual = dot_fn(w, blk ? nullptr : &one, unit.data(), kCols, blk);
+                        const uint32_t actual_bits = std::bit_cast<uint32_t>(actual);
+                        if (code == 0x80) {
+                            // Accumulator starts at +0.0f, so (-0.0f) + (+0.0f) = +0.0f per IEEE 754.
+                            check(actual == 0.0f && expected_bits == 0x80000000u,
+                                  std::string(label) + " -0.0f mismatch");
+                        } else {
+                            check(actual_bits == expected_bits,
+                                  std::string(label) + " bitwise mismatch for code=" + std::to_string(code) +
+                                  " lane=" + std::to_string(lane) +
+                                  " blk=" + std::to_string(blk ? 1 : 0));
+                        }
+                    }
+                }
+                // Extreme scale overflow protection: scale = 1e37f must stay finite and exact.
+                raw_row.fill(0x00);
+                raw_row[0] = 0x38;  // E4M3 +1.0f
+                unit.fill(0.0f);
+                unit[0] = 1.0f;
+                const float huge_scale = 1e37f;
+                const uint8_t* w = raw_row.data();
+                if (blk) {
+                    std::copy_n(raw_row.data(), kCols, packed_row.data());
+                    std::memcpy(packed_row.data() + kCols, &huge_scale, sizeof(float));
+                    w = packed_row.data();
+                }
+                const float huge = dot_fn(w, blk ? nullptr : &huge_scale, unit.data(), kCols, blk);
+                check(std::isfinite(huge) && std::fabs(huge - huge_scale) <= huge_scale * 1e-6f,
+                      std::string(label) + " extreme scale overflow");
+            }
+        };
+
+        if (cpu_has_avx512()) {
+            const auto d512 = cpu_moe_avx512_mapped_fp8_dot();
+            check(d512 != nullptr, "AVX-512 FP8 dot available");
+            check_all_fp8_codes("AVX-512 FP8", d512);
+        }
+        if (cpu_has_avx2()) {
+            const auto d2 = cpu_moe_avx2_mapped_fp8_dot();
+            check(d2 != nullptr, "AVX2 FP8 dot available");
+            check_all_fp8_codes("AVX2 FP8", d2);
+        }
+
+        if (cpu_has_avx512() || cpu_has_avx2()) {
+            // Dual-layout + mixed pinned_l2 hit/miss consistency test for ChannelFp8.
+            constexpr int64_t fp8_h = 256, fp8_i = 128;
+            const auto make_fp8_raw = [&](int64_t r, int64_t c, uint32_t seed) {
+                std::vector<uint8_t> w(static_cast<size_t>(r * c));
+                std::vector<float> s(static_cast<size_t>(r));
+                for (size_t idx = 0; idx < w.size(); ++idx) {
+                    seed = seed * 1664525u + 1013904223u;
+                    uint8_t b = static_cast<uint8_t>(seed >> 24);
+                    if ((b & 0x7fu) == 0x7fu) b = 0x38;  // finite weights
+                    w[idx] = b;
+                }
+                for (int64_t row = 0; row < r; ++row) {
+                    seed = seed * 1664525u + 1013904223u;
+                    s[static_cast<size_t>(row)] = 0.05f + 0.25f * static_cast<float>((seed >> 24) & 0x3fu) / 63.0f;
+                }
+                return std::pair{std::move(w), std::move(s)};
+            };
+            std::vector<RawTensor> fp8_tensors;
+            const auto add_fp8_pair = [&](const std::string& base, int64_t r, int64_t c, uint32_t seed) {
+                auto [w, s] = make_fp8_raw(r, c, seed);
+                const std::string ws = "[" + std::to_string(r) + "," + std::to_string(c) + "]";
+                const std::string ss = "[" + std::to_string(r) + ",1]";
+                fp8_tensors.push_back({base + ".weight", "F8_E4M3", ws, std::move(w)});
+                std::vector<uint8_t> sb(s.size() * sizeof(float));
+                std::memcpy(sb.data(), s.data(), sb.size());
+                fp8_tensors.push_back({base + ".weight_scale", "F32", ss, std::move(sb)});
+            };
+            for (int e = 0; e < 3; ++e) {
+                const std::string ep = "fp8e." + std::to_string(e);
+                add_fp8_pair(ep + ".gate", fp8_i, fp8_h, 100u + static_cast<uint32_t>(e) * 11u);
+                add_fp8_pair(ep + ".up", fp8_i, fp8_h, 200u + static_cast<uint32_t>(e) * 13u);
+                add_fp8_pair(ep + ".down", fp8_h, fp8_i, 300u + static_cast<uint32_t>(e) * 17u);
+                add_fp8_pair(ep + ".gate_up", 2 * fp8_i, fp8_h, 400u + static_cast<uint32_t>(e) * 19u);
+            }
+            const std::string fp8_shard = "fp8-experts.safetensors";
+            {
+                std::string fh = "{";
+                std::vector<uint8_t> fp;
+                uint64_t foff = 0;
+                for (size_t idx = 0; idx < fp8_tensors.size(); ++idx) {
+                    const auto& t = fp8_tensors[idx];
+                    if (idx) fh += ',';
+                    fh += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":" + t.shape +
+                          ",\"data_offsets\":[" + std::to_string(foff) + "," +
+                          std::to_string(foff + t.bytes.size()) + "]}";
+                    fp.insert(fp.end(), t.bytes.begin(), t.bytes.end());
+                    foff += t.bytes.size();
+                }
+                fh += "}";
+                while (fh.size() % 8) fh += ' ';
+                std::ofstream out_shard(dir_path / fp8_shard, std::ios::binary);
+                const uint64_t hlen = fh.size();
+                out_shard.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+                out_shard.write(fh.data(), static_cast<std::streamsize>(fh.size()));
+                out_shard.write(reinterpret_cast<const char*>(fp.data()), static_cast<std::streamsize>(fp.size()));
+            }
+            SafetensorsCheckpoint fp8_ckpt;
+            std::string fp8_err;
+            check(fp8_ckpt.load((dir_path / fp8_shard).string(), &fp8_err), "load ChannelFp8 test shard");
+            CpuWorkers fp8_workers(2);
+            for (bool fused : {false, true}) {
+                ExpertStore::EncodedPlanes planes;
+                for (int e = 0; e < 3; ++e) {
+                    const std::string ep = "fp8e." + std::to_string(e);
+                    if (fused) {
+                        planes[0].push_back(map_channel_fp8(fp8_ckpt, ep + ".gate_up.weight", 2 * fp8_i, fp8_h));
+                    } else {
+                        planes[0].push_back(map_channel_fp8(fp8_ckpt, ep + ".gate.weight", fp8_i, fp8_h));
+                        planes[1].push_back(map_channel_fp8(fp8_ckpt, ep + ".up.weight", fp8_i, fp8_h));
+                    }
+                    planes[2].push_back(map_channel_fp8(fp8_ckpt, ep + ".down.weight", fp8_h, fp8_i));
+                }
+                const ExpertStore bank(std::move(planes));
+                check(bank.mapped_layout() == MappedWeightLayout::ChannelFp8, "ChannelFp8 ExpertStore layout");
+                check(!bank.cpu_mapped_fp8(CpuMoeMode::Scalar), "Scalar mode disables mapped FP8");
+                const auto fp8_f32 = bank.cpu_mapped_fp8(CpuMoeMode::ParallelF32);
+                const auto fp8_q8 = bank.cpu_mapped_fp8(CpuMoeMode::ParallelQ8_1);
+                check(static_cast<bool>(fp8_f32) && static_cast<bool>(fp8_q8),
+                      "ParallelF32 and ParallelQ8_1 enable mapped FP8");
+
+                // Pack expert 1 into block-packed pinned_l2 format (132B per 128 elements).
+                const auto pack_matrix = [&](const MappedQuantizedMatrix& m) {
+                    const auto src = m.source();
+                    std::vector<uint8_t> buf(src.size());
+                    src.pack(buf.data(), 0, buf.size());
+                    return buf;
+                };
+                const auto e1_g = pack_matrix(bank.mapped_expert(0, 1));
+                const auto e1_u = fused ? std::vector<uint8_t>{} : pack_matrix(bank.mapped_expert(1, 1));
+                const auto e1_d = pack_matrix(bank.mapped_expert(2, 1));
+                const int32_t e2l2[3] = {-1, 0, -1};  // expert 1 pinned_l2 hit, expert 2 mmap miss
+                const uint8_t* g_slabs[1] = {e1_g.data()};
+                const uint8_t* u_slabs[1] = {fused ? nullptr : e1_u.data()};
+                const uint8_t* d_slabs[1] = {e1_d.data()};
+                const CpuMoeL2Slabs mixed_l2{
+                    1, e1_g.size(), e1_u.size(), e1_d.size(),
+                    g_slabs, fused ? std::span<const uint8_t* const>{} : std::span<const uint8_t* const>(u_slabs, 1),
+                    d_slabs, e2l2, 3};
+
+                const int32_t residents[3] = {0, -1, -1};
+                const float g_proj[3] = {1.0f, 0.75f, 1.25f};
+                const float u_proj[3] = {1.0f, 0.5f, 0.875f};
+                for (int m_rows : {1, 2, 3, 5, 8, 11}) {
+                    constexpr int kTopK = 2;
+                    std::vector<int32_t> rids(static_cast<size_t>(m_rows * kTopK));
+                    std::vector<float> rwts(static_cast<size_t>(m_rows * kTopK));
+                    std::vector<float> xin(static_cast<size_t>(m_rows * fp8_h));
+                    for (int r = 0; r < m_rows; ++r) {
+                        rids[static_cast<size_t>(r * kTopK)] = (r % 2 == 0) ? 1 : 2;
+                        rids[static_cast<size_t>(r * kTopK + 1)] = (r % 3 == 0) ? 0 : (r % 2 == 0 ? 2 : 1);
+                        rwts[static_cast<size_t>(r * kTopK)] = 0.6f + 0.05f * static_cast<float>(r % 4);
+                        rwts[static_cast<size_t>(r * kTopK + 1)] = 0.35f;
+                        for (int c = 0; c < fp8_h; ++c)
+                            xin[static_cast<size_t>(r * fp8_h + c)] =
+                                static_cast<float>(((r * 37 + c * 19) % 251) - 125) / 128.0f;
+                    }
+                    CpuMoeWorkspace ws_stage, ws_mmap, ws_mixed;
+                    CpuMoeL2Slabs stage_slabs;
+                    bank.stage_cold(&fp8_workers, ws_stage, rids, 1, residents, {}, stage_slabs);
+                    std::vector<float> out_ref(xin.size(), 0.0f), out_mmap(xin.size(), 0.0f), out_mixed(xin.size(), 0.0f);
+                    const bool use_geglu = (m_rows % 2 == 0);
+                    const int c_ref = cpu_moe_accumulate_layer(
+                        nullptr, ws_stage, bank.plane(0), bank.plane(1), bank.plane(2),
+                        rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_ref.data(),
+                        CpuMoeMode::Scalar, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &stage_slabs);
+                    const int c_mmap = cpu_moe_accumulate_layer(
+                        &fp8_workers, ws_mmap, bank.plane(0), bank.plane(1), bank.plane(2),
+                        rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_mmap.data(),
+                        CpuMoeMode::ParallelF32, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, nullptr, {}, {}, fp8_f32);
+                    const int c_mixed = cpu_moe_accumulate_layer(
+                        &fp8_workers, ws_mixed, bank.plane(0), bank.plane(1), bank.plane(2),
+                        rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_mixed.data(),
+                        CpuMoeMode::ParallelQ8_1, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &mixed_l2, {}, {}, fp8_q8);
+                    check(c_ref == c_mmap && c_ref == c_mixed, "ChannelFp8 cold route counts match");
+                    check(ws_mmap.expert_staging.data.empty() && ws_mixed.expert_staging.data.empty(),
+                          "zero-copy ChannelFp8 never allocates expert staging");
+                    auto rel_l2 = [&](const std::vector<float>& a, const std::vector<float>& b) {
+                        double num = 0.0, den = 0.0;
+                        for (size_t idx = 0; idx < a.size(); ++idx) {
+                            const double d = static_cast<double>(a[idx]) - static_cast<double>(b[idx]);
+                            num += d * d;
+                            den += static_cast<double>(b[idx]) * static_cast<double>(b[idx]);
+                        }
+                        return std::sqrt(num / std::max(den, 1e-30));
+                    };
+                    check(rel_l2(out_mmap, out_ref) < 1e-5, "ChannelFp8 mmap rel_l2 < 1e-5");
+                    check(rel_l2(out_mixed, out_ref) < 1e-5, "ChannelFp8 mixed pinned_l2 rel_l2 < 1e-5");
+                }
+            }
+        }
+    }
+#endif
     const auto triplets = find_nvfp4_triplets(checkpoint);
     check(triplets.size() == 3, "expected ordinary, packed and sharded NVFP4 triplets");
     const auto& triplet = triplets[0];

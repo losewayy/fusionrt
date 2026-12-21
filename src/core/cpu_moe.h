@@ -152,6 +152,43 @@ CpuMoeMappedNvfp4::GateUpChunk cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode mod
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_ranked_gate_up(CpuMoeMode mode);
 CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode);
 
+// Read-only ChannelFp8 projections indexed by checkpoint expert ID
+// (block_packed == false, 128B contiguous row stride + separate FP32 scales)
+// or block-packed F8_E4M3_SCALED slabs from pinned_l2 (block_packed == true,
+// 132B per 128-element block with the row scale stored at offset +128).
+struct CpuMoeMappedFp8 {
+    using Dot = float (*)(const uint8_t* w, const float* row_scale,
+                          const float* input, int cols, bool block_packed);
+    using Rows = void (*)(const uint8_t* w, const float* row_scale,
+                          const float* const* inputs, int cols, int count,
+                          float* out, bool block_packed);
+    using GateUpChunk = void (*)(
+        const uint8_t* g_w, const float* g_scales,
+        const uint8_t* u_w, const float* u_scales,
+        const float* const* inputs, int cols, int count,
+        int row_begin, int row_end, int up_row_offset,
+        bool geglu, float g_proj_scale, float u_proj_scale,
+        float* const* acts, bool block_packed);
+    using DownChunk = void (*)(
+        const uint8_t* d_w, const float* d_scales,
+        const float* const* inputs, int cols, int count,
+        int row_begin, int row_end,
+        float* const* outs, bool block_packed);
+
+    std::span<const MappedQuantizedMatrix> gate, up, down;
+    Dot dot = nullptr;
+    Rows rows = nullptr;
+    GateUpChunk gate_up_chunk = nullptr;
+    DownChunk down_chunk = nullptr;
+
+    explicit operator bool() const { return dot != nullptr; }
+};
+
+CpuMoeMappedFp8::Dot cpu_moe_mapped_fp8_dot(CpuMoeMode mode);
+CpuMoeMappedFp8::Rows cpu_moe_mapped_fp8_rows(CpuMoeMode mode);
+CpuMoeMappedFp8::GateUpChunk cpu_moe_mapped_fp8_gate_up_chunk(CpuMoeMode mode);
+CpuMoeMappedFp8::DownChunk cpu_moe_mapped_fp8_down_chunk(CpuMoeMode mode);
+
 using CpuMoeBlockNvfp4GateUpChunk = void (*)(
     const uint8_t* g_blk, const uint8_t* u_blk,
     const CpuQ8Small* const* inputs, int cols, int count,
@@ -179,7 +216,8 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const CpuMoeL2Slabs* l2_slabs = nullptr, const CpuMoeMappedNvfp4& mapped = {},
     // For short mapped batches, emit unweighted [row, rank, hidden] instead
     // of a CPU reduction. Resident ranks are left for the device to fill.
-    std::span<float> rank_output = {});
+    std::span<float> rank_output = {},
+    const CpuMoeMappedFp8& mapped_fp8 = {});
 
 // The gate tensor also holds up when the separate up tensor is empty.
 void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const HostTensor& down,
@@ -229,6 +267,14 @@ CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype);
 CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_vbmi_small_dot(DType dtype);
 CpuMoeQ8SmallRows cpu_moe_vbmi_basis_q8_rows(DType dtype);
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+CpuMoeMappedFp8::Dot cpu_moe_avx2_mapped_fp8_dot();
+CpuMoeMappedFp8::Rows cpu_moe_avx2_mapped_fp8_rows();
+CpuMoeMappedFp8::Dot cpu_moe_avx512_mapped_fp8_dot();
+CpuMoeMappedFp8::Rows cpu_moe_avx512_mapped_fp8_rows();
+CpuMoeMappedFp8::GateUpChunk cpu_moe_avx512_mapped_fp8_gate_up_chunk();
+CpuMoeMappedFp8::DownChunk cpu_moe_avx512_mapped_fp8_down_chunk();
 #endif
 
 }  // namespace fusionrt

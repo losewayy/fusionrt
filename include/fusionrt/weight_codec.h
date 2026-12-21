@@ -5,6 +5,7 @@
 #include <bit>
 #ifdef __CUDACC__
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #define FUSIONRT_CODEC_INLINE __device__ __forceinline__
 #define FUSIONRT_CODEBOOK(type, name, count) static __device__ const type name[count] = {
 #else
@@ -124,6 +125,29 @@ FUSIONRT_CODEC_INLINE unsigned ptq1_tail_word(unsigned pair, int i) {
 }
 
 #ifdef __CUDACC__
+__device__ __forceinline__ float fp8x4_dot(float4 a, float4 w) {
+    return fmaf(a.w, w.w, fmaf(a.z, w.z, fmaf(a.y, w.y, __fmul_rn(a.x, w.x))));
+}
+
+template<DType Format>
+__device__ __forceinline__ float4 fp8x4_to_float4(uint32_t packed) {
+    static_assert(Format == DType::F8_E4M3 || Format == DType::F8_E5M2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr __nv_fp8_interpretation_t interp =
+        Format == DType::F8_E4M3 ? __NV_E4M3 : __NV_E5M2;
+    const float2 lo = __half22float2(half2(__nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(packed), interp)));
+    const float2 hi = __half22float2(half2(__nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(packed >> 16), interp)));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+#else
+    return make_float4(fp8_value<Format>(static_cast<uint8_t>(packed)),
+                       fp8_value<Format>(static_cast<uint8_t>(packed >> 8)),
+                       fp8_value<Format>(static_cast<uint8_t>(packed >> 16)),
+                       fp8_value<Format>(static_cast<uint8_t>(packed >> 24)));
+#endif
+}
+
 struct Ptq1WarpBlock {
     unsigned primary, secondary, tail;
 
@@ -156,6 +180,7 @@ constexpr bool has_weight_codec_int8(DType format) {
 template<DType Format>
 struct WeightCodec {
     static_assert(is_weight_codec_dtype(Format));
+    static constexpr DType kFormat = Format;
     static constexpr int kBlockSize = static_cast<int>(dtype_block_size(Format));
     static constexpr int kBlockBytes = static_cast<int>(dtype_type_size(Format));
     static constexpr bool kHasInt8Sub32 = has_weight_codec_int8(Format);
@@ -511,6 +536,15 @@ struct WeightCodec {
                                      x[g * 16 + 8 + l] * kvalues_fp4[packed >> 4]);
             if constexpr (Format == DType::NVFP4_SCALED) partial *= float_bits(le32(b + 36));
             return partial;
+        } else if constexpr (Format == DType::F8_E4M3_SCALED) {
+            const float4 w = fp8x4_to_float4<DType::F8_E4M3>(le32(b + lane * 4));
+            const float scale = float_bits(le32(b + kBlockSize));
+            const float4 ws = make_float4(w.x * scale, w.y * scale, w.z * scale, w.w * scale);
+            const float* xp = x + lane * 4;
+            const float4 a = (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u
+                ? __ldg(reinterpret_cast<const float4*>(xp))
+                : make_float4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+            return fp8x4_dot(a, ws);
         } else {
 #pragma unroll
             for (int i = 0; i < kBlockSize; i += 32) sum += x[i + lane] * value(b, i + lane);

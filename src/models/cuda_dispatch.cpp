@@ -1158,7 +1158,7 @@ bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& acti
         !pool || !pool->shared_prefill || !pool->prefill_covers_layer(pool_layer_index) ||
         pool->prefill_restore_failed || pool->l1_slots <= 0 || cfg.gpu_resident_experts <= 0 ||
         norm_w.data || router_scale.data || gate_scale.data || up_scale.data || borrowed_gate_up_w.data ||
-        cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype) ||
+        moe_expert_options(*this).active() || cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype) ||
         !supports_grouped_moe(gpu_gate_up_w) || !supports_grouped_moe(gpu_down_w) ||
         (gpu_up_w.data && !supports_grouped_moe(gpu_up_w)))
         return false;
@@ -1310,7 +1310,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const cuda_ops::MoeProjectionScales projection_scales{gate_scale.ptr<float>(), up_scale.ptr<float>()};
     auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
     const bool native_fp4 = cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype);
-    const bool group_hot = allow_grouped && use_fused && (M >= batch_min || qwen4_prefill::short_rows(M) || (shared_prefill && native_fp4)) &&
+    const bool group_hot = allow_grouped && use_fused && (M >= batch_min || qwen4_prefill::short_rows(M) || shared_prefill) &&
         H % 32 == 0 && I % 32 == 0 && ((!projection_scales.gate && !projection_scales.up) ||
             (gpu_gate_up_w.dtype == DType::NVFP4 && native_fp4));
     bool allow_device_grouping = group_hot && (!capturing || device_routing);
@@ -1590,10 +1590,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     if (ranked) {
         resident_ranks = ranked->project(arena, x_norm.ptr<float>(), stream);
     } else if (gpu_E > 0 || elastic_ring_prepared) {
-        const cuda_ops::MoeExpertOptions expert_opts{
-            cfg.swiglu_limit, cfg.swiglu_alpha, cfg.swiglu_up_bias, cfg.scale_expert_input,
-            experts_gate_up_bias.data ? experts_gate_up_bias.ptr<float>() : nullptr,
-            experts_down_bias.data ? experts_down_bias.ptr<float>() : nullptr};
+        const auto expert_opts = moe_expert_options(*this);
         auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out,
                            int first, int count, const int32_t* indices) {
 #ifdef FUSIONRT_NVFP4_SM120
@@ -1628,8 +1625,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         };
         int last_grouped_batch = 0;
         const auto run_grouped = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out, int first) {
-            if (expert_opts.active() || !allow_device_grouping || !supports_grouped_moe(gate) ||
-                !supports_grouped_moe(down) || (up.data && !supports_grouped_moe(up))) return false;
+            if (expert_opts.active() || !allow_device_grouping) return false;
             int batch = M;
             const auto launch = [&](int begin, int count) {
                 const auto row = static_cast<size_t>(begin);
@@ -1725,16 +1721,18 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             CpuMoeL2Slabs l2s{};
             const CpuMoeL2Slabs* l2_ptr = nullptr;
             CpuMoeMappedNvfp4 mapped;
+            CpuMoeMappedFp8 mapped_fp8;
             if (expert_store && expert_store->has_encoded_planes()) {
                 mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
+                if (!mapped) mapped_fp8 = expert_store->cpu_mapped_fp8(cpu_mode);
             }
             const std::span<const int32_t> offloaded_span(hybrid_offloaded);
-            const bool can_partial_l2 = static_cast<bool>(mapped) || !cpu_gate_up_w.bytes().empty();
+            const bool can_partial_l2 = static_cast<bool>(mapped) || static_cast<bool>(mapped_fp8) || !cpu_gate_up_w.bytes().empty();
             if (pool && pool_layer_index >= 0 &&
                 pool->fill_cpu_pinned_l2_slabs(pool_layer_index, {hybrid_host_ids, static_cast<size_t>(M) * K},
                                                nullptr, offloaded_span, l2s, /*allow_partial=*/can_partial_l2)) {
                 l2_ptr = &l2s;
-            } else if (expert_store && expert_store->has_encoded_planes() && !mapped) {
+            } else if (expert_store && expert_store->has_encoded_planes() && !mapped && !mapped_fp8) {
                 expert_store->stage_cold(&ctx.cpu_workers(), workspace,
                     {hybrid_host_ids, static_cast<size_t>(M) * K}, 0, nullptr, offloaded_span, l2s);
                 l2_ptr = &l2s;
@@ -1747,7 +1745,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 cpu_mode, geglu,
                 cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
                 cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), nullptr,
-                cpu_prepared_w.get(), nullptr, offloaded_span, l2_ptr, mapped);
+                cpu_prepared_w.get(), nullptr, offloaded_span, l2_ptr, mapped, {}, mapped_fp8);
             hybrid_cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu_t0).count();
             if (cold > 0) {
                 shared_prefill->record_cpu_routes(static_cast<size_t>(cold));
@@ -1882,15 +1880,17 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{};
         auto& workspace = ctx.cpu_moe_workspace();
         CpuMoeMappedNvfp4 mapped;
+        CpuMoeMappedFp8 mapped_fp8;
         if (expert_store && expert_store->has_encoded_planes()) {
             mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
+            if (!mapped) mapped_fp8 = expert_store->cpu_mapped_fp8(cpu_mode);
         }
-        const bool can_partial_l2 = static_cast<bool>(mapped) || !cpu_gate_up_w.bytes().empty();
+        const bool can_partial_l2 = static_cast<bool>(mapped) || static_cast<bool>(mapped_fp8) || !cpu_gate_up_w.bytes().empty();
         if (pool && pool_layer_index >= 0 &&
             pool->fill_cpu_pinned_l2_slabs(pool_layer_index, {host_indices, static_cast<size_t>(M) * K},
                                            mapping, offloaded, l2s, /*allow_partial=*/can_partial_l2)) {
             l2_ptr = &l2s;
-        } else if (expert_store && expert_store->has_encoded_planes() && !mapped) {
+        } else if (expert_store && expert_store->has_encoded_planes() && !mapped && !mapped_fp8) {
             expert_store->stage_cold(&ctx.cpu_workers(), workspace,
                 {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
             l2_ptr = &l2s;
@@ -1903,7 +1903,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             cpu_mode, geglu,
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
             cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get(),
-            observed ? &cpu_work : nullptr, offloaded, l2_ptr, mapped);
+            observed ? &cpu_work : nullptr, offloaded, l2_ptr, mapped, {}, mapped_fp8);
         cold_cpu_routes = cold;
         const auto compute_end = measure || calibrate ? Clock::now() : Clock::time_point{};
         if (calibrate && cold > 0) {
