@@ -159,8 +159,9 @@ public:
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>, bool graph = false);
     void prepare_cuda_graph_memory(CudaContext&, int first_write, int end);
     size_t yield_expert_memory(CudaContext&, size_t bytes);
+    enum class CheckpointKind { intermediate, prompt, canonical_prompt };
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
-                              bool pinned = false, bool canonical_prompt = false);
+                              bool pinned = false, CheckpointKind kind = CheckpointKind::intermediate);
     bool pin_checkpoint(int tokens);
     bool is_canonical_prompt_checkpoint(int tokens) const;
     bool needs_checkpoint() const { return needs_checkpoint(active()); }
@@ -258,7 +259,7 @@ private:
                          std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool, bool wait = false);
     std::optional<ArchivedSlot> load_disk_archive(CudaContext&, CudaSession&, const KvDiskCache::Entry&, int);
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
-    uint8_t* allocate_host_checkpoint(GdnSnapshot&, const CudaSession* saving_slot);
+    uint8_t* allocate_host_checkpoint(GdnSnapshot&, CudaSession* saving_slot, int prompt_tokens = 0);
     void clear_archived_slot();
     bool evict_archive();
     void spill_orphaned_archive_pages(CudaContext&);

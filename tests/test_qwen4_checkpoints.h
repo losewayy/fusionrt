@@ -242,6 +242,47 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     if (prefilled != 1) throw std::runtime_error("Idle Qwen4Exp lost its device checkpoint without a host budget");
     expect_close(restored, {final_logits.begin(), final_logits.end()}, 1e-4, 1e-4, "Qwen4Exp checkpoint kept on device");
 
+    // Fit the system anchor and one growing prompt, but never two full prompts.
+    FusionModel limited({});
+    if (!limited.load_gguf(ctx, path, &error)) throw std::runtime_error(error);
+    CudaReviewTestAccess::checkpoint_allocator(limited) = [](void**, size_t) { return cudaErrorMemoryAllocation; };
+    auto& budget = CudaReviewTestAccess::checkpoint_host_budget(limited);
+    std::vector<int32_t> history(16, 7);
+    constexpr int anchor = 4;
+    const auto request = [&](int hit) {
+        int rows = 0;
+        auto logits = limited.prefill_cached_cuda(ctx, history, true, &rows, nullptr, nullptr, nullptr, anchor);
+        if (static_cast<int>(history.size()) - rows != hit)
+            throw std::runtime_error("Host checkpoint expected " + std::to_string(hit) +
+                                     " cached tokens, got " + std::to_string(history.size() - rows));
+        cold.reset_kv_and_state(ctx);
+        auto reference = cold.forward_prefill_cuda(ctx, history, 0);
+        expect_close(logits, {reference.begin(), reference.end()}, 1e-4, 1e-4, "Rolling host checkpoint logits");
+    };
+    request(0);
+    budget = limited.cuda_cache_memory().host_ssm_bytes;
+    if (!budget) throw std::runtime_error("Expected host checkpoints");
+    history.assign(12, 8);
+    std::fill_n(history.begin(), anchor, 7);
+    request(anchor);
+    // A decode snapshot would also fit by itself. Rewriting the assistant reply
+    // must still be able to resume from the prompt, not just the system anchor.
+    GenerationOptions continuation;
+    continuation.reuse_prefix = true;
+    continuation.prefix_anchor_tokens = anchor;
+    const auto reply = limited.generate_cuda(ctx, history, 5, true, false, nullptr, false, 0, -1, continuation);
+    if (reply.size() != history.size() + 5) throw std::runtime_error("Missing checkpoint test continuation");
+    history.resize(16, 9);
+    history[12] = (reply[12] + 1) % vocab;
+    request(12);
+    history.push_back(10); // too large to replace the last prompt
+    request(16);
+    history.back() = 11;
+    request(16);
+    if (limited.cuda_cache_memory().host_ssm_bytes > budget) throw std::runtime_error("Host checkpoint exceeded its budget");
+    history[anchor] = 12;
+    request(anchor);
+
     // Isolate the malformed checkpoint from valid shorter prefixes in the other model.
     CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(ctx, cold, left, embeds);
     std::cout << "  [PASS] Loaded Qwen4Exp QSA/PLE append, cross-slot fork, cancellation, sleep and resume\n";

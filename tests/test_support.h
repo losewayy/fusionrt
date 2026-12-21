@@ -52,6 +52,7 @@ struct CudaReviewTestAccess {
     using CheckpointAllocator = cudaError_t (*)(void**, size_t);
     static CheckpointAllocator& checkpoint_allocator(FusionModel& model);
     static size_t& checkpoint_reserve_override(FusionModel& model);
+    static size_t& checkpoint_host_budget(FusionModel& model);
     static void disable_checkpoint_storage(FusionModel& model);
     static void verify_local_prefix(CudaContext&, FusionModel&);
     static CudaGraphExec& graph(FusionModel& model);

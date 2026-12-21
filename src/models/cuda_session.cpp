@@ -608,7 +608,8 @@ void CudaSessionManager::release_cuda_sessions() {
     prefix_prefill_ms_per_token_ = 0;
 }
 
-uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, const CudaSession* saving_slot) {
+uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, CudaSession* saving_slot,
+                                                      int prompt_tokens) {
     const size_t bytes = snapshot.total_bytes();
     if (bytes > host_checkpoint_budget_bytes_) return nullptr;
     auto usage = [&] {
@@ -627,8 +628,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, con
         return true;
     };
     auto evict_one = [&] {
-        // The latest state is protected until a replacement commits. In
-        // particular, never orphan an archive's KV by evicting its last state.
+        // Ordinary eviction never orphans a live or archived KV history.
         for (const auto& slot : cuda_slots_) {
             if (slot && (slot.get() == saving_slot || !slot->leased_pages) && evict_older(slot->checkpoints)) return true;
         }
@@ -636,7 +636,29 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, con
     };
     auto [used, pinned] = usage();
     while (used > host_checkpoint_budget_bytes_ - bytes) {
-        if (!saving_slot || !evict_one()) return nullptr;
+        if (!saving_slot) return nullptr;
+        if (!evict_one()) {
+            // A growing prompt may fit alongside its system anchor but not alongside
+            // both the anchor and the preceding prompt. Only roll the active slot's
+            // private snapshot, keeping a complete rollback point even if allocation
+            // fails. Decode and opportunistic checkpoints must not displace a prompt.
+            if (!prompt_tokens) return nullptr;
+            auto& entries = saving_slot->checkpoints;
+            const auto latest = std::max_element(entries.begin(), entries.end(),
+                [](const auto& a, const auto& b) { return a.tokens < b.tokens; });
+            if (latest == entries.end() || latest->tokens >= prompt_tokens || latest->pinned ||
+                latest->snapshot.use_count() != 1 || !latest->snapshot->on_host() ||
+                used - latest->snapshot->total_bytes() > host_checkpoint_budget_bytes_ - bytes)
+                return nullptr;
+            const bool mtp = snapshot.mtp_hidden_bytes != 0;
+            if (std::none_of(entries.begin(), entries.end(), [&](const auto& entry) {
+                    return entry.pinned && entry.tokens < latest->tokens &&
+                           (!mtp || entry.tokens <= saving_slot->mtp_kv_valid_len) &&
+                           checkpoint_complete(*saving_slot, entry, mtp);
+                }))
+                return nullptr;
+            entries.erase(latest);
+        }
         std::tie(used, pinned) = usage();
     }
     const size_t payload = snapshot.payload_bytes();
@@ -1369,7 +1391,7 @@ bool CudaSessionManager::is_canonical_prompt_checkpoint(int tokens) const {
 }
 
 void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits,
-                                              const Tensor& mtp_hidden, bool pinned, bool canonical_prompt) {
+                                              const Tensor& mtp_hidden, bool pinned, CheckpointKind kind) {
     auto& slot = active();
     const bool logits_only = !needs_checkpoint(slot) && !mtp_hidden.data;
     if (tokens <= 0 || (logits_only && !logits)) return;
@@ -1444,7 +1466,8 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         snapshot->data.reset(device_dst);
         copy_snapshot(device_dst, cudaMemcpyDeviceToDevice);
     } else if (payload_bytes) {
-        auto* host_dst = allocate_host_checkpoint(*snapshot, logits_only ? nullptr : &slot);
+        auto* host_dst = allocate_host_checkpoint(*snapshot, logits_only ? nullptr : &slot,
+            kind == CheckpointKind::intermediate ? 0 : tokens);
         if (!host_dst) return;
         copy_snapshot(host_dst, cudaMemcpyDeviceToHost);
         ctx.synchronize();
@@ -1466,7 +1489,7 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
                 [](const auto& entry) { return !entry.pinned; });
         checkpoints.erase(oldest == checkpoints.end() ? checkpoints.begin() : oldest);
     }
-    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned, canonical_prompt});
+    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned, kind == CheckpointKind::canonical_prompt});
 }
 
 ModelMemory CudaSessionManager::cache_memory() const {

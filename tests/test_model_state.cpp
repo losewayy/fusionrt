@@ -94,6 +94,9 @@ CudaReviewTestAccess::CheckpointAllocator& CudaReviewTestAccess::checkpoint_allo
 size_t& CudaReviewTestAccess::checkpoint_reserve_override(FusionModel& model) {
     return model.sessions_->checkpoint_vram_reserve_override_;
 }
+size_t& CudaReviewTestAccess::checkpoint_host_budget(FusionModel& model) {
+    return model.sessions_->host_checkpoint_budget_bytes_;
+}
 void CudaReviewTestAccess::verify_local_prefix(CudaContext& ctx, FusionModel& model) {
     auto& sessions = *model.sessions_;
     sessions.slot_local_keys_ = true;

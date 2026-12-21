@@ -1196,7 +1196,9 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
 void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits, bool pinned,
                                           bool canonical_prompt) {
     const auto hidden = capture_mtp_hidden_ ? mtp_seed_ : Tensor{};
-    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden, pinned, canonical_prompt);
+    using Kind = CudaSessionManager::CheckpointKind;
+    const auto kind = canonical_prompt ? Kind::canonical_prompt : logits ? Kind::prompt : Kind::intermediate;
+    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden, pinned, kind);
 }
 
 std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vector<int32_t>& prompt,

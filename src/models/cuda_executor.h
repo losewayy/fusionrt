@@ -51,7 +51,8 @@ public:
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false,
                                 bool canonical_prompt = false);
     void save_decode_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits) {
-        if (capture_mtp_hidden_ || sessions_.needs_checkpoint()) save_prefix_checkpoint(ctx, tokens, logits);
+        if (capture_mtp_hidden_ || sessions_.needs_checkpoint())
+            sessions_.save_cuda_checkpoint(ctx, tokens, logits, capture_mtp_hidden_ ? mtp_seed_ : Tensor{});
     }
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
