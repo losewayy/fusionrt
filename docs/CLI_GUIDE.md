@@ -296,7 +296,7 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 
 HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `active` 和 `recent` 中的记录，避免直接读取 `recent[0]`。单客户端独占服务时，可以先记录已知请求编号，再等新编号进入 `recent`。若服务为闭合思考而内部续写，日志可能出现第二次预填，遥测仍按一次外部请求统计。比较总耗时前还要核对实际生成长度。
 
-在 CUDA 分层主干上，历史图片留下非零旋转位置偏移时，普通解码和 DFlash 2 验证当前都可能走即时执行路径。预填日志出现 `MoE single-sweep prefill` 并不保证解码使用 CUDA Graph。可同时核对 `cuda_graph` 和 `spec_proposed`，后者大于零说明草稿仍在提出候选。
+在 CUDA 分层主干上，历史图片留下非零旋转位置偏移时，普通解码和 DFlash 2 验证可分段回放 CUDA Graph。依赖图片位置的 QSA 注意力在图外按当前请求计算。显存余量不足时，某些验证宽度仍可能回退到即时执行。预填日志出现 `MoE single-sweep prefill` 并不保证解码使用 CUDA Graph。可同时核对 `cuda_graph` 和 `spec_proposed`，后者大于零说明草稿仍在提出候选。
 
 投机解码时，查看响应顶层的 `fusionrt_diagnostics`。流式请求在带有 `finish_reason` 的事件中读取它，后面的用量事件不重复发送。主模型命中前缀后，草稿仍可能重算整个提示。
 

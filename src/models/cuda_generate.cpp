@@ -912,7 +912,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const auto retained_rows = (retain_rows || json_gpu_topk)
                 ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const int width = proposed + 1;
-            const bool layered_verify = (provider || native_mtp || sam) && use_graph && !rope_offset &&
+            const bool layered_verify = (provider || native_mtp || sam) && use_graph &&
                                         executor_->supports_split_cuda_graph() &&
                                         (provider ? (AdaptiveDraft::bucket(width) && (window.enabled() || width == 8))
                                                   : (width >= 2 && width <= 8));
@@ -932,9 +932,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
                              (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr, &verify_freshly_captured);
-            // Image-relative positions deliberately use eager verification.
-            // Keep adapting to the measured window cost on this path.
-            const bool eager_positions = provider && rope_offset != 0;
+            // Keep adapting even when image-relative verification falls back to eager.
+            const bool eager_positions = !verify_used_graph && provider && rope_offset != 0;
             if (!round_used_hybrid_sam && window.enabled() && (verify_used_graph || eager_positions) &&
                 proposal_start != std::chrono::steady_clock::time_point{}) {
                 const auto& hits = route_counters.counters;

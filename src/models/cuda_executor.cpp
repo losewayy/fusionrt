@@ -1426,7 +1426,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             embed_tokens(ctx, weights_.embeddings(), work_.token_ids, work_.hidden, 1, H,
                          weights_.config().embed_scale, work_.invalid_token.ptr<int>());
         if (dp.active) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_embed_done, ctx.stream()));
-        const bool use_layered_graph = graph && r.trace == nullptr && r.rope_offset == 0;
+        const bool use_layered_graph = graph && r.trace == nullptr;
         if (use_layered_graph) {
             const int kv_len = pos + 1;
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.position.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));

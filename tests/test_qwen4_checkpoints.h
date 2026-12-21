@@ -290,6 +290,24 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     history[anchor] = 12;
     request(anchor);
 
+    // Reuse the same graph width across two different image offsets and
+    // an intervening text request. Include a partial indexer block at decode.
+    const std::array wide_image{InputEmbedding{.start = 4, .rows = ctx.upload(weight({6, H}), true),
+                                               .grid_width = 3, .grid_height = 2}};
+    const auto compare_graph = [&](std::span<const InputEmbedding> images) {
+        GenerationOptions options;
+        options.inputs_embeds = images;
+        GenerationStats stats;
+        const auto reference = cold.generate_cuda(ctx, left, 16, true, false, nullptr, false, 0, -1, options);
+        const auto actual = limited.generate_cuda(ctx, left, 16, true, true, &stats, false, 0, -1, options);
+        if (actual != reference || !stats.used_cuda_graph)
+            throw std::runtime_error("Layered graph failed to follow the current image offset");
+    };
+    compare_graph(embeds);
+    compare_graph(wide_image);
+    compare_graph({});
+    compare_graph(embeds);
+
     // Isolate the malformed checkpoint from valid shorter prefixes in the other model.
     CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(ctx, cold, left, embeds);
     std::cout << "  [PASS] Loaded Qwen4Exp QSA/PLE append, cross-slot fork, cancellation, sleep and resume\n";

@@ -1035,7 +1035,7 @@ void execute_qwen4exp_trunk_cuda(
     // DFlash receives device positions only for reusable verification widths.
     // Avoid capturing one-off tail graphs on memory-constrained devices.
     const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M >= 1 && M <= 8);
-    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
+    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
 
@@ -1216,8 +1216,10 @@ void execute_qwen4exp_trunk_cuda(
         }
         return qsa_seen > 0;
     }();
-    const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
-                               !verify && !q4_replay && !gdn_replay) || m8_qsa_sparse_all;
+    // Image offsets and partial image blocks belong to the live request.
+    // Keep QSA eager between reusable segments so neither is captured.
+    const bool qsa_in_graph = !rope_offset && !pending_mrope &&
+        ((M == 1 && pos_dev && kv_len_dev && !verify && !q4_replay && !gdn_replay) || m8_qsa_sparse_all);
     bool qsa_sparse_any = false;
     int qsa_cap = 0;
     if (can_graph && qsa_in_graph && !q4w.layers.empty()) {

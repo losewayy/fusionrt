@@ -219,13 +219,13 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             const bool record_prefix = rows > 1;
             const bool verify_graph_pos = ((!draft && rows >= 2 && rows <= 8) || rows == 8 ||
                                            (adaptive_draft && AdaptiveDraft::bucket(rows))) &&
-                                          capture && capture->enabled && !capture->rope_offset && position != nullptr;
+                                          capture && capture->enabled && position != nullptr;
             const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
                 nextn, record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
-                nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false,
+                nullptr, capture && capture->enabled, false,
                 verify_graph_pos ? position : nullptr,
                 verify_graph_pos ? (position + rows) : nullptr,
                 capture && (capture->sam_target || draft) ? capture->kv_end : 0,
@@ -244,10 +244,10 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     };
     bool used_graph = false;
     if (layered) {
-        const bool was_ready = capture && capture->enabled && !capture->rope_offset && rows <= 8 &&
+        const bool was_ready = capture && capture->enabled && rows <= 8 &&
             layered_trunk_graph_ready(sessions_, rows);
         body();
-        if (capture && capture->enabled && !capture->rope_offset && rows <= 8) {
+        if (capture && capture->enabled && rows <= 8) {
             used_graph = layered_trunk_graph_ready(sessions_, rows);
             if (freshly_captured) *freshly_captured = used_graph && !was_ready;
         }
