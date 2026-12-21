@@ -143,6 +143,28 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 并行工具可以按完成顺序回传结果。每条结果都要带上对应的调用 ID，即使多个调用使用同一个工具。原生模板会将连续的结果按调用顺序排列，图片和错误信息随对应结果一起移动。即使两次调用之间有推理摘要，或调用分属多条助手消息，仍按调用 ID 匹配原始顺序。中间有用户正文时不会跨正文重排。自定义 Jinja 模板收到原始消息顺序和调用 ID。
 
+在 Responses 流中，按 `item_id` 拼接 `response.function_call_arguments.delta`，它对应输出项的 `id`。用 `call_id` 回传执行结果。思考项也会占用 `output_index`，因此第一个函数调用可能从索引 1 开始。如果只需要完整参数，可以等 `response.completed` 后读取 `response.output`，避免重复执行增量和最终结果。
+
+例如，下面的 Python 代码从已完成的响应中提取两次 `lookup`，用本地示例数据模拟逆序完成。这里 `request` 是使用数组形式 `input` 的原请求，`response` 是完成事件中的 `response` 对象。将 `followup` 发送到 `/v1/responses` 即可继续对话。
+
+```python
+import json
+
+codes = {"Paris": "COBALT-731", "Tokyo": "JADE-572"}
+results = []
+for item in reversed(response["output"]):
+    if item["type"] != "function_call":
+        continue
+    if item["status"] != "completed" or item["name"] != "lookup":
+        raise ValueError("Unexpected tool call")
+    city = json.loads(item["arguments"])["city"]
+    results.append({"type": "function_call_output",
+                    "call_id": item["call_id"], "output": codes[city]})
+
+followup = {**request, "tool_choice": "auto",
+            "input": request["input"] + response["output"] + results}
+```
+
 #### 工具名称与别名
 
 Chat 和 Responses 可通过 `tool_choice` 限制本轮可用的函数。先在 `tools` 中声明函数，再按接口传入以下对象之一。
@@ -157,6 +179,8 @@ Chat 和 Responses 可通过 `tool_choice` 限制本轮可用的函数。先在 
 #### 强制工具调用与停止串
 
 要求必须调用工具或指定工具名时，如果生成在首个有效调用完成前自然结束或命中停止串，非流式请求返回 HTTP 500，已开始的流式请求发送错误事件。客户端应检查流中的错误，避免将截断的参数交给工具执行。若触发的是输出词元上限，服务仍按各协议报告长度不足。
+
+Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮思考。检查 `fusionrt_diagnostics.reasoning`，即使 `requested_effort` 是 `high`，也可能看到 `effective_effort` 为 `off`、`source` 为 `forced_tool`。工具返回后若允许直接回答，将下一轮设为 `auto`。思考设置或工具前缀随之变化时，回传全部历史也可能出现零缓存命中。用 `usage.input_tokens_details.cached_tokens` 核对 Responses 的实际复用量。
 
 #### 每轮最多调用一个工具
 
