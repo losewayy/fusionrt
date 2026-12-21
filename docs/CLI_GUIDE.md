@@ -285,6 +285,19 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 
 `/health` 的 `graph_enabled` 表示服务配置。查看响应里的 `fusionrt_diagnostics.cuda_graph`，可确认主模型在本次生成中是否至少使用过一次 CUDA Graph。部分层或部分步骤使用图也会返回 `true`。只生成首个 token、使用其他后端或图捕获失败都可能返回 `false`。要确认捕获失败的原因，请查看服务日志。
 
+**多轮截图任务**。用同一组请求依次回放首张图、追加文本、再次加图、再追加文本。固定图片内容与顺序、消息历史、模型、采样和上下文配置。每轮记录以下数据。
+
+| 要区分的情况 | 如何核对 |
+|---|---|
+| 新增输入和历史重算 | 同时记录 `prompt_tokens`、`cached_tokens` 和 `prefilled_tokens`。例如上一轮输入 1,046，本轮输入 3,763、命中 1,046，说明已复用上一轮全部输入。其余 2,717 个词元还可能包含上轮回复和模板标记。仅看命中百分比无法判断是否丢失历史。 |
+| 图片处理与预填 | 在 `/v1/telemetry` 对照 `queue_ms`、`prepare_ms`、`prefill_ms` 和 `first_token_ms`。准备阶段包含模板、分词和可能的视觉编码。首个生成词元可能属于思考或工具调用。追加很短的文本时优先比较首字延迟。 |
+| 专家权重传输 | CUDA 分层 MoE 在已有图片位置偏移时也可借用临时空间批量预填。日志中 `MoE single-sweep prefill` 表示已选用该路径。`window_calls` 是窗口调用次数，实际上传量看 `MoE readonly uploads` 中的 `phase=prefill` 和 `bytes`，注意统计范围。 |
+| 失败或取消 | 对已进入队列且最终为 `failed` 的请求，查看 `failure_phase` 和 `error_category`。客户端断开可能显示 `cancelled`。进行中的 `prefill_partial` 是部分进度标记，停机前的速度只能作为中间观测。 |
+
+HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `active` 和 `recent` 中的记录，避免直接读取 `recent[0]`。单客户端独占服务时，可以先记录已知请求编号，再等新编号进入 `recent`。若服务为闭合思考而内部续写，日志可能出现第二次预填，遥测仍按一次外部请求统计。比较总耗时前还要核对实际生成长度。
+
+在 CUDA 分层主干上，历史图片留下非零旋转位置偏移时，普通解码和 DFlash 2 验证当前都可能走即时执行路径。预填日志出现 `MoE single-sweep prefill` 并不保证解码使用 CUDA Graph。可同时核对 `cuda_graph` 和 `spec_proposed`，后者大于零说明草稿仍在提出候选。
+
 投机解码时，查看响应顶层的 `fusionrt_diagnostics`。流式请求在带有 `finish_reason` 的事件中读取它，后面的用量事件不重复发送。主模型命中前缀后，草稿仍可能重算整个提示。
 
 | 要确认的问题 | 读取方式 |
