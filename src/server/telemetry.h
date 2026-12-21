@@ -34,7 +34,7 @@ public:
         void prefilled(int prompt, int cached, int resident);
         void token(const GenerationStats& live, int resident = -1);
         void result(const GenerationStats& stats, int reasoning_tokens);
-        void finish(const char* phase);
+        void finish(const char* phase, const char* error_category = nullptr);
     private:
         friend class Telemetry;
         Turn(Telemetry& owner, std::list<Row>::iterator row) : owner_(owner), row_(row) {}
@@ -54,6 +54,8 @@ private:
     struct Row {
         uint64_t id = 0;
         const char* phase = "queued";
+        const char* failure_phase = nullptr;
+        const char* error_category = nullptr;
         const char* mode = "none";
         std::shared_ptr<const JsonObject> reasoning;
         std::shared_ptr<const JsonObject> sampling, warmup;

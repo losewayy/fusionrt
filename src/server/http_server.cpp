@@ -866,10 +866,12 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             explicit WatchdogScope(StallWatchdog& d, uint64_t id) : dog(d) { dog.begin(id); }
             ~WatchdogScope() { dog.end(); }
         } guard(watchdog, turn->id());
+        // Telemetry is shared across clients. Never include exception text or request content.
+        const char* failure = "internal_error";
         try {
             // A queued request may have passed the HTTP check before another turn failed.
             if (reject_faulted(enqueue, protocol)) {
-                turn->finish("failed");
+                turn->finish("failed", "backend_unavailable");
                 co_return;
             }
             turn->prepare();
@@ -881,18 +883,23 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             co_return;
         } catch (const ReportedStreamError& e) {
+            failure = StallWatchdog::is_fatal_device_error(e.what()) ? "device_fault" : "stream_error";
             latch_device_fault(e);
         } catch (const LatchedDeviceFault& e) {
+            failure = "backend_unavailable";
             error(enqueue, "503 Service Unavailable", e.what(), protocol);
         } catch (const PromptContextError& e) {
+            failure = "context_length_exceeded";
             error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
         } catch (const std::invalid_argument& e) {
+            failure = "invalid_request";
             error(enqueue, "400 Bad Request", e.what(), protocol);
         } catch (const std::exception& e) {
+            if (StallWatchdog::is_fatal_device_error(e.what())) failure = "device_fault";
             latch_device_fault(e);
             error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
-        turn->finish("failed");
+        turn->finish("failed", failure);
     };
     const auto refresh_health_safely = [&] {
         if (fatal_gpu_fault.load(std::memory_order_acquire)) return;

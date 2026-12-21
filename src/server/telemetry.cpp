@@ -126,10 +126,14 @@ void Telemetry::Turn::result(const GenerationStats& stats, int reasoning_tokens)
     row_->reasoning_tokens = reasoning_tokens;
 }
 
-void Telemetry::Turn::finish(const char* phase) {
+void Telemetry::Turn::finish(const char* phase, const char* error_category) {
     if (finished_) return;
     std::lock_guard lock(owner_.mutex_);
     row_->end = Clock::now();
+    if (std::string_view(phase) == "failed") {
+        row_->failure_phase = row_->phase;
+        row_->error_category = error_category;
+    }
     row_->phase = phase;
     auto& totals = owner_.totals_;
     ++totals.finished;
@@ -167,6 +171,8 @@ JsonObject Telemetry::Row::json(Time now) const {
     JsonObject out{{"id", static_cast<int64_t>(id)}, {"phase", phase}, {"elapsed_ms", ms(at - admitted)},
                    {"queue_ms", ms((started == Time{} ? at : started) - admitted)}, {"generated_tokens", generated},
                    {"speculative_mode", mode}};
+    if (failure_phase) out["failure_phase"] = failure_phase;
+    if (error_category) out["error_category"] = error_category;
     if (reasoning) out["reasoning"] = *reasoning;
     if (warmup) out["warmup_at_start"] = *warmup;
     if (sampling) out["sampling"] = *sampling;

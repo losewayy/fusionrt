@@ -341,8 +341,11 @@ void test_telemetry() {
           "Missing telemetry completion or leaked response");
     auto bad = fixture.send_request(text_route, "{}");
     check(read(bad).starts_with("HTTP/1.1 400"), "Expected rejected prompt");
-    check(read(feed, "\"phase\":\"failed\"").find("\"phase\":\"failed\"") != std::string::npos,
-          "Failure not reflected in telemetry");
+    const auto failed = read(feed, "\"phase\":\"failed\"");
+    check(failed.find("\"phase\":\"failed\"") != std::string::npos &&
+          failed.find("\"failure_phase\":\"preparing\"") != std::string::npos &&
+          failed.find("\"error_category\":\"invalid_request\"") != std::string::npos,
+          "Rejected prompts must retain the failure stage and category");
     fixture.finish(1); // Shutdown must interrupt the still-connected SSE client.
 }
 
@@ -372,6 +375,11 @@ void test_stream_device_fault() {
         auto next = fixture.send_request(text_route, text_body("pending", false));
         check(read(queued).starts_with("HTTP/1.1 503") && read(next).starts_with("HTTP/1.1 503"),
               "Fatal device failure must reject queued and new requests");
+        const auto failures = read(feed, "\"error_category\":\"device_fault\"");
+        check(failures.find("\"failure_phase\":\"decode\"") != std::string::npos &&
+              failures.find("\"error_category\":\"device_fault\"") != std::string::npos &&
+              failures.find("illegal memory access") == std::string::npos,
+              "Decode fault telemetry must identify the stage without leaking the exception");
         fixture.absent("prepare:pending");
         fixture.finish(1);
     }
