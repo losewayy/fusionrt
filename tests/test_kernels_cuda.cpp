@@ -2046,6 +2046,28 @@ static void test_nvfp4_mxfp4_narrow_verify_tc(CudaContext& ctx) {
     double worst_rel_l2 = 0.0;
     double worst_cos = 1.0;
 
+    // A streamed weight boundary splits residual add from the normalized projection.
+    if (cuda_ops::nvfp4_native_supported()) {
+        std::mt19937_64 prefill_rng(20261221);
+        constexpr int M = 128, K = 2048, N = 256;
+        for (const auto dt : {DType::NVFP4, DType::NVFP4_SCALED}) {
+            auto rewind = arena.scoped_rewind();
+            const auto w = ctx.upload(make_fp4_weight(dt, N, K, 1701), false);
+            const auto norm = ctx.upload(rand_f32({K}, prefill_rng, 0.7f), false);
+            const auto a = ctx.upload(rand_f32({M, K}, prefill_rng, 0.6f), false);
+            const auto b = ctx.upload(rand_f32({M, K}, prefill_rng, 0.4f), false);
+            auto sum = arena.alloc_tensor({M, K}, DType::F32);
+            auto split = arena.alloc_tensor({M, N}, DType::F32);
+            auto fused = arena.alloc_tensor({M, N}, DType::F32);
+            cuda_ops::add_residual_f32(a.ptr<float>(), b.ptr<float>(), sum.ptr<float>(), M * K, ctx.stream());
+            dispatch_rmsnorm_linear(ctx, sum.ptr<float>(), norm, w, split.ptr<float>(), M, N, K, 1e-6f, true);
+            dispatch_add_rmsnorm_linear(ctx, a.ptr<float>(), b.ptr<float>(), norm, w, sum.ptr<float>(),
+                                        fused.ptr<float>(), M, N, K, 1e-6f, true);
+            if (ctx.download(split).storage != ctx.download(fused).storage)
+                throw std::runtime_error("NVFP4 prefill changed across a streamed weight boundary");
+        }
+    }
+
     // 1. NVFP4 & NVFP4_SCALED across real Qwen4 dimensions + non-16-aligned tail N, M = 2, 4, 6, 8.
     const std::array<std::pair<int, int>, 5> nv_shapes{{
         {1024, 2048}, {2048, 2048}, {4096, 2048}, {2048, 4096}, {1027, 2048},

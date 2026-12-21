@@ -914,6 +914,17 @@ void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* 
         }
         return;
     }
+    // A streamed layer starts after a standalone residual add. Use the same
+    // RMSNorm reduction inside the native FP4 pack on either side of that cut.
+    // Materializing normalized F32 here can change FP4 rounding downstream.
+    if ((w.dtype == DType::NVFP4 || w.dtype == DType::NVFP4_SCALED) &&
+        use_codec_mmq(ctx, M, use_fused && !verify) && !w.hadamard_block && cuda_ops::nvfp4_native_supported()) {
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        float* sum = res_out ? res_out : cuda_scratch(ctx, {M, K}).ptr<float>();
+        cuda_ops::add_residual_f32(a, b, sum, M * K, ctx.stream());
+        dispatch_rmsnorm_linear(ctx, sum, norm_w, w, y, M, N, K, eps, use_fused, verify, observed);
+        return;
+    }
     if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 &&
         w.hadamard_block == 1024 && ctx.info().sm_major >= 8) {
         auto& arena = ctx.scratch_arena();
