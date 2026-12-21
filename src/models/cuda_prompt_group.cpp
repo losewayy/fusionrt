@@ -1,6 +1,7 @@
 #include "cuda_prompt_group.h"
 
-#include "cuda_executor.h"
+#include "cuda_prefill_progress.h"
+#include "cuda_weights.h"
 #include "cuda_ranked_moe.h"
 #include "expert_store.h"
 #include "../cuda/epilogue/gated_residual.h"

@@ -8,6 +8,7 @@
 #include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
+#include "../src/models/cuda_prefill_progress.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "test_vulkan_p04.h"
@@ -1163,6 +1164,22 @@ void test_wave1_cuda(CudaContext& ctx) {
     opts.cancel = &cancel;
     const auto aborted = model.generate_cuda(ctx, prompt, 8, true, true, &stats, false, 0, -1, opts);
     require(stats.cancelled && aborted == prompt, "CUDA prefill ignored cancellation");
+
+    // Cancellation must interrupt a sweep even when no progress callback is installed.
+    cancel = false;
+    CudaPrefillProgress sweep(opts);
+    require(sweep.enabled(), "Layer cancellation requires no telemetry subscriber");
+    sweep.start(0);
+    sweep.layer(ctx.stream(), 8, 1, 3);
+    sweep.complete(8);
+    cancel = true;
+    bool interrupted = false;
+    try {
+        sweep.layer(ctx.stream(), 8, 1, 3);
+    } catch (const CudaPrefillCancelled&) {
+        interrupted = true;
+    }
+    require(interrupted, "CUDA prefill kept submitting layers after cancellation");
 
     auto& allocator = CudaReviewTestAccess::allocator(model);
     const auto normal_allocate = allocator;

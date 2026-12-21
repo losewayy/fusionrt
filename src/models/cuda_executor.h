@@ -12,7 +12,6 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
 
-struct CudaPrefillCancelled {};
 struct CudaIRVision;
 class CudaPrefillProgress;
 class DraftProvider;

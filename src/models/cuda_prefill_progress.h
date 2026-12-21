@@ -2,9 +2,12 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/models.h"
+#include "fusionrt/cuda/check.h"
 #include <cuda_runtime.h>
 
 namespace fusionrt {
+
+struct CudaPrefillCancelled {};
 
 // The caller already synchronizes at chunk boundaries. Within a long layer-
 // major sweep, probe one outstanding event without stalling the stream. Only
@@ -16,13 +19,20 @@ public:
     CudaPrefillProgress& operator=(const CudaPrefillProgress&) = delete;
     ~CudaPrefillProgress() { if (event_) (void)cudaEventDestroy(event_); }
 
-    CudaPrefillProgress* enabled() { return options_.on_prefill_progress ? this : nullptr; }
+    CudaPrefillProgress* enabled() { return options_.cancel || options_.on_prefill_progress ? this : nullptr; }
     void start(int cached) {
         cached_ = cached;
         completed_ = 0;
-        options_.on_prefill_progress(cached_, 0, 0);
+        if (options_.on_prefill_progress) options_.on_prefill_progress(cached_, 0, 0);
     }
     void layer(cudaStream_t stream, int rows, int completed_layers, int layers) {
+        // A single sweep may span the whole prompt. Stop issuing layers even
+        // without a progress subscriber, then drain before checkpoint rollback.
+        if (options_.cancel && options_.cancel->load(std::memory_order_relaxed)) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            throw CudaPrefillCancelled{};
+        }
+        if (!options_.on_prefill_progress) return;
         if (pending_ > 0) {
             if (cudaEventQuery(event_) != cudaSuccess) return;
             options_.on_prefill_progress(cached_, completed_, pending_);
@@ -40,7 +50,7 @@ public:
     void complete(int rows) {
         pending_ = 0;
         completed_ += rows;
-        options_.on_prefill_progress(cached_, completed_, 0);
+        if (options_.on_prefill_progress) options_.on_prefill_progress(cached_, completed_, 0);
     }
 
 private:
