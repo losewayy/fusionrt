@@ -14,6 +14,18 @@ inline void test_decode_heat_placement(const CostHardware& hw) {
     constexpr size_t unit = 1024 * 1024;
     std::array<MoeLayerCost, 3> costs;
     costs.fill(MoeLayerCost{4, 1, 512, {unit, 0, 0}, true});
+    // A global heat prior can move a slot to a larger quantization format.
+    // The unchanged last layer is charged too, as for a pinned draft layer.
+    auto mixed = costs;
+    mixed[1].expert_tensor_bytes = {unit, unit / 2, 0};
+    std::vector<int> slots{2, 1, 1};
+    const std::array layers{0, 1}, hot{1, 2};
+    const auto required = mixed[0].gpu_bytes(1) + mixed[1].gpu_bytes(2) + mixed[2].gpu_bytes(1);
+    if (apply_moe_heat_counts(mixed, required - 1, layers, hot, slots) || slots != std::vector<int>{2, 1, 1})
+        throw std::runtime_error("Over-budget heat redistribution must preserve the original placement");
+    if (!apply_moe_heat_counts(mixed, required, layers, hot, slots) || slots != std::vector<int>{1, 2, 1})
+        throw std::runtime_error("Exact-fit heat redistribution must retain the preferred experts");
+
     const MoeProfileFixture fixture;
     {
         std::ofstream trace(fixture.path);

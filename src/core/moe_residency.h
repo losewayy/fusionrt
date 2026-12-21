@@ -9,6 +9,27 @@
 
 namespace fusionrt {
 
+inline bool apply_moe_heat_counts(std::span<const MoeLayerCost> costs, size_t budget,
+                                  std::span<const int> layers, std::span<const int> counts,
+                                  std::vector<int>& placement) {
+    // Equal slot counts can have different byte costs across quantization formats.
+    // Charge every layer, including any pinned state outside the heat profile.
+    if (layers.size() != counts.size() || costs.size() != placement.size()) return false;
+    auto candidate = placement;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto layer = static_cast<size_t>(layers[i]);
+        if (layer >= costs.size() || counts[i] < 0 || counts[i] > costs[layer].experts) return false;
+        candidate[layer] = counts[i];
+    }
+    for (size_t i = 0; i < costs.size(); ++i) {
+        const size_t bytes = costs[i].gpu_bytes(candidate[i]);
+        if (bytes > budget) return false;
+        budget -= bytes;
+    }
+    placement.swap(candidate);
+    return true;
+}
+
 inline std::vector<MoeLayerHeat> moe_layer_heat(std::span<const MoeLayerCost> layers,
                                               const std::filesystem::path& route_profile, bool dynamic) {
     if (route_profile.empty() && !dynamic) return {};

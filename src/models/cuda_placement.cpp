@@ -770,23 +770,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                             ++counts[a];
                         }
                     }
-                    if (choice.ranked_experts.size() < raw.layers.size())
-                        choice.ranked_experts.resize(raw.layers.size());
-                    for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-                        const int li = moe_layer_ids[a];
-                        raw.cfg.gpu_experts[static_cast<size_t>(li)] = counts[a];
-                        auto& ranked = choice.ranked_experts[static_cast<size_t>(li)];
-                        ranked.resize(static_cast<size_t>(experts_per_layer));
-                        std::iota(ranked.begin(), ranked.end(), 0);
-                        std::sort(ranked.begin(), ranked.end(), [&](int32_t lhs, int32_t rhs) {
-                            const double hl = loaded_prior->heat(
-                                GlobalExpertArena::global_id(static_cast<int>(a), lhs, experts_per_layer));
-                            const double hr = loaded_prior->heat(
-                                GlobalExpertArena::global_id(static_cast<int>(a), rhs, experts_per_layer));
-                            if (hl != hr) return hl > hr;
-                            return lhs < rhs;
-                        });
-                    }
+                    // The planner already ranked experts within each layer using this profile.
+                    // Only replace its byte-aware distribution if the global ranking fits.
+                    if (!apply_moe_heat_counts(costs, expert_budget, moe_layer_ids, counts, raw.cfg.gpu_experts))
+                        std::clog << "MoE global heat redistribution skipped, keeping budgeted layer counts\n";
                     fprof_prior_arena = std::move(loaded_prior);
                 }
             }
