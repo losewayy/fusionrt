@@ -419,6 +419,19 @@ fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --pre
 
 `serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。对支持按层上传视觉权重的 CUDA 服务，`attached_device_bytes` 包含 DFlash 2 的预留量。视觉编码器在主模型放置后才决定常驻或按层上传，因此它的权重不计入该字段。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。JSON 中的 `host_kv_budget_bytes` 与 `host_checkpoint_budget_bytes` 报告本次采用的主机 KV 溢出与递归状态检查点预算（显式或自适应）。
 
+### 多轮 Agent 缓存回归
+
+单独启动一个全新的本地服务，等待预热完成。下例假设端口为 8080、模型支持图片和工具调用，并且上下文能容纳测试日志。脚本主动断开一次生成连接，请勿在有人使用的服务上运行。
+
+```sh
+python scripts/replay_agent.py --port 8080 --vision --rows 128
+```
+
+- `--rows` 控制合成日志行数。长上下文可增至 2048 行，实际输入长度看 `prompt_tokens`。去掉 `--vision` 可只走文本路径。
+- 固定回传工具调用、思考和助手回复，依次加入两张合成色块图、文本追问和历史分叉。取消测试单独使用无工具的文本请求，收到生成片段即断开，确认服务记录取消后重试。最后通过 Chat Completions、Responses 和 Messages 分别回放闭合思考并重复请求。
+- 标准输出每行一条 JSON，含请求体摘要、命中量、准备时间、预填时间和首词延迟。测试检查 API 与遥测的用量、追加轮的前缀、分叉保留的工具历史及取消重试和同协议重发的完整命中。异常时以非零状态退出。不同协议的模板可能不同，跨协议首次命中仅记录。
+- 请求使用固定随机采样和短输出以检验服务行为。它不评估回答质量或工具选择能力。对比版本时使用相同模型、配置和行数，按 `case` 核对 `sha256`，取消耗时受断开时机影响。
+
 ### CUDA 预填充诊断
 
 设置 `FUSIONRT_PREFILL_PROFILE=1` 后，Qwen4 的非图路径会输出 `PREFILL_PROF` 和 `PREFILL_INNER` 分段时间。符合 CUDA Graph 执行条件的调用跳过同步分段计时，避免打断捕获。日志中的 `PREFILL_GRAPH` 表示该宽度至少成功捕获了一个片段。仍需检查后续是否有捕获失败或回退日志。诊断会改变同步和调度，测端到端速度前请移除该环境变量并重启进程。
