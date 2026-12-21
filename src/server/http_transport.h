@@ -165,7 +165,7 @@ public:
     static constexpr Clock::duration default_write_stall_timeout = std::chrono::seconds(60);
     std::atomic_bool cancelled{false};
 
-    bool write(std::string_view bytes) {
+    bool write(std::string_view bytes, bool terminal = false) {
         std::lock_guard lock(mutex_);
         if (done_ || cancelled.load(std::memory_order_relaxed)) return false;
         if (bytes.empty()) return true;
@@ -180,6 +180,9 @@ public:
         }
         bytes_.emplace_back(bytes);
         buffered_ += bytes.size();
+        // Publish the terminal marker with its payload. A peer closing after
+        // the final successful send need not wait for worker retirement.
+        if (terminal) done_ = true;
         ready_.notify_one();
         return true;
     }

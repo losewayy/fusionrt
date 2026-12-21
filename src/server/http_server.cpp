@@ -451,7 +451,8 @@ struct ReportedStreamError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
+InferenceTask complete(const Write& write, const Write& last, const ServeBackend& backend,
+                    const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
               int context, Telemetry::Turn& turn, std::span<const InputEmbedding> embeds,
               const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
@@ -501,17 +502,18 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
             {"prompt_tokens_details", JsonObject{{"cached_tokens", completion.cached_tokens}}},
             {"total_tokens", stats.prompt_tokens + stats.generated_tokens}};
         if (!params.stream) {
-            reply(write, "200 OK", payload, turn.id());
+            reply(last, "200 OK", payload, turn.id());
             co_return;
         }
         payload["choices"] = JsonArray{};
         payload.erase("fusionrt_diagnostics");
         if (!event(payload)) co_return;
     }
-    send_event(write, "", "[DONE]");
+    send_event(last, "", "[DONE]");
 }
 
-InferenceTask complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
+InferenceTask complete_agent(const Write& write, const Write& last, const ServeBackend& backend,
+                    const BpeTokenizer& tokenizer,
                     const std::string& name, agent::Protocol protocol, const agent::AgentRequest& request,
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
                     int system_prefix_tokens, int context, Telemetry::Turn& turn, const JsonConstraint* constraint,
@@ -526,9 +528,11 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
     auto last_sse = Clock::now();
     if (request.generation.stream) {
         if (!start_stream(write, turn.id())) co_return;
-        event = [&write, &last_sse](std::string_view type, std::string_view data) {
+        event = [&write, &last, &last_sse](std::string_view type, std::string_view data) {
             last_sse = Clock::now();
-            return send_event(write, type, data);
+            const bool terminal = type == "message_stop" || type == "response.completed" ||
+                                  type == "response.incomplete" || (type.empty() && data == "[DONE]");
+            return send_event(terminal ? last : write, type, data);
         };
     }
     const std::function<bool()> sse_keepalive = request.generation.stream
@@ -614,7 +618,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         };
         response.finish(reason, completion.stats.generated_tokens, completion.stop_sequence,
                         std::move(details), completion.reasoning_tokens);
-        if (!request.generation.stream) reply(write, "200 OK", response.body(), turn.id());
+        if (!request.generation.stream) reply(last, "200 OK", response.body(), turn.id());
     } catch (const std::exception& e) {
         if (!request.generation.stream) throw;
         response.error(e.what());
@@ -759,7 +763,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         return std::pair{std::move(input), std::move(rendered)};
     };
 
-    auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
+    auto post = [&](const Write& write, const Write& last, Request& req, std::optional<agent::Protocol> protocol,
                     const std::atomic_bool& cancelled, Telemetry::Turn& turn) -> InferenceTask {
         auto parsed = parse_body(req);
         req.reservation.release();
@@ -808,7 +812,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 const auto root = *input.generation.json;
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
-            auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
+            auto task = complete_agent(write, last, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
                                        system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec,
                                        cancelled, fatal_gpu_fault, &watchdog, sampling_json);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
@@ -839,7 +843,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             parsed = JsonValue{};
             if (cancelled.load(std::memory_order_relaxed)) co_return;
-            auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
+            auto task = complete(write, last, backend, tokenizer, model_name, prompt.tokens, params, context,
                                  turn, prompt.inputs_embeds, active_spec, cancelled, fatal_gpu_fault, &watchdog);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
@@ -861,6 +865,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
                        std::unique_ptr<Telemetry::Turn> turn) -> InferenceTask {
         const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
+        const Write last = [&](std::string_view bytes) { return pipe->write(bytes, /*terminal=*/true); };
         struct WatchdogScope {
             StallWatchdog& dog;
             explicit WatchdogScope(StallWatchdog& d, uint64_t id) : dog(d) { dog.begin(id); }
@@ -875,7 +880,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 co_return;
             }
             turn->prepare();
-            auto task = post(enqueue, req, protocol, pipe->cancelled, *turn);
+            auto task = post(enqueue, last, req, protocol, pipe->cancelled, *turn);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
             turn->finish(pipe->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "completed");
             if (backend.on_turn_complete) {

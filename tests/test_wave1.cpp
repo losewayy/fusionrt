@@ -354,6 +354,26 @@ void test_http_response_pipe_budget() {
     }, {});
     require(sends == 3 && !pipe.cancelled, "Response pipe did not send the admitted chunks");
 
+    // The peer can leave after receiving the final bytes, before the worker
+    // retires its coroutine. Stop at the next connection check to force that order.
+    for (bool terminal : {false, true}) {
+        ResponsePipe closing;
+        std::stop_source stop;
+        require(closing.write("response", terminal), "Response not admitted");
+        bool sent = false;
+        closing.flush([&](std::string_view) {
+            sent = true;
+            stop.request_stop();
+            return true;
+        }, stop.get_token());
+        require(sent && closing.cancelled.load() == !terminal,
+                "Leaving after a complete response must not cancel the turn");
+    }
+    ResponsePipe failed_send;
+    require(failed_send.write("last", true), "Terminal write not admitted");
+    failed_send.flush([](std::string_view) { return false; }, {});
+    require(failed_send.cancelled, "A failed final send must cancel the pipe");
+
     // Loopback stream test: healthy streaming past the write-stall window must
     // keep running, while a genuinely stalled peer must cancel promptly.
     using namespace std::chrono_literals;
