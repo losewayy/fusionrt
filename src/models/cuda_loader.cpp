@@ -1777,9 +1777,11 @@ CudaWarmupStatus CudaModelWeights::warmup_status() const {
         if (!p || !p->pinned_l2.enabled()) continue;
         status.pinned_l2_enabled = true;
         status.pinned_l2_active = status.pinned_l2_active || p->pinned_l2.packing();
-        status.pinned_l2_slots += p->pinned_l2.ready_slots();
+        // Background packing and trimming can change the count between reads.
+        const int ready = p->pinned_l2.ready_slots();
+        status.pinned_l2_slots += ready;
         status.pinned_l2_target_slots += p->pinned_l2.target_slots();
-        status.pinned_l2_bytes += p->pinned_l2.ready_bytes();
+        status.pinned_l2_bytes += p->pinned_l2.bytes_for_slots(ready);
         status.pinned_l2_target_bytes += p->pinned_l2.target_bytes();
     }
     status.complete = !status.pinned_l2_active;

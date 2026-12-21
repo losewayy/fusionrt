@@ -126,11 +126,11 @@ public:
     }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
     int target_slots() const noexcept { return target_slots_; }
-    size_t ready_bytes() const noexcept {
-        return static_cast<size_t>(std::max(0, ready_slots())) * (unit_gate_ + unit_up_ + unit_down_);
+    size_t bytes_for_slots(int slots) const noexcept {
+        return static_cast<size_t>(std::max(0, slots)) * (unit_gate_ + unit_up_ + unit_down_);
     }
     size_t target_bytes() const noexcept {
-        return static_cast<size_t>(std::max(0, target_slots_)) * (unit_gate_ + unit_up_ + unit_down_);
+        return bytes_for_slots(target_slots_);
     }
 
     bool has(int pool_layer, int expert) const noexcept {
