@@ -56,6 +56,19 @@ inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts,
     return cover_width >= slots ? 0 : static_cast<int>(slots - cover_width);
 }
 
+// Each slab plane is a separate CUDA host allocation. Adjacent virtual
+// addresses alone cannot establish that a single DMA covers both slots.
+struct PinnedL2Run {
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t bytes = 0;
+    size_t remaining_slots = 0;
+
+    bool can_extend(uint8_t* next_dst, const uint8_t* next_src) const noexcept {
+        return remaining_slots && dst + bytes == next_dst && src + bytes == next_src;
+    }
+};
+
 #ifdef FUSIONRT_ENABLE_CUDA
 
 struct PinL2Candidate {
@@ -140,7 +153,7 @@ public:
         return idx < map_size_ && map_[idx].load(std::memory_order_acquire) >= 0;
     }
 
-    const uint8_t* ptr(int pool_layer, int expert, size_t plane) const noexcept {
+    const uint8_t* ptr(int pool_layer, int expert, size_t plane, size_t* slab_tail = nullptr) const noexcept {
         if (!active_.load(std::memory_order_acquire) || !map_ || pool_layer < 0 || expert < 0 || expert >= E_)
             return nullptr;
         const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert);
@@ -148,6 +161,7 @@ public:
         const int32_t slot = map_[idx].load(std::memory_order_acquire);
         if (slot < 0) return nullptr;
         const size_t s = static_cast<size_t>(slot);
+        if (slab_tail) *slab_tail = s < slab_tail_.size() ? slab_tail_[s] : 0;
         if (plane == 0) return s < gate_ptrs_.size() ? gate_ptrs_[s] : nullptr;
         if (plane == 1) return s < up_ptrs_.size() ? up_ptrs_[s] : nullptr;
         if (plane == 2) return s < down_ptrs_.size() ? down_ptrs_[s] : nullptr;
@@ -234,6 +248,9 @@ private:
     std::vector<const uint8_t*> gate_ptrs_;
     std::vector<const uint8_t*> up_ptrs_;
     std::vector<const uint8_t*> down_ptrs_;
+    // Number of subsequent slots in the same allocation, published with map_.
+    static_assert(std::max(kSlabSlots, kTrickleSlabSlots) - 1 <= std::numeric_limits<uint8_t>::max());
+    std::vector<uint8_t> slab_tail_;
     std::vector<int32_t> slot_to_gid_;
     std::jthread worker_;
 };

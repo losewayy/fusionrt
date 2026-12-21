@@ -496,6 +496,17 @@ void unified_cost_planner_tests() {
                 "Recurrent host cache must size checkpoints from snapshot size and honor max_kv_bytes");
     }
 
+    // Adjacent virtual ranges can belong to independent CUDA registrations.
+    {
+        uint8_t src[4]{}, dst[4]{};
+        PinnedL2Run run{dst, src, 1, 1};
+        require(run.can_extend(dst + 1, src + 1), "Adjacent slots in one slab should coalesce");
+        require(!run.can_extend(dst + 2, src + 1) && !run.can_extend(dst + 1, src + 2),
+                "Both planes must be contiguous");
+        run = {dst, src, 2, 0};
+        require(!run.can_extend(dst + 2, src + 2), "DMA must stop at a pinned allocation boundary");
+    }
+
     // 7. Elastic pinned L2 physical floor and borrow-cover width (no hardcoded 5632 MiB or 1500 slots).
     {
         require(compute_pin_l2_floor_bytes(0, 4 * gib) == 4 * gib,

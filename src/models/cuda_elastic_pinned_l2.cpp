@@ -79,6 +79,7 @@ void ElasticPinnedL2::start(int device_id,
     gate_ptrs_.assign(target, nullptr);
     if (unit_up_ > 0) up_ptrs_.assign(target, nullptr);
     down_ptrs_.assign(target, nullptr);
+    slab_tail_.assign(target, 0);
     slot_to_gid_.assign(target, -1);
     ready_slots_.store(0, std::memory_order_relaxed);
     packing_.store(true, std::memory_order_release);
@@ -109,6 +110,7 @@ void ElasticPinnedL2::release() {
     gate_ptrs_.clear();
     up_ptrs_.clear();
     down_ptrs_.clear();
+    slab_tail_.clear();
     slot_to_gid_.clear();
     map_.reset();
     map_size_ = 0;
@@ -385,6 +387,7 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
                 if (unit_up_ > 0) up_ptrs_[s] = slab.up_host.get() + static_cast<size_t>(i) * unit_up_;
                 if (unit_down_ > 0) down_ptrs_[s] = slab.down_host.get() + static_cast<size_t>(i) * unit_down_;
                 const size_t idx = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) + static_cast<size_t>(c.e);
+                slab_tail_[s] = static_cast<uint8_t>(cap - i - 1);
                 slot_to_gid_[s] = static_cast<int32_t>(idx);
                 map_[idx].store(static_cast<int32_t>(s), std::memory_order_release);
             }

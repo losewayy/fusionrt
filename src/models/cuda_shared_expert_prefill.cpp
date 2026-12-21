@@ -811,17 +811,13 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     uploads.reserve(static_cast<size_t>(pool.E) * stride.size() * (native ? 2 : 1));
     for (size_t p = 0; p < stride.size(); ++p) {
         if (!stride[p]) continue;
-        uint8_t* run_dst = nullptr;
-        const uint8_t* run_src = nullptr;
-        size_t run_bytes = 0;
+        PinnedL2Run run;
         auto flush_l2 = [&]() {
-            if (!run_bytes) return;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(run_dst, run_src, run_bytes, cudaMemcpyHostToDevice, stream));
+            if (!run.bytes) return;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(run.dst, run.src, run.bytes, cudaMemcpyHostToDevice, stream));
             ++l2_calls;
-            l2_bytes += run_bytes;
-            run_dst = nullptr;
-            run_src = nullptr;
-            run_bytes = 0;
+            l2_bytes += run.bytes;
+            run = {};
         };
         for (int e = 0; e < pool.E; ++e) {
             if (!selected.empty() && !selected[e]) continue;
@@ -829,15 +825,15 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             if (slot >= 0) continue;
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
             if (!native && pl >= 0) {
-                if (const uint8_t* src = pool.pin_l2_ptr(pl, e, p)) {
+                size_t slab_tail = 0;
+                if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail)) {
                     ++l2_experts;
-                    if (run_bytes && dst == run_dst + run_bytes && src == run_src + run_bytes) {
-                        run_bytes += stride[p];
+                    if (run.can_extend(dst, src)) {
+                        run.bytes += stride[p];
+                        --run.remaining_slots;
                     } else {
                         flush_l2();
-                        run_dst = dst;
-                        run_src = src;
-                        run_bytes = stride[p];
+                        run = {dst, src, stride[p], slab_tail};
                     }
                     continue;
                 }
