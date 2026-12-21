@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -60,14 +61,12 @@ def run_cmd(cmd: list[str], timeout: int | None = 600) -> tuple[int, str, str, f
 def parse_bench_model_output(stdout: str, stderr: str) -> dict:
     combined = stdout + "\n" + stderr
     out = {}
-    for key, pat in [
-        ("pp_tok_s", r"prefill[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*tok/s"),
-        ("tg_tok_s", r"decode[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*tok/s"),
-        ("load_s", r"loaded?[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*s\b"),
-    ]:
-        m = re.search(pat, combined, re.IGNORECASE)
-        if m:
-            out[key] = float(m.group(1))
+    for phase, tokens, speed in re.findall(r"^(pp|tg)(\d+) median=([\d.]+) tok/s", combined, re.MULTILINE):
+        out[phase + "_tokens"] = int(tokens)
+        out[phase + "_tok_s"] = float(speed)
+    load = re.search(r"\bload_ms=([\d.]+)", combined)
+    if load:
+        out["load_s"] = float(load.group(1)) / 1000
     m_kv = re.search(r"kv_dtype=([A-Za-z0-9_]+)", combined)
     if m_kv:
         out["kv_dtype"] = m_kv.group(1)
@@ -205,6 +204,34 @@ def summarize_bench_real(payload: dict) -> dict:
     }
 
 
+def rates(case: dict) -> dict[str, float]:
+    # Keep different prompts separate so a fast short prefill cannot mask a regression.
+    if "runs" in case:
+        return {f"{r['fixture']} pp{r['prompt_tokens']}": r.get("prefill_tok_s", 0)
+                for r in case["runs"]} | {"warm": case["warm_tok_s"]}
+    return {"pp": case.get("pp_tok_s", 0), "tg": case.get("tg_tok_s", 0)}
+
+
+def compare_case(name: str, baseline: dict, current: dict, max_drop: float) -> bool:
+    before, after = rates(baseline), rates(current)
+    if not baseline or before.keys() != after.keys() or baseline.get("args") != current.get("args"):
+        print(f"  [FAIL] {name} missing baseline or different arguments/fixtures")
+        return False
+    passed = True
+    for phase, speed in after.items():
+        old = before[phase]
+        if not all(math.isfinite(x) and x > 0 for x in (old, speed)):
+            print(f"  [FAIL] {name} {phase} missing or invalid throughput")
+            passed = False
+            continue
+        delta = 100 * (speed - old) / old
+        status = "PASS" if delta >= -max_drop else "REGRESS"
+        passed &= status == "PASS"
+        print(f"| {name} | {phase} | {old:.2f} | {speed:.2f} | {delta:+.1f}% | "
+              f"{baseline.get('accept_pct', 0):.1f}% | {current.get('accept_pct', 0):.1f}% | {status} |")
+    return passed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="Path to fusionrt executable")
@@ -212,7 +239,7 @@ def main() -> int:
     ap.add_argument("--dflash2", default=os.environ.get("FUSIONRT_DFLASH2_DIR"), help="Explicit path to DFlash2 checkpoint")
     ap.add_argument("--filter", default=None, help="Regex filter on case names")
     ap.add_argument("--quick", action="store_true", help="Short smoke matrix (skip 28K/64K long prefill)")
-    ap.add_argument("--timeout", type=int, default=600, help="Per-case subprocess timeout in seconds (0 = none)")
+    ap.add_argument("--timeout", type=int, default=0, help="Per-case subprocess timeout in seconds (0 = none)")
     ap.add_argument("--output", default=None, help="Write JSON results to path")
     ap.add_argument("--compare", default=None, help="Compare against baseline JSON and fail on >max-drop regression")
     ap.add_argument("--max-drop-pct", type=float, default=5.0)
@@ -226,6 +253,9 @@ def main() -> int:
     if args.filter:
         rx = re.compile(args.filter)
         cases = [c for c in cases if rx.search(c["name"])]
+
+    if not cases:
+        ap.error("No matching benchmark cases")
 
     results = {"bin": args.bin, "cases": {}}
     failed = False
@@ -241,7 +271,12 @@ def main() -> int:
         if case["kind"] == "bench-real":
             payload = json.loads(out)
             summary = summarize_bench_real(payload)
+            if not summary or not all(math.isfinite(v) and v > 0 for v in rates(summary).values()):
+                print("  [FAIL] missing fixtures or throughput", file=sys.stderr)
+                failed = True
+                continue
             summary["wall_s"] = round(wall, 2)
+            print(f"  {rates(summary)}")
             results["cases"][case["name"]] = summary
             print(
                 f"  warm={summary['warm_tok_s']:.1f} cold={summary['cold_tok_s']:.1f} tok/s "
@@ -251,9 +286,16 @@ def main() -> int:
             )
         else:
             parsed = parse_bench_model_output(out, err)
+            args_list = case["args"]
+            if any(parsed.get(phase + "_tokens") != int(args_list[args_list.index("--" + phase) + 1])
+                   or not parsed.get(phase + "_tok_s") for phase in ("pp", "tg")):
+                print("  [FAIL] missing throughput or wrong bench-model token count", file=sys.stderr)
+                failed = True
+                continue
             parsed["wall_s"] = round(wall, 2)
             results["cases"][case["name"]] = parsed
             print(f"  {parsed}", flush=True)
+        results["cases"][case["name"]]["args"] = case["args"]
 
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
@@ -261,22 +303,11 @@ def main() -> int:
 
     if args.compare:
         base = json.loads(Path(args.compare).read_text(encoding="utf-8"))
-        print("\n| Case | Base tok/s | New tok/s | Delta | Base accept% | New accept% | Status |")
-        print("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+        print("\n| Case | Phase | Base tok/s | New tok/s | Delta | Base accept% | New accept% | Status |")
+        print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
         for name, cur in results["cases"].items():
-            b = base.get("cases", {}).get(name)
-            if not b or "error" in cur or "error" in b:
-                continue
-            b_tps = b.get("warm_tok_s", b.get("tg_tok_s", 0.0))
-            c_tps = cur.get("warm_tok_s", cur.get("tg_tok_s", 0.0))
-            delta = ((c_tps - b_tps) / b_tps * 100.0) if b_tps > 0 else 0.0
-            status = "PASS" if delta >= -args.max_drop_pct else "REGRESS"
-            if status == "REGRESS":
-                failed = True
-            print(
-                f"| {name} | {b_tps:.1f} | {c_tps:.1f} | {delta:+.1f}% | "
-                f"{b.get('accept_pct', 0.0):.1f}% | {cur.get('accept_pct', 0.0):.1f}% | {status} |"
-            )
+            if "error" not in cur:
+                failed |= not compare_case(name, base.get("cases", {}).get(name, {}), cur, args.max_drop_pct)
 
     return 1 if failed else 0
 
