@@ -117,6 +117,8 @@ public:
     const CudaQwen4ExpState& qwen4exp_state() const { return active().qwen4exp; }
     CudaDeepseekV4State& deepseek_v4_state() { return active().deepseek_v4; }
     const CudaDeepseekV4State& deepseek_v4_state() const { return active().deepseek_v4; }
+    // Window compression mutates the live tail and overlap, outside the KV table.
+    bool can_rewind_prefix() const { return active().deepseek_v4.layers.empty(); }
     size_t recurrent_bytes() const { return active().ssm_bytes; }
     void save_recurrent(CudaContext&, void* dst) const;
     void restore_recurrent(CudaContext&, const void* src);
@@ -292,6 +294,8 @@ private:
     size_t graph_reserve_bytes_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;
+    // Paged KV and checkpoints do not include auxiliary sparse-attention keys.
+    bool slot_local_keys_ = false;
     bool secondary_cache_slot_enabled_ = false;
     struct ExpertSlab {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> storage{nullptr, cudaFree};

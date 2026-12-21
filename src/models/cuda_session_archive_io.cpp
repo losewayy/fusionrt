@@ -79,6 +79,11 @@ void CudaSessionManager::identify_kv_model() {
     model_disk_identity_ = 0;
     const auto& paths = weights_.checkpoint_paths();
     if (!kv_disk_cache_ || paths.empty()) return;
+    if (slot_local_keys_) {
+        std::clog << "KV disk cache disabled: sparse attention state requires its original live slot\n";
+        disk_prefix_ = {};
+        return;
+    }
     const auto file = [](const std::string& name) {
         return std::filesystem::path(std::u8string(name.begin(), name.end()));
     };

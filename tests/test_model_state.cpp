@@ -94,6 +94,33 @@ CudaReviewTestAccess::CheckpointAllocator& CudaReviewTestAccess::checkpoint_allo
 size_t& CudaReviewTestAccess::checkpoint_reserve_override(FusionModel& model) {
     return model.sessions_->checkpoint_vram_reserve_override_;
 }
+void CudaReviewTestAccess::verify_local_prefix(CudaContext& ctx, FusionModel& model) {
+    auto& sessions = *model.sessions_;
+    sessions.slot_local_keys_ = true;
+    const std::vector<int32_t> prompt{1, 2, 3, 4, 5};
+    const auto expected = model.prefill_cached_cuda(ctx, prompt);
+    int prefilled = 0;
+    model.prefill_cached_cuda(ctx, prompt, true, &prefilled);
+    if (prefilled != 0) throw std::runtime_error("Live position-indexed keys lost their own prefix");
+    sessions.select_slot(1);
+    const auto actual = model.prefill_cached_cuda(ctx, prompt, true, &prefilled);
+    if (prefilled != static_cast<int>(prompt.size()) || actual != expected)
+        throw std::runtime_error("A slot borrowed KV without the matching index keys");
+    auto& compressed = sessions.active().deepseek_v4.layers.emplace_back();
+    compressed.entry_count = compressed.tail_count = 1;
+    compressed.has_overlap = true;
+    const auto hit = sessions.prepare_prefix(ctx, prompt, true, CudaSessionManager::PrefixOutput::state_only);
+    if (hit.length || compressed.entry_count || compressed.tail_count || compressed.has_overlap)
+        throw std::runtime_error("Reused compressed attention without restoring its window state");
+    GenerationOptions options;
+    options.spec_ngram = 4;
+    GenerationStats stats;
+    const auto ordinary = model.generate_cuda(ctx, prompt, 8);
+    const auto result = model.generate_cuda(ctx, prompt, 8, true, false, &stats, false, 0, -1, options);
+    if (stats.draft_fallback != DraftFallback::state_not_rewindable || stats.spec_proposed || result != ordinary)
+        throw std::runtime_error("Non-rewindable attention entered speculative verification");
+}
+
 void CudaReviewTestAccess::disable_checkpoint_storage(FusionModel& model) {
     model.sessions_->allocate_checkpoint_ = [](void**, size_t) { return cudaErrorMemoryAllocation; };
     model.sessions_->host_checkpoint_budget_bytes_ = 0;
@@ -539,6 +566,13 @@ void test_cuda_session_slots() {
     int prefilled = 0;
 
     ctx.set_kv_dtype(DType::NVFP4);
+    {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(cfg);
+        model.set_num_slots(2);
+        model.init_synthetic(ctx);
+        CudaReviewTestAccess::verify_local_prefix(ctx, model);
+    }
     for (bool allow_checkpoint : {false, true}) {
         auto rewind = ctx.weight_arena().scoped_rewind();
         FusionModel model(cfg);

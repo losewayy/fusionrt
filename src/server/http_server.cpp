@@ -262,6 +262,7 @@ int validate_output_budget(const ServeBackend& backend, const agent::GenerationP
 
 const char* draft_fallback(DraftFallback reason) {
     switch (reason) {
+        case DraftFallback::state_not_rewindable: return "state_not_rewindable";
         case DraftFallback::no_proposals: return "no_proposals";
         case DraftFallback::context_limit: return "draft_context_limit";
         case DraftFallback::kv_capacity: return "draft_kv_capacity";

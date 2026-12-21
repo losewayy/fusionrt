@@ -178,6 +178,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         : modes > 0 && draft_eligible && max_new_tokens > 1
         ? std::min(prefill_batch_limit(ctx, true), verify_width) : 1;
     bool speculative = batch_limit >= 2;
+    if (speculative && (!sessions_->can_rewind_prefix() || (draft && !draft->sessions_->can_rewind_prefix()))) {
+        // Rejected rows must be reversible on both sides of a speculative round.
+        speculative = false;
+        draft_fallback = DraftFallback::state_not_rewindable;
+        std::clog << "Speculative decode disabled: attention state cannot rewind rejected rows\n";
+    }
     if (speculative && options.op_trace) {
         throw std::invalid_argument("Operation profiling is unavailable during speculative decoding");
     }

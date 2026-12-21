@@ -234,7 +234,7 @@ inline void validate_token_ids(std::span<const int32_t> ids, size_t start, int v
     for (size_t i = 0; i < ids.size(); ++i) validate_token_id(ids[i], start + i, vocab_size);
 }
 
-enum class DraftFallback { none, context_limit, kv_capacity, no_proposals };
+enum class DraftFallback { none, context_limit, kv_capacity, no_proposals, state_not_rewindable };
 
 // Existing small-M quantized decode kernels support up to eight rows.
 inline constexpr int kMaxFusedDecodeRows = 8;

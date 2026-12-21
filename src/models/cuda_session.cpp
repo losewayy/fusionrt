@@ -289,7 +289,7 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
 }
 
 bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool has_mtp, int keep_prefix, bool allow_eviction) {
-    if (!has_reusable_checkpoint(slot, has_mtp)) return false;
+    if (slot_local_keys_ || !has_reusable_checkpoint(slot, has_mtp)) return false;
     if (!allow_eviction && archived_slots_.size() == kMaxArchivedSlots) return false;
     std::optional<GdnCheckpoint> disk_prompt;
     if (const auto* checkpoint = canonical_disk_checkpoint(slot.checkpoints, slot.cached_tokens.size()))
@@ -1521,6 +1521,17 @@ void CudaSessionManager::observe_prefix_prefill(int tokens, double ms) {
 CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     const std::vector<int32_t>& prompt, bool use_fused, PrefixOutput output, const Tensor& logits,
     const Tensor* mtp_hidden, bool fixed_destination, std::span<const CudaPrefixImage> images) {
+    if (slot_local_keys_) {
+        // Compressed windows and overlap buffers cannot rewind. DSA keys are
+        // position indexed and can reuse a prefix in the same live slot only.
+        if (!can_rewind_prefix()) {
+            forget_tokens();
+            truncate(0);
+            zero_cuda_gdn(ctx);
+            return {0, false};
+        }
+        fixed_destination = true;
+    }
     const bool state_only = output == PrefixOutput::state_only;
     const bool allow_cached_logits = output == PrefixOutput::cached_logits;
     const int length = static_cast<int>(prompt.size());
@@ -1644,6 +1655,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         for (size_t i = 0; i < cuda_slots_.size(); ++i) {
             const auto& slot = cuda_slots_[i];
             if (!slot) continue;
+            if (slot_local_keys_ && i != active_slot_) continue;
             evaluate_candidate(i, false, slot->cached_tokens, slot->cached_images, slot->cached_fused, slot->last_used,
                                slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, *slot);
         }
@@ -1951,6 +1963,9 @@ void CudaSessionManager::start_sessions(DType dtype, size_t slab_count) {
     elasticity_ = {};
     if (slab_count) expert_slabs_.resize(slab_count);
     cuda_slots_[0] = make_cuda_session();
+    const auto& slot = *cuda_slots_[0];
+    slot_local_keys_ = !slot.deepseek_v4.layers.empty() ||
+        std::any_of(slot.dsa_keys.begin(), slot.dsa_keys.end(), [](const Tensor& key) { return key.data != nullptr; });
 }
 
 void CudaSessionManager::clear_histories() {

@@ -53,6 +53,7 @@ struct CudaReviewTestAccess {
     static CheckpointAllocator& checkpoint_allocator(FusionModel& model);
     static size_t& checkpoint_reserve_override(FusionModel& model);
     static void disable_checkpoint_storage(FusionModel& model);
+    static void verify_local_prefix(CudaContext&, FusionModel&);
     static CudaGraphExec& graph(FusionModel& model);
     static void verify_archives(FusionModel&, size_t count, int shared_tokens = 0);
     static bool has_archive(FusionModel&, const std::vector<int32_t>&);
