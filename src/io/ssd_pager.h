@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace fusionrt { struct MappedQuantizedMatrix; }
+
 namespace fusionrt::io {
 
 // Serves fixed-size rows from a backing file with a bounded exact-LRU RAM
@@ -27,6 +29,8 @@ struct SsdPagerConfig {
         // Optional immutable view starting at row_start, not the file origin.
         std::shared_ptr<const uint8_t> mapped_rows{};
         size_t mapped_size = 0;
+        // Split values and scales are interleaved only for rows entering the LRU.
+        std::shared_ptr<const MappedQuantizedMatrix> packed_rows{};
     };
 
     std::string path;

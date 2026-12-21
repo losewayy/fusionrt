@@ -146,13 +146,13 @@ Nvfp4Geometry nvfp4_geometry(const SafetensorsCheckpoint& checkpoint, const Nvfp
 
 std::vector<Nvfp4Triplet> find_nvfp4_triplets(const SafetensorsCheckpoint& checkpoint) {
     std::vector<Nvfp4Triplet> triplets;
-    constexpr std::string_view suffix = ".weight";
     for (const auto* entry : checkpoint.tensors()) {
         if (!entry || (entry->dtype != DType::U8 && entry->dtype != DType::I8) ||
             entry->shape.size() != 2 || entry->shape[0] <= 0 || entry->shape[1] <= 0 ||
-            entry->shape[1] > std::numeric_limits<int64_t>::max() / 2 ||
-            !std::string_view(entry->name).ends_with(suffix))
+            entry->shape[1] > std::numeric_limits<int64_t>::max() / 2)
             continue;
+        const std::string_view suffix = entry->name.ends_with(".weight_packed") ? ".weight_packed" : ".weight";
+        if (!entry->name.ends_with(suffix)) continue;
         Nvfp4Triplet triplet;
         triplet.prefix = entry->name.substr(0, entry->name.size() - suffix.size());
         triplet.weight = entry->name;
@@ -171,6 +171,9 @@ std::vector<Nvfp4Triplet> find_nvfp4_triplets(const SafetensorsCheckpoint& check
                    global_inv && scalar_entry(global_inv)) {
             triplet.global_scale = global_inv->name;
             triplet.global_is_inverse = true;
+        } else if (const auto pos = triplet.prefix.rfind(".shard_"); pos != std::string::npos) {
+            const auto* shared = checkpoint.find_tensor(triplet.prefix.substr(0, pos) + ".weight_scale_2");
+            if (shared && scalar_entry(shared)) triplet.global_scale = shared->name;
         }
         if (const auto* input = checkpoint.find_tensor(triplet.prefix + ".input_scale");
             input && scalar_entry(input))

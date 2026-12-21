@@ -87,13 +87,13 @@ private:
     std::map<std::string, size_t> i64_locations_;
 };
 
-// A ModelOpt / RadixArk NVFP4 linear stored as sibling tensors:
+// NVFP4 matrices can use .weight or .weight_packed with sibling scales.
 //   <prefix>.weight          packed U8/I8, two E2M1 values per byte, [out, in/2]
 //   <prefix>.weight_scale    per-16-element E4M3 block scale, [out, in/16]
 //   <prefix>.weight_scale_2  F32 global scalar, or <prefix>.weight_global_scale
 //   <prefix>.input_scale     optional F32 activation scalar
 struct Nvfp4Triplet {
-    std::string prefix;        // Name without the trailing ".weight".
+    std::string prefix;        // Name without the weight suffix.
     std::string weight;        // Packed E2M1 bytes.
     std::string scale;         // E4M3 per-16-element block scales.
     std::string global_scale;  // Empty when the triplet has no tensor-wide scale.

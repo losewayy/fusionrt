@@ -19,7 +19,7 @@ inline constexpr uint64_t kNgramSeed3 = 0x13198A2E03707344ull;
 uint64_t ngram_hash_2(int32_t t_prev, int32_t t_curr, uint64_t num_buckets);
 uint64_t ngram_hash_3(int32_t t_prev2, int32_t t_prev1, int32_t t_curr, uint64_t num_buckets);
 
-enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4, IQ4_NL, FP8_E4M3 };
+enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4, IQ4_NL, FP8_E4M3, NVFP4 };
 
 // Bytes per stored row. Quantized formats pack blocks of 32 elements (18 bytes
 // for Q4_0/NF4), padding the final partial block.

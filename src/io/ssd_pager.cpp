@@ -1,4 +1,5 @@
 #include "ssd_pager.h"
+#include "fusionrt/packed_weight_source.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -73,6 +74,12 @@ void SsdPager::open(const SsdPagerConfig& config) {
                 throw std::invalid_argument("SsdPager: segment range overflows the 64-bit file offset space");
             if (seg.mapped_rows && seg.row_count > seg.mapped_size / config.row_bytes)
                 throw std::invalid_argument("SsdPager: segment range exceeds its mapping");
+            if (seg.packed_rows) {
+                const auto& desc = seg.packed_rows->desc;
+                if (seg.mapped_rows || desc.ndim != 2 || desc.shape[0] != static_cast<int64_t>(seg.row_count) ||
+                    row_nbytes(desc.dtype, desc.shape[1]) != config.row_bytes || !seg.packed_rows->encode)
+                    throw std::invalid_argument("SsdPager: invalid packed matrix geometry");
+            }
             expected_start += seg.row_count;
         }
         if (expected_start != config.row_count)
@@ -143,7 +150,7 @@ void SsdPager::open_file() {
     segment_file_idx_.clear();
     segment_file_idx_.reserve(config_.segments.size());
     for (const auto& seg : config_.segments) {
-        if (seg.mapped_rows) {
+        if (seg.mapped_rows || seg.packed_rows) {
             segment_file_idx_.push_back(0);  // read_row does not use a file handle for a mapped segment.
             continue;
         }
@@ -217,7 +224,10 @@ void SsdPager::close() {
         inflight_.clear();
     }
     close_file();
-    for (auto& seg : config_.segments) seg.mapped_rows.reset();
+    for (auto& seg : config_.segments) {
+        seg.mapped_rows.reset();
+        seg.packed_rows.reset();
+    }
     open_ = false;
 }
 
@@ -239,6 +249,10 @@ void SsdPager::read_row(uint64_t row_id, uint8_t* dst) const {
         const auto local_row = row_id - it->row_start;
         if (local_row >= it->row_count) throw std::out_of_range("SsdPager: row outside segment range");
         const auto local_offset = local_row * static_cast<uint64_t>(config_.row_bytes);
+        if (it->packed_rows) {
+            it->packed_rows->source().pack(dst, local_offset, config_.row_bytes);
+            return;
+        }
         if (it->mapped_rows) {
             std::memcpy(dst, it->mapped_rows.get() + local_offset, config_.row_bytes);
             return;

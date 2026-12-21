@@ -585,8 +585,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     size_t tier3_ssd_bytes = 0;
     size_t tier3_ram_lru_bytes = 0;
     if (!raw.cfg.qwen4exp.ple_table_shards.empty()) {
-        const size_t row_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_head_dim) *
-                                 dtype_type_size(raw.cfg.qwen4exp.ple_table_dtype);
+        const size_t row_bytes = row_nbytes(raw.cfg.qwen4exp.ple_table_dtype, raw.cfg.qwen4exp.ple_head_dim);
         tier3_ssd_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_table_rows) * row_bytes;
         tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, tier3_ssd_bytes);
     } else if (!raw.cfg.qwen4exp.ngram_table_path.empty()) {

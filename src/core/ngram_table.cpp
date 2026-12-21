@@ -98,6 +98,7 @@ size_t ngram_row_bytes(NgramRowFormat format, int embed_dim) {
     switch (format) {
         case NgramRowFormat::F32: return cols * sizeof(float);
         case NgramRowFormat::FP8_E4M3: return cols;
+        case NgramRowFormat::NVFP4: return row_nbytes(DType::NVFP4, embed_dim);
         case NgramRowFormat::F16:
         case NgramRowFormat::BF16: return cols * sizeof(uint16_t);
         case NgramRowFormat::Q4_0:
@@ -116,6 +117,7 @@ const char* ngram_row_format_name(NgramRowFormat format) {
         case NgramRowFormat::NF4: return "NF4";
         case NgramRowFormat::IQ4_NL: return "IQ4_NL";
         case NgramRowFormat::FP8_E4M3: return "FP8_E4M3";
+        case NgramRowFormat::NVFP4: return "NVFP4";
         default: return "UNKNOWN";
     }
 }
@@ -167,6 +169,15 @@ void decode_ngram_row(NgramRowFormat format, const uint8_t* src, float* dst, int
         case NgramRowFormat::F32:
             std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(float));
             return;
+        case NgramRowFormat::NVFP4: {
+            constexpr int block = static_cast<int>(dtype_block_size(DType::NVFP4));
+            if (cols % block) throw std::invalid_argument("Invalid NVFP4 row width");
+            for (int i = 0; i < cols; i += block) {
+                for (int j = 0; j < block; ++j) dst[i + j] = WeightCodec<DType::NVFP4>::value(src, j);
+                src += dtype_type_size(DType::NVFP4);
+            }
+            return;
+        }
         case NgramRowFormat::FP8_E4M3:
             for (int i = 0; i < cols; ++i) dst[i] = codec_detail::fp8_value<DType::F8_E4M3>(src[i]);
             return;

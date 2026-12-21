@@ -961,15 +961,23 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                         const auto s = to_f32_host(req(ple_prefix + "ngram_embedding.weight_scale"));
                         if (s.desc.numel() == 1) q4.ple_scale = s.data<float>()[0];
                     }
+                    const auto global = ple_prefix + "ngram_embedding.weight_scale_2";
                     uint64_t row_cursor = 0;
                     for (int sh = 0;; ++sh) {
                         const auto name = ple_prefix + "ngram_embedding.shard_" + std::to_string(sh) + ".weight";
                         const auto loc = sf.find_location(name);
                         if (!loc) break;
+                        const auto& entry = *loc->entry;
+                        const bool packed = entry.dtype == DType::U8 || entry.dtype == DType::I8;
+                        const int factor = packed ? 2 : 1;
+                        if (entry.shape.size() != 2 || entry.shape[0] <= 0 || entry.shape[1] <= 0 ||
+                            entry.shape[1] > INT_MAX / factor)
+                            throw std::runtime_error("Invalid PLE table shard: " + name);
+                        const int width = static_cast<int>(entry.shape[1]) * factor;
+                        const auto dtype = packed ? DType::NVFP4 : entry.dtype;
                         if (sh == 0) {
-                            q4.ple_head_dim = static_cast<int>(
-                                loc->entry->shape.size() >= 2 ? loc->entry->shape[1] : 128);
-                            q4.ple_table_dtype = loc->entry->dtype;
+                            q4.ple_head_dim = width;
+                            q4.ple_table_dtype = dtype;
                             if (q4.ple_heads_per_ngram <= 0 && !q4.ple_head_offsets.empty() && q4.ple_ngram_size > 1) {
                                 q4.ple_heads_per_ngram = static_cast<int>(q4.ple_head_offsets.size()) /
                                                          (q4.ple_ngram_size - 1);
@@ -977,7 +985,20 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                         }
                         const uint64_t shard_rows = static_cast<uint64_t>(loc->entry->shape[0]);
                         q4.ple_table_shards.push_back({loc->path, loc->file_offset, row_cursor, shard_rows});
-                        if (map_experts) out.qwen4.ple_table_views.push_back(sf.view_tensor(name));
+                        if (width != q4.ple_head_dim || dtype != q4.ple_table_dtype)
+                            throw std::runtime_error("Inconsistent PLE table shard: " + name);
+                        if (packed) {
+                            auto triplet = safetensors_nvfp4_triplet(sf, name, name, entry.shape[0], width);
+                            if (!triplet.global_scale.empty() || !sf.find_tensor(global))
+                                throw std::runtime_error("Expected shared NVFP4 PLE global scale: " + global);
+                            triplet.global_scale = global;
+                            auto ple_matrix = map_nvfp4_triplet(sf, triplet, Nvfp4ScaleStorage::PerProjection);
+                            q4.ple_scale = ple_matrix.global;
+                            out.qwen4.ple_packed_views.push_back(
+                                std::make_shared<const MappedQuantizedMatrix>(std::move(ple_matrix)));
+                        } else if (map_experts) {
+                            out.qwen4.ple_table_views.push_back(sf.view_tensor(name));
+                        }
                         row_cursor += shard_rows;
                     }
                     q4.ple_table_rows = row_cursor;

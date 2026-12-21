@@ -4,7 +4,7 @@
 #include <memory>
 #include <vector>
 
-namespace fusionrt { class ExpertStore; }
+namespace fusionrt { class ExpertStore; struct MappedQuantizedMatrix; }
 
 namespace fusionrt::model_io {
 
@@ -126,6 +126,7 @@ struct LoadedQwen4ModelWeights {
     };
     OutputMixer output, draft_output;
     std::vector<HostTensor> ple_table_views;
+    std::vector<std::shared_ptr<const MappedQuantizedMatrix>> ple_packed_views;
 };
 
 struct LoadedVocabularyWeights {

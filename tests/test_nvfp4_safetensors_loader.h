@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../src/core/cpu_moe.h"
+#include "../src/core/ngram_table.h"
 #include "../src/io/ssd_pager.h"
 #include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
@@ -161,6 +162,17 @@ inline void test_nvfp4_safetensors_loader() {
             block_scales.bytes().data(), block_scales.bytes().size());
     add_raw(prefix + ".weight_scale_2", "F32", "[1]",
             global_scale.bytes().data(), global_scale.bytes().size());
+    const std::string packed_prefix = "model.language_model.layers.0.mlp.experts.0.up_proj";
+    const float inverse = 2.f;
+    add_raw(packed_prefix + ".weight_packed", "U8", raw[0].shape, packed.bytes().data(), packed.bytes().size());
+    add_raw(packed_prefix + ".weight_scale", "F8_E4M3", raw[1].shape,
+            block_scales.bytes().data(), block_scales.bytes().size());
+    add_raw(packed_prefix + ".weight_global_scale", "F32", "[1]",
+            reinterpret_cast<const uint8_t*>(&inverse), sizeof(inverse));
+    add_raw("table.shard_0.weight", "U8", raw[0].shape, packed.bytes().data(), packed.bytes().size());
+    add_raw("table.shard_0.weight_scale", "F8_E4M3", raw[1].shape,
+            block_scales.bytes().data(), block_scales.bytes().size());
+    add_raw("table.weight_scale_2", "F32", "[1]", global_scale.bytes().data(), global_scale.bytes().size());
     const uint8_t i64_meta[16] = {};
     const uint8_t u32_meta[12] = {};
     const uint8_t f64_meta[8] = {};
@@ -218,8 +230,14 @@ inline void test_nvfp4_safetensors_loader() {
           "I64/U32/F64 bookkeeping tensors must parse without crashing and stay out of the weight map");
 
     const auto triplets = find_nvfp4_triplets(checkpoint);
-    check(triplets.size() == 1, "expected exactly one NVFP4 triplet");
-    const auto& triplet = triplets.front();
+    check(triplets.size() == 3, "expected ordinary, packed and sharded NVFP4 triplets");
+    const auto& triplet = triplets[0];
+    const auto& compressed = triplets[1];
+    const auto& shard = triplets[2];
+    check(shard.global_scale == "table.weight_scale_2", "NVFP4 shard uses the table scale");
+    const auto compact_up = map_nvfp4_triplet(checkpoint, compressed, Nvfp4ScaleStorage::PerProjection);
+    check(compressed.weight == packed_prefix + ".weight_packed" && compressed.global_is_inverse &&
+              compact_up.global == 1.f / inverse, "packed NVFP4 uses inverse global scale");
     check(triplet.prefix == prefix, "triplet prefix");
     check(triplet.weight == prefix + ".weight", "triplet weight name");
     check(triplet.scale == prefix + ".weight_scale", "triplet block scale name");
@@ -249,6 +267,34 @@ inline void test_nvfp4_safetensors_loader() {
 
     // The runtime adoption keeps packed U8 nibbles, E4M3 block scales and the F32
     // global scale instead of expanding the expert to FP32.
+    {
+        Qwen4PleConfig cfg;
+        cfg.row_count = 2 * rows;
+        cfg.head_dim = cols;
+        cfg.ngram_size = 2;
+        cfg.heads_per_ngram = 2;
+        cfg.layer_multipliers = {1, 0};
+        cfg.head_offsets = {0, rows};
+        cfg.head_vocab_sizes = {rows, rows};
+        cfg.scale = global;
+        cfg.format = NgramRowFormat::NVFP4;
+        for (int i = 0; i < 2; ++i) {
+            io::SsdPagerConfig::FileSegment segment{shard_name, 0, static_cast<uint64_t>(i * rows), rows};
+            segment.packed_rows = std::make_shared<const MappedQuantizedMatrix>(
+                map_nvfp4_triplet(checkpoint, shard, Nvfp4ScaleStorage::PerProjection));
+            cfg.segments.push_back(std::move(segment));
+        }
+        Qwen4PleTable table(cfg);
+        const std::array<int32_t, 4> tokens{rows - 1, 0, 7, 0};
+        std::vector<float> values(tokens.size() * cfg.output_dim());
+        table.prefetch_tokens(tokens, {});
+        table.lookup_tokens(tokens, {}, values.data());
+        for (size_t i = 0; i < tokens.size(); ++i)
+            for (int head = 0; head < 2; ++head)
+                for (int col = 0; col < cols; ++col)
+                    check(values[(i * 2 + head) * cols + col] == decoded.data<float>()[tokens[i] * cols + col],
+                          "NVFP4 PLE must decode the requested row with its shared scale");
+    }
     const auto runtime = pack_nvfp4_triplet_host(checkpoint, triplet);
     check(runtime.desc.dtype == DType::NVFP4_SCALED, "a non-unit global scale selects NVFP4_SCALED");
     check(runtime.desc.numel() == rows * cols, "runtime tensor keeps every weight");

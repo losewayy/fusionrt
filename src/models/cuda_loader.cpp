@@ -1294,7 +1294,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         for (const auto& sh : q4.ple_table_shards) {
             pcfg.segments.push_back({sh.path, sh.data_offset, sh.row_start, sh.row_count});
         }
-        if (!raw.qwen4.ple_table_views.empty()) {
+        if (q4.ple_table_dtype == DType::NVFP4) {
+            if (raw.qwen4.ple_packed_views.size() != pcfg.segments.size())
+                throw std::logic_error("Incomplete packed PLE table");
+            for (size_t i = 0; i < pcfg.segments.size(); ++i)
+                pcfg.segments[i].packed_rows = std::move(raw.qwen4.ple_packed_views[i]);
+        } else if (!raw.qwen4.ple_table_views.empty()) {
             if (raw.qwen4.ple_table_views.size() != pcfg.segments.size())
                 throw std::logic_error("Incomplete mapped PLE table");
             for (size_t i = 0; i < pcfg.segments.size(); ++i) {
@@ -1308,6 +1313,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             }
         }
         switch (q4.ple_table_dtype) {
+            case DType::NVFP4: pcfg.format = NgramRowFormat::NVFP4; break;
             case DType::IQ4_NL: pcfg.format = NgramRowFormat::IQ4_NL; break;
             case DType::Q4_0: pcfg.format = NgramRowFormat::Q4_0; break;
             case DType::F8_E4M3: pcfg.format = NgramRowFormat::FP8_E4M3; break;
@@ -1319,7 +1325,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         qwen4exp.ple_table = std::make_shared<Qwen4PleTable>(pcfg);
         std::clog << "Qwen4Exp PLE table attached (rows=" << pcfg.row_count
                   << ", head_dim=" << pcfg.head_dim << ", format=" << ngram_row_format_name(pcfg.format)
-                  << ", source=" << (raw.qwen4.ple_table_views.empty() ? "file" : "mmap")
+                  << ", source=" << (raw.qwen4.ple_table_views.empty() && raw.qwen4.ple_packed_views.empty() ? "file" : "mmap")
                   << ", ram_lru_mib=" << (pcfg.ram_budget_bytes >> 20) << ")\n";
     }
     if (out_pools) {
