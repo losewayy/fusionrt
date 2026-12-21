@@ -795,6 +795,17 @@ def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: 
         "llama.rope.freq_base": float(rope_params["rope_theta"]),
         "llama.rope.dimension_count": hd,
     }
+    if yarn is not None:
+        # GGUF applies attn_factor on top of its YaRN gain. HF attention_factor replaces it.
+        gain = 0.1 * math.log(rope_params["factor"])
+        meta["llama.rope.scaling.type"] = "yarn"
+        meta["llama.rope.scaling.factor"] = rope_params["factor"]
+        meta["llama.rope.scaling.original_context_length"] = rope_params["original_max_position_embeddings"]
+        if "attention_factor" in yarn:
+            meta["llama.rope.scaling.attn_factor"] = yarn["attention_factor"] / (1.0 + gain)
+        elif "mscale_all_dim" in yarn:
+            meta["llama.rope.scaling.yarn_log_multiplier"] = yarn["mscale_all_dim"]
+            meta["llama.rope.scaling.attn_factor"] = (1.0 + yarn["mscale"] * gain) / (1.0 + gain)
     tensors, _ = hf_to_gguf_standard(model, "llama", meta, weight_dtype=weight_dtype,
                                      rope_interleaved=True, q_heads=nq, kv_heads=nkv, head_dim=hd)
     if rope_llama3:
@@ -2167,10 +2178,10 @@ def make_cases() -> list[CaseSpec]:
     return [
         # --- Tiny full-architecture cases ---
         CaseSpec("llama", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, False), std_backends),
-        CaseSpec("llama_yarn", "tiny", ["st"], "F32", lambda: build_llama(yarn={}), std_backends),
-        CaseSpec("llama_yarn_explicit", "tiny", ["st"], "F32",
+        CaseSpec("llama_yarn", "tiny", ["gguf", "st"], "F32", lambda: build_llama(yarn={}), std_backends),
+        CaseSpec("llama_yarn_explicit", "tiny", ["gguf", "st"], "F32",
                  lambda: build_llama(yarn={"attention_factor": 1.5}), std_backends),
-        CaseSpec("llama_yarn_ratio", "tiny", ["st"], "F32",
+        CaseSpec("llama_yarn_ratio", "tiny", ["gguf", "st"], "F32",
                  lambda: build_llama(yarn={"mscale": 2.0, "mscale_all_dim": 0.5}), std_backends),
         CaseSpec("llama3_rope", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, True), std_backends),
         *[CaseSpec(f"{arch}_window", "tiny", ["st"], "F32",

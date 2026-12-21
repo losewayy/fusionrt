@@ -541,6 +541,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             throw std::runtime_error("Gemma 4 GGUF missing attention.sliding_window_pattern");
         }
         int last_kv_source[2] = {-1, -1};
+        double yarn_amplitude = 1.0;
         if (gf.find_tensor("rope_freqs.weight")) {
             out.rope_factors = to_f32_host(req("rope_freqs.weight"));
             if (out.rope_factors.desc.ndim != 1 || out.rope_factors.desc.shape[0] != rot_dim / 2 ||
@@ -549,14 +550,25 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 throw std::runtime_error("Invalid GGUF RoPE frequency factors");
             }
         } else if (gqa_scaled_rope) {
+            const double factor = get_arch_float("rope.scaling.factor", 1.0);
+            double ext = 1.0;
+            if (scaling == "yarn") {
+                ext = get_arch_float("rope.scaling.yarn_ext_factor", 1.0);
+                if (ext < 0.0) ext = 1.0;  // GGUF default for YaRN
+                const double log_mul = get_arch_float("rope.scaling.yarn_log_multiplier", 0.0);
+                // GGUF attn_factor multiplies the gain selected by the extrapolation mode.
+                const double gain = ext == 0.0 ? get_arch_float("rope.scaling.yarn_attn_factor", 1.0)
+                                               : yarn_mscale(factor) / yarn_mscale(factor, log_mul);
+                yarn_amplitude = get_arch_float("rope.scaling.attn_factor", 1.0) * gain;
+            }
             out.rope_factors = compute_gqa_rope_factors(
                 scaling, rope_theta, rot_dim,
-                get_arch_float("rope.scaling.factor", 1.0),
+                factor,
                 get_arch_float("rope.scaling.low_freq_factor", 1.0),
                 get_arch_float("rope.scaling.high_freq_factor", 4.0),
                 static_cast<double>(get_arch_int("rope.scaling.original_context_length", get_arch_int("context_length", 4096))),
                 get_arch_float("rope.scaling.yarn_beta_fast", 32.0),
-                get_arch_float("rope.scaling.yarn_beta_slow", 1.0));
+                get_arch_float("rope.scaling.yarn_beta_slow", 1.0), 1.0, ext);
         }
         if (deepseek2) {
             const bool yarn = scaling == "yarn";
@@ -654,6 +666,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             } else if (window > 0) {
                 L.sliding_window = window;
             }
+
+            apply_gqa_yarn_amplitude(L, yarn_amplitude, layer_hd, rot_dim);
 
             if (qwen4exp) {
                 const int hc = out.cfg.qwen4exp.residual_streams;

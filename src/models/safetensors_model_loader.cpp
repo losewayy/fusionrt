@@ -1486,8 +1486,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     // Transformers _compute_yarn_parameters scales both sin and cos.
                     const double m = obj_number(rope_cfg_src, "mscale", 0.0f);
                     const double all = obj_number(rope_cfg_src, "mscale_all_dim", 0.0f);
-                    const double gain = 0.1 * std::log(factor);
-                    yarn_amplitude = m && all ? (1.0 + m * gain) / (1.0 + all * gain) : 1.0 + gain;
+                    yarn_amplitude = m && all ? yarn_mscale(factor, m) / yarn_mscale(factor, all)
+                                              : yarn_mscale(factor);
                 }
                 if (!(yarn_amplitude > 0.0) || !std::isfinite(yarn_amplitude))
                     throw std::runtime_error("Invalid Safetensors YaRN attention factor");
@@ -1602,20 +1602,15 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const int layer_nkv = layer_is_swa ? swa_nkv : nkv;
         const int layer_hd = layer_is_swa ? swa_hd : hd;
         const int layer_vhd = layer_is_swa ? swa_vhd : full_vhd;
-        if (!L.no_rope && yarn_amplitude != 1.0) {
-            // Full RoPE scales Q and K uniformly, so fold both factors into QK scores.
-            if (rot_dim_st != layer_hd || (layer_is_swa && swa_rope_parameters))
-                throw std::runtime_error("YaRN attention scaling requires uniform full-head RoPE");
-            const double scale = query_pre_attn_scale > 0 ? query_pre_attn_scale : 1.0 / std::sqrt(layer_hd);
-            L.attention_scale = static_cast<float>(scale * yarn_amplitude * yarn_amplitude);
-            if (!(L.attention_scale > 0.0f) || !std::isfinite(L.attention_scale))
-                throw std::runtime_error("Invalid Safetensors YaRN attention scale");
-        }
         if (layer_nq != nq) L.query_heads = layer_nq;
         if (layer_nkv != nkv) L.kv_heads = layer_nkv;
         if (layer_hd != hd) L.head_dim = layer_hd;
         if (layer_is_swa && swa_partial_rotary != out.cfg.dense.partial_rotary_factor)
             L.rotary_dims = static_cast<int>(std::floor(static_cast<double>(layer_hd) * swa_partial_rotary + 1e-4)) & ~1;
+
+        if (!L.no_rope && yarn_amplitude != 1.0 && layer_is_swa && swa_rope_parameters)
+            throw std::runtime_error("YaRN attention scaling requires uniform RoPE parameters");
+        apply_gqa_yarn_amplitude(L, yarn_amplitude, layer_hd, rot_dim_st);
 
         const bool kda_nested = sf.find_tensor(pfx + "self_attn.forget_gate.A_log") != nullptr;
         const bool kda_flat = sf.find_tensor(pfx + "self_attn.A_log") != nullptr;

@@ -357,11 +357,27 @@ bool read_hf_text_config(const std::string& config_path, HfTextConfig& out, std:
     return false;
 }
 
+double yarn_mscale(double factor, double multiplier) {
+    return factor > 1.0 ? 1.0 + 0.1 * multiplier * std::log(factor) : 1.0;
+}
+
+void apply_gqa_yarn_amplitude(LoadedLayerRaw& layer, double amplitude, int head_dim, int rotary_dims) {
+    if (layer.no_rope || amplitude == 1.0) return;
+    // Full RoPE scales Q and K uniformly, so fold both factors into QK scores.
+    if (rotary_dims != head_dim || (layer.rotary_dims && layer.rotary_dims != head_dim))
+        throw std::runtime_error("YaRN attention scaling requires full-head RoPE");
+    const double base = layer.attention_scale > 0 ? layer.attention_scale : 1.0 / std::sqrt(head_dim);
+    const float scale = static_cast<float>(base * amplitude * amplitude);
+    if (!(amplitude > 0.0) || !(scale > 0.0f) || !std::isfinite(scale))
+        throw std::runtime_error("Invalid YaRN attention scale");
+    layer.attention_scale = scale;
+}
+
 // Builds per-pair divisor factors (angle = pos * theta^(-2i/d) / factor[i]) for GQA RoPE scaling.
 HostTensor compute_gqa_rope_factors(std::string_view rope_type, double rope_theta, int rot_dim,
                                     double factor, double low_freq_factor, double high_freq_factor,
                                     double original_max_pos, double beta_fast, double beta_slow,
-                                    double partial_rotary_factor) {
+                                    double partial_rotary_factor, double yarn_ext) {
     if (rope_type.empty() || rope_type == "default" || rope_type == "none") return {};
     if (rot_dim < 2 || rot_dim % 2 != 0) throw std::runtime_error("Invalid RoPE rotary dimension for scaling");
     const int pairs = rot_dim / 2;
@@ -413,8 +429,10 @@ HostTensor compute_gqa_rope_factors(std::string_view rope_type, double rope_thet
         const double high = std::min(static_cast<double>(pairs - 1), std::ceil(correction(beta_slow)));
         for (int i = 0; i < pairs; ++i) {
             const double ramp = std::clamp((i - low) / std::max(high - low, 0.001), 0.0, 1.0);
-            const double extrap = 1.0 - ramp;
+            const double extrap = (1.0 - ramp) * yarn_ext;
             const double scale = extrap + (1.0 - extrap) / factor;
+            if (!(scale > 0.0) || !std::isfinite(scale))
+                throw std::runtime_error("Invalid YaRN frequency scale");
             dst[i] = static_cast<float>(1.0 / scale);
         }
         return out;
