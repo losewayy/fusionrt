@@ -80,6 +80,7 @@ void print_usage(std::string_view command = {}) {
     const auto cuda_draft = "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
                             "        DFlash 2 defaults to 7 proposals. Adaptive width is automatic for eligible partial MoE offload.\n"
                             "        [--mtp-draft-head auto|native|q4] (MTP only)\n";
+    const auto vision_source = "  --mmproj accepts a GGUF projector or, on CUDA, a matching Safetensors vision directory.\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --mtp-model GGUF | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
@@ -91,9 +92,9 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
         << "  [--stream] [--ignore-eos] [--chatml] [--graph|--no-graph] [--unfused]\n"
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
-        << "  [--json|--json-grammar] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
+        << "  [--json|--json-grammar] [--mmproj PATH|--no-mmproj] [--image PATH]...\n" << vision_source
         << "  CUDA: [--slots N] [--warmup N]\n"
-        << cuda_draft << "        run requires a fresh text prompt for DFlash 2.\n"
+        << cuda_draft << "        DFlash 2 requires a fresh prompt and supports image input on compatible targets.\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
         << sampling << seed_option << chat_options << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
@@ -101,15 +102,15 @@ void print_usage(std::string_view command = {}) {
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--dashboard-port N] (extra read-only loopback port for the bundled dashboard)\n"
         << "  [--max-identical-token-run N] (abort identical-token loop after N tokens; 0 disables, default 256)\n"
-        << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
+        << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj PATH|--no-mmproj] [--image PATH]...\n" << vision_source
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
         << cuda_draft
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
         << sampling << "\n  Set seed in each HTTP request body. Omit it for a fresh seed.\n"
         << chat_options << placement << vulkan << elastic << speculative;
-    if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
-        << "  CUDA placement flags require --device-memory.\n" << placement;
+    if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj PATH|--no-mmproj]]\n"
+        << vision_source << "  CUDA placement flags require --device-memory.\n" << placement;
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--ubatch N] [--reps N] [--graph|--no-graph] [--profile-ops FILE]\n"
         << placement << vulkan << "  Vulkan benchmark speculation:\n" << speculative;

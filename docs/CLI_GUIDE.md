@@ -24,7 +24,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
 | **采样参数与聊天模板** | 自动读取模型 `generation_config.json` / GGUF `general.sampling.*` 元数据与内置 Jinja2 / 家族模板；客户端未传参数时遵循模型官方推荐配置 | `--temp` / `--top-p` / `--top-k` / `--chat-template` / `--chat-template-file` |
 | **原生 MTP / FastMTP 投机解码** | 默认关闭。模型自带原生 MTP / NextN 权重可用 `--spec-mtp`（CUDA 12.4+ 自动启用设备侧 Conditional `WHILE` Graph 早停），也可通过 `--mtp-model GGUF` 挂载外部 FastMTP 权重 | `--draft-tokens N` 固定深度，`--draft-tokens auto` 自适应，`--mtp-draft-head auto\|native\|q4` |
-| **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 将投影权重计入显存预算 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
+| **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 还可使用主模型内置的受支持视觉编码器 | `--mmproj PATH` 指定视觉来源，或 `--no-mmproj` 禁用 |
 | **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
 
 每次自动启用硬件画像或伴生 `mmproj` 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
@@ -309,7 +309,7 @@ CUDA 的 MoE 共享双窗口预填会预读未锁页的冷专家。当前专家�
 
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
-| `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
+| `--mmproj PATH` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 指定 GGUF 投影文件，CUDA 也接受匹配的 Safetensors 目录 | 与 `--block-diffusion` 互斥 |
 | `--image PATH` | 空 | 传入图片路径（可重复） | 各平台支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM。Windows 还可用 WIC 解码 JPEG、TIFF 等格式，具体取决于已安装的编解码器 |
 | `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 或外置 FastMTP 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批；可选 `--mtp-draft-head auto\|native\|q4`、`--mtp-draft-q2` |
 | `--draft-tokens N\|auto` | `run`、`serve` 和 `bench-real` 中，MTP 默认 `auto`，DFlash 2 默认上限 `7`，独立草稿模型默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
@@ -328,6 +328,16 @@ Responses 的 `function_call_output.output` 可以是字符串，也可以是按
 Windows 的 WIC 解码路径会按 JPEG 和 TIFF 的 EXIF 方向标记旋转或镜像图像。CUDA 服务在主机内存允许时保留最近一次带图请求的视觉特征。调整附件顺序或删掉一张图片后，同一编码器下尺寸和 RGB 完全相同的图片仍可复用特征。文本 KV 则要求前缀顺序一致，`cached_tokens` 不反映视觉编码是否省略。
 
 CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。CUDA 的 `serve` 和 `run --image` 都可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。两者共用视觉权重放置逻辑。全局专家池只容纳部分专家时，视觉编码器按层上传，保留 GPU 专家槽位。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在服务端带图请求中停用，`run --image` 会拒绝这些组合。
+
+#### Qwen4-35B-A3B 的 GGUF 主模型搭配内置视觉权重
+
+如果已经有同款模型的完整 NVFP4 Safetensors 目录，CUDA 可从中读取视觉权重，语言模型继续使用 GGUF。将下面的路径换成本机路径，分片 GGUF 指向第一片。
+
+```sh
+fusionrt run --backend cuda --chatml --model /models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj /models/Qwen4-35B-A3B-NVFP4 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2 --image red.ppm --image blue.ppm --prompt "Name the solid colors of the two images in order. Reply with only two uppercase English words separated by a comma." --seed 42
+```
+
+在两张 448 × 448 的纯色图上，按红蓝和蓝红两种顺序运行，分别得到 `RED, BLUE` 和 `BLUE, RED`，两次都报告 `image_tokens=392`。检查 `spec_proposed` 和 `spec_accepted` 可以确认草稿是否提出候选以及主模型接受了多少。启动 `serve` 时也可用相同的 `--model`、`--mmproj` 和 `--dflash2`，由客户端随请求发送图片。使用 NVFP4 目录本身作为主模型时，可省略 `--mmproj` 让 CUDA 自动发现内置视觉权重。
 
 ### 5. 采样与纯调试开关
 
