@@ -233,6 +233,83 @@ void moe_long_kv_and_graph_budget() {
             "Do not size experts if mandatory long KV cannot fit");
 }
 
+void heterogeneous_moe_placement() {
+    using namespace fusionrt;
+    // Representative mixed-quantization MoE pair: 1.69 MiB (NVFP4) vs 3.09 MiB (FP8).
+    const size_t small_gate = 1126 * 1024, small_down = 605 * 1024;  // 1731 KiB ~ 1.69 MiB
+    const size_t large_gate = 2109 * 1024, large_down = 1055 * 1024;  // 3164 KiB ~ 3.09 MiB
+    const std::array<MoeLayerCost, 2> base_layers{{
+        {16, 2, 2048, {small_gate, 0, small_down}, true, 0.0},
+        {16, 2, 2048, {large_gate, 0, large_down}, true, 0.0},
+    }};
+    const CostHardware hw{.hbm_bw_gbps = 1000., .cpu_q4_gemv_gbps = 33., .pcie_h2d_gbps = 25.,
+                          .pcie_latency_us = 2.};
+    constexpr double dispatch_us = 50.0;
+
+    const std::array<double, 16> steep_freq{100., 50., 25., 12., 6., 3., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.};
+    const std::array<double, 16> flat_freq{1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1.};
+    const std::array<double, 16> zipf_freq{16., 8., 5.3, 4., 3.2, 2.7, 2.3, 2., 1.8, 1.6, 1.5, 1.3, 1.2, 1.1, 1.05, 1.};
+
+    const auto total_bytes = [](std::span<const MoeLayerCost> layers, const MoePlacement& p) {
+        size_t sum = 0;
+        for (size_t i = 0; i < layers.size(); ++i) sum += layers[i].gpu_bytes(p.gpu_experts[i]);
+        return sum;
+    };
+
+    // (a) Strictly stays within budget across heterogeneous sizes and both balanced modes.
+    for (const bool balanced : {false, true}) {
+        const std::array<MoeLayerHeat, 2> heat{MoeLayerHeat{steep_freq}, MoeLayerHeat{flat_freq}};
+        for (const size_t avail : {size_t{0}, base_layers[0].gpu_bytes(1) - 1,
+                                   base_layers[0].gpu_bytes(3) + base_layers[1].gpu_bytes(1) + 777,
+                                   base_layers[0].gpu_bytes(6) + base_layers[1].gpu_bytes(3) + 13}) {
+            const auto p = select_moe_placement(base_layers, avail, hw, dispatch_us, heat, balanced);
+            require(total_bytes(base_layers, p) <= avail,
+                    "Heterogeneous MoE placement must strictly stay within VRAM budget");
+        }
+    }
+
+    // (b) Steeper-heat / higher-marginal-us-per-byte layer receives more slots in both directions.
+    const size_t mid_budget = base_layers[0].gpu_bytes(2) + base_layers[1].gpu_bytes(3);
+    const std::array<MoeLayerHeat, 2> small_steep{MoeLayerHeat{steep_freq}, MoeLayerHeat{flat_freq}};
+    const std::array<MoeLayerHeat, 2> large_steep{MoeLayerHeat{flat_freq}, MoeLayerHeat{steep_freq}};
+    const auto p_small = select_moe_placement(base_layers, mid_budget, hw, dispatch_us, small_steep, false);
+    const auto p_large = select_moe_placement(base_layers, mid_budget, hw, dispatch_us, large_steep, false);
+    require(total_bytes(base_layers, p_small) <= mid_budget &&
+            total_bytes(base_layers, p_large) <= mid_budget,
+            "Heat-skewed heterogeneous placements must fit within budget");
+    require(p_small.gpu_experts[0] > p_small.gpu_experts[1],
+            "Small steep-heat layer must receive more slots than large flat-heat layer");
+    require(p_large.gpu_experts[1] > p_large.gpu_experts[0],
+            "Large steep-heat layer must receive more slots than small flat-heat layer");
+
+    // (c) Per-layer cpu_gbps: 0.0 matches hw.cpu_q4_gemv_gbps, and slower CPU draws more VRAM slots.
+    const std::array<MoeLayerHeat, 2> equal_heat{MoeLayerHeat{zipf_freq}, MoeLayerHeat{zipf_freq}};
+    auto explicit_bw = base_layers;
+    explicit_bw[0].cpu_gbps = hw.cpu_q4_gemv_gbps;
+    explicit_bw[1].cpu_gbps = hw.cpu_q4_gemv_gbps;
+    const auto p_def = select_moe_placement(base_layers, mid_budget, hw, dispatch_us, equal_heat, false);
+    const auto p_exp = select_moe_placement(explicit_bw, mid_budget, hw, dispatch_us, equal_heat, false);
+    require(p_def.gpu_experts == p_exp.gpu_experts && p_def.choice == p_exp.choice &&
+            p_def.candidate_us == p_exp.candidate_us,
+            "Default cpu_gbps=0 must match explicit hw.cpu_q4_gemv_gbps");
+
+    auto slow_small = base_layers;
+    slow_small[0].cpu_gbps = 8.0;
+    slow_small[1].cpu_gbps = 33.0;
+    auto slow_large = base_layers;
+    slow_large[0].cpu_gbps = 33.0;
+    slow_large[1].cpu_gbps = 8.0;
+    const size_t bw_budget = base_layers[0].gpu_bytes(2) + base_layers[1].gpu_bytes(4);
+    const auto p_slow_small = select_moe_placement(slow_small, bw_budget, hw, dispatch_us, equal_heat, false);
+    const auto p_slow_large = select_moe_placement(slow_large, bw_budget, hw, dispatch_us, equal_heat, false);
+    require(total_bytes(slow_small, p_slow_small) <= bw_budget &&
+            total_bytes(slow_large, p_slow_large) <= bw_budget,
+            "Per-layer cpu_gbps placements must fit within budget");
+    require(p_slow_small.gpu_experts[0] > p_slow_large.gpu_experts[0] &&
+            p_slow_large.gpu_experts[1] > p_slow_small.gpu_experts[1],
+            "Slower per-layer cpu_gbps must shift VRAM slots toward the slower-CPU layer");
+}
+
 void mixed_27b_like_window() {
     // Synthetic 64-layer hybrid layout with a measured WDDM-like effective budget.
     // The per-layer costs are deliberately heterogeneous, not copied from a model.
@@ -1088,6 +1165,7 @@ int main() {
         fully_resident_and_boundaries();
         live_residency_headroom();
         moe_long_kv_and_graph_budget();
+        heterogeneous_moe_placement();
         mixed_27b_like_window();
         kv_types_and_rounding();
         preallocated_arena();

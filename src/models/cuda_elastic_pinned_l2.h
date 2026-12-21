@@ -282,10 +282,17 @@ private:
     mutable std::mutex heat_mu_;
     std::vector<double> pending_heat_;
     std::atomic<bool> heat_dirty_{false};
+    struct PendingDemotion {
+        int32_t pinned_slot = -1;
+        int32_t anon_slot = -1;
+        int32_t gid = -1;
+    };
+
     std::vector<Slab> slabs_;
     Slab swap_spare_slab_;
     std::vector<int32_t> swap_free_slots_;
     std::vector<int32_t> quarantine_spares_;
+    std::vector<PendingDemotion> quarantine_demotions_;
     std::vector<const uint8_t*> gate_ptrs_;
     std::vector<const uint8_t*> up_ptrs_;
     std::vector<const uint8_t*> down_ptrs_;

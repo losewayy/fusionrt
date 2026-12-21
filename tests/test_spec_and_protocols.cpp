@@ -181,6 +181,120 @@ static void test_adaptive_draft() {
         if (!reprobed_wider || cold_recover.proposals(high_conf, 0.90f) < 3)
             throw std::runtime_error("AdaptiveDraft failed to re-probe and recover after L1 warmed");
     }
+    {
+        // Steep cold-expert slope (M=4: 28ms, M=8: 60ms => 60 >= 28*4/2 = 56):
+        // pair_ms() must remain positive instead of returning 0 so M=2 is still compared.
+        AdaptiveDraft steep(true, true, 7);
+        auto low_conf = path;
+        for (auto& token : low_conf) token.confidence = 0.50f;
+        for (int i = 0; i < 2; ++i) {
+            steep.observe_window(4, 28.0);
+            steep.observe_window(8, 60.0);
+        }
+        // At l1_hit=0.50, choose() prefers M=4 (3), which is already measured;
+        // extrapolated M=2 (0.60*28 = 16.8ms) beats M=4 in useful/ms (0.089 vs 0.067).
+        if (steep.proposals(low_conf, 0.50f) != 1)
+            throw std::runtime_error("Steep cold slope must still price and select M=2");
+    }
+    {
+        // Lower l1_hit=0.70 with high confidence: M=8 (54ms) beats M=2 (22ms) in useful/ms.
+        AdaptiveDraft full_width(true, true, 7);
+        auto high = path;
+        for (auto& token : high) token.confidence = 0.94f;
+        for (int i = 0; i < 2; ++i) {
+            full_width.observe_window(2, 22.0);
+            full_width.observe_window(4, 38.0);
+            full_width.observe_window(6, 48.0);
+            full_width.observe_window(8, 54.0);
+        }
+        if (full_width.proposals(high, 0.70f) != 7)
+            throw std::runtime_error("AdaptiveDraft must pick M=8 when it beats M=2 at l1_hit=0.70");
+
+        // Even when choose() returns selected==1 (M=2), measured M=8 with higher useful/ms must win.
+        AdaptiveDraft escape_narrow(true, true, 7);
+        auto flat_low = path;
+        for (auto& token : flat_low) token.confidence = 0.30f;
+        for (int i = 0; i < 24; ++i) escape_narrow.observe(0);
+        for (int i = 0; i < 2; ++i) {
+            escape_narrow.observe_window(2, 30.0);
+            escape_narrow.observe_window(8, 31.0);
+        }
+        if (escape_narrow.proposals(flat_low, 0.70f) != 7)
+            throw std::runtime_error("AdaptiveDraft must escape selected==1 when measured M=8 is faster");
+
+        // Even when choose() returns selected==3 (M=4), measured M=8 with higher useful/ms must win.
+        AdaptiveDraft escape_mid(true, true, 7);
+        auto mid_high = path;
+        for (auto& token : mid_high) token.confidence = 0.80f;
+        for (int i = 0; i < 2; ++i) {
+            escape_mid.observe_window(2, 22.0);
+            escape_mid.observe_window(4, 32.0);
+            escape_mid.observe_window(8, 35.0);
+        }
+        if (escape_mid.proposals(mid_high, 0.0f) != 7)
+            throw std::runtime_error("AdaptiveDraft must scan measured buckets wider than selected");
+    }
+    {
+        // Moderate confidence: M=4 (20ms) beats M=2 (15ms) and M=8 (65ms).
+        AdaptiveDraft mid_opt(true, true, 7);
+        auto mod = path;
+        for (auto& token : mod) token.confidence = 0.72f;
+        for (int i = 0; i < 2; ++i) {
+            mid_opt.observe_window(2, 15.0);
+            mid_opt.observe_window(4, 20.0);
+            mid_opt.observe_window(6, 40.0);
+            mid_opt.observe_window(8, 65.0);
+        }
+        if (mid_opt.proposals(mod, 0.70f) != 3)
+            throw std::runtime_error("AdaptiveDraft should select M=4 when it maximizes useful/ms");
+    }
+    {
+        // Exploration guard for unmeasured wider bucket + lossless 1-round lag when
+        // pre_sample_confidence is false.
+        AdaptiveDraft explore_lag(true, true, 7);
+        auto high = path;
+        for (auto& token : high) {
+            token.confidence = 0.90f;
+            token.pre_sample_confidence = false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            explore_lag.observe_window(2, 15.0);
+            explore_lag.observe_window(4, 20.0);
+        }
+        if (explore_lag.proposals(high, 0.70f) != 7)
+            throw std::runtime_error("AdaptiveDraft must still explore an unmeasured wider bucket");
+        for (int i = 0; i < 2; ++i) {
+            explore_lag.observe_window(6, 40.0);
+            explore_lag.observe_window(8, 90.0);
+        }
+        if (explore_lag.proposals(high, 0.70f, true) != 7 ||
+            explore_lag.proposals(high, 0.70f, true) != 3)
+            throw std::runtime_error("Sampled path without pre_sample_confidence must lag by 1 round");
+    }
+    {
+        // Re-probe loop must scan wider measured buckets up to available even when
+        // choose() returns a narrower width (selected == 5 < available == 7).
+        AdaptiveDraft reprobe_wide(true, true, 7);
+        auto mid_high = path;
+        for (auto& token : mid_high) token.confidence = 0.80f;
+        for (int i = 0; i < 2; ++i) {
+            reprobe_wide.observe_window(2, 20.0, 0.20f);
+            reprobe_wide.observe_window(8, 120.0, 0.20f);
+            reprobe_wide.observe_window(4, 25.0, 0.35f);
+            reprobe_wide.observe_window(6, 60.0, 0.35f);
+        }
+        bool reprobed_eight = false;
+        for (int r = 0; r < 6; ++r) {
+            const int chosen = reprobe_wide.proposals(mid_high, 0.35f);
+            if (chosen == 7) {
+                reprobed_eight = true;
+                break;
+            }
+            reprobe_wide.observe_window(chosen + 1, chosen == 1 ? 20.0 : 25.0, 0.35f);
+        }
+        if (!reprobed_eight)
+            throw std::runtime_error("AdaptiveDraft failed to re-probe stale M=8 beyond selected width");
+    }
 }
 
 void test_sampling_and_benchmark_gates() {

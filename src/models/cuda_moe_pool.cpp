@@ -755,7 +755,7 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         } else if (readonly_cache && pinned_l2.active() && !pinned_l2.packing() &&
                    !pinned_l2.has(v_layer, v_exp)) {
             const int32_t src_s = pinned_l2.slot_of(n_layer, n_exp);
-            if (src_s >= 0 && pinned_l2.is_slot_pinned(src_s)) {
+            if (src_s >= 0) {
                 const int32_t dst_s = pinned_l2.acquire_swap_spare();
                 if (dst_s >= 0) {
                     src_l2 = src_s;
@@ -1720,8 +1720,10 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     }
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
     // During a full sweep the borrowed range is rebuilt from host weights.
-    // Evicting the untouched head can make a later CPU miss fault on disk.
+    // Evicting the untouched head can make a later CPU miss fault on disk
+    // unless ElasticPinnedL2 is active to absorb recycled victims.
     restored_tail_begin_ = (readonly_cache && !disjoint_l2 && preserve_ranks && fprof_seeded &&
+                            !pinned_l2.active() &&
                             borrow_begin > 0 && borrow_begin < l1_slots) ? borrow_begin : 0;
     prefill_restore_failed = false;
     prefill_active = false;
@@ -2037,7 +2039,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const bool early_fast_tick = !fprof_seeded && decode_ticks <= 32 &&
         (prev_ticks / fast_cadence != decode_ticks / fast_cadence);
     const bool can_rotate = mapped_rotations() &&
-        (restored_tail_begin_ > 0 || elastic_host::host_memory_healthy());
+        (restored_tail_begin_ > 0 || pinned_l2.active() || elastic_host::host_memory_healthy());
     const int first_slot = rotation_first_slot();
     const int raw_rotations = can_rotate
         ? moe_rotation_budget(ctx.cost_hardware(), CudaExpertCache::slot_bytes, slot_weight_bytes(),

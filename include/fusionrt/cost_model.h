@@ -190,6 +190,7 @@ struct MoeLayerCost {
     int experts = 0, top_k = 0, hidden = 0;
     std::array<size_t, 3> expert_tensor_bytes{};
     bool mapped_slots = false;
+    double cpu_gbps = 0.0;
 
     size_t gpu_bytes(int resident) const {
         size_t bytes = 0;
@@ -276,7 +277,7 @@ inline double moe_layer_us(const MoeLayerCost& l, int gpu, double bytes, double 
                            const CostHardware& hw, double dispatch_us) {
     if (!l.experts) return 0.0;
     const double hot = l.top_k * hit;
-    const double cpu_bw = std::max(1.0, hw.cpu_q4_gemv_gbps) * 1000;
+    const double cpu_bw = std::max(1.0, l.cpu_gbps > 0.0 ? l.cpu_gbps : hw.cpu_q4_gemv_gbps) * 1000;
     const double gpu_bw = std::max(1.0, hw.hbm_bw_gbps) * 1000;
     const double pci_bw = std::max(1.0, hw.pcie_h2d_gbps) * 1000;
     const double serial = gpu < l.experts ? hw.pcie_latency_us +
@@ -352,10 +353,8 @@ inline MoePlacement select_moe_placement(std::span<const MoeLayerCost> layers, s
         const auto& l = layers[i];
         if (n == l.experts) return;
         const size_t bytes = l.gpu_bytes(n + 1) - l.gpu_bytes(n);
-        const double hit_gain = heat[i].cumulative_hits[n + 1] - heat[i].cumulative_hits[n];
-        const double compute_saved = l.top_k * hit_gain *
-            std::accumulate(l.expert_tensor_bytes.begin(), l.expert_tensor_bytes.end(), 0.0);
-        next.emplace(compute_saved / std::max<size_t>(1, bytes), i);
+        const double us_saved = std::max(0.0, layer_us(i, n) - layer_us(i, n + 1));
+        next.emplace(us_saved / static_cast<double>(std::max<size_t>(1, bytes)), i);
     };
     size_t remaining = available;
     for (size_t i = 0; i < layers.size(); ++i) {

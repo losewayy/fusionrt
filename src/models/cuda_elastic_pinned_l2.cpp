@@ -119,6 +119,7 @@ void ElasticPinnedL2::start(int device_id,
     slot_to_gid_.assign(ptr_count, -1);
     swap_free_slots_.clear();
     quarantine_spares_.clear();
+    quarantine_demotions_.clear();
     if (spare_count > 0) {
         spare_slab.slot_begin = static_cast<int>(target);
         for (int i = 0; i < spare_count; ++i) {
@@ -171,6 +172,7 @@ void ElasticPinnedL2::release() {
     swap_spare_slab_ = {};
     swap_free_slots_.clear();
     quarantine_spares_.clear();
+    quarantine_demotions_.clear();
     gate_ptrs_.clear();
     up_ptrs_.clear();
     down_ptrs_.clear();
@@ -216,6 +218,7 @@ void ElasticPinnedL2::commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
                                   int promo_pl, int promo_e, int32_t src_slot) noexcept {
     if (!active_.load(std::memory_order_acquire) || !map_) return;
     std::lock_guard lock(mu_);
+    int32_t mapped_v_gid = -1;
     if (victim_pl >= 0 && victim_pl < num_layers_ && victim_e >= 0 && victim_e < E_ && dst_slot >= 0) {
         const size_t v_gid = static_cast<size_t>(victim_pl) * static_cast<size_t>(E_) + static_cast<size_t>(victim_e);
         const size_t d = static_cast<size_t>(dst_slot);
@@ -223,6 +226,7 @@ void ElasticPinnedL2::commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
             slot_to_gid_[d] = static_cast<int32_t>(v_gid);
             if (d < slab_tail_.size()) slab_tail_[d] = 0;
             map_[v_gid].store(dst_slot, std::memory_order_release);
+            mapped_v_gid = static_cast<int32_t>(v_gid);
         }
     }
     if (promo_pl >= 0 && promo_pl < num_layers_ && promo_e >= 0 && promo_e < E_ && src_slot >= 0) {
@@ -233,16 +237,55 @@ void ElasticPinnedL2::commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
             map_[p_gid].store(-1, std::memory_order_release);
             slot_to_gid_[s] = -1;
             if (s < slab_tail_.size()) slab_tail_[s] = 0;
-            quarantine_spares_.push_back(src_slot);
+            if (s < slot_pinned_.size() && slot_pinned_[s] != 0) {
+                quarantine_spares_.push_back(src_slot);
+            } else if (mapped_v_gid >= 0 && dst_slot >= 0) {
+                // Anonymous CPU-L2 slot: keep victim live in pinned dst_slot until
+                // the next quiescent step boundary, then copy dst->src and recycle
+                // the DMA-pinned dst_slot back to swap_free_slots_.
+                quarantine_demotions_.push_back({dst_slot, src_slot, mapped_v_gid});
+            }
         }
     }
 }
 
 void ElasticPinnedL2::reclaim_quarantined_spares() noexcept {
     std::lock_guard lock(mu_);
-    if (quarantine_spares_.empty()) return;
-    swap_free_slots_.insert(swap_free_slots_.end(), quarantine_spares_.begin(), quarantine_spares_.end());
-    quarantine_spares_.clear();
+    if (!quarantine_spares_.empty()) {
+        swap_free_slots_.insert(swap_free_slots_.end(), quarantine_spares_.begin(), quarantine_spares_.end());
+        quarantine_spares_.clear();
+    }
+    if (!quarantine_demotions_.empty()) {
+        for (const auto& dem : quarantine_demotions_) {
+            const size_t d = static_cast<size_t>(dem.pinned_slot);
+            const size_t s = static_cast<size_t>(dem.anon_slot);
+            const size_t gid = static_cast<size_t>(dem.gid);
+            if (dem.pinned_slot < 0 || dem.anon_slot < 0 || dem.gid < 0 ||
+                gid >= map_size_ || d >= slot_to_gid_.size() || s >= slot_to_gid_.size()) {
+                continue;
+            }
+            if (map_[gid].load(std::memory_order_relaxed) != dem.pinned_slot ||
+                slot_to_gid_[d] != dem.gid) {
+                continue;
+            }
+            if ((unit_gate_ > 0 && (!gate_ptrs_[d] || !gate_ptrs_[s])) ||
+                (unit_up_ > 0 && (!up_ptrs_[d] || !up_ptrs_[s])) ||
+                (unit_down_ > 0 && (!down_ptrs_[d] || !down_ptrs_[s]))) {
+                continue;
+            }
+            if (unit_gate_ > 0) std::memcpy(const_cast<uint8_t*>(gate_ptrs_[s]), gate_ptrs_[d], unit_gate_);
+            if (unit_up_ > 0) std::memcpy(const_cast<uint8_t*>(up_ptrs_[s]), up_ptrs_[d], unit_up_);
+            if (unit_down_ > 0) std::memcpy(const_cast<uint8_t*>(down_ptrs_[s]), down_ptrs_[d], unit_down_);
+            slot_to_gid_[s] = dem.gid;
+            if (s < slab_tail_.size()) slab_tail_[s] = 0;
+            map_[gid].store(dem.anon_slot, std::memory_order_release);
+            slot_to_gid_[d] = -1;
+            if (d < slot_pinned_.size() && slot_pinned_[d] != 0) {
+                swap_free_slots_.push_back(dem.pinned_slot);
+            }
+        }
+        quarantine_demotions_.clear();
+    }
 }
 
 size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated) {
@@ -275,6 +318,23 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
         const auto in_tail = [begin, end](int32_t slot) { return slot >= begin && slot < end; };
         std::erase_if(swap_free_slots_, in_tail);
         std::erase_if(quarantine_spares_, in_tail);
+        std::erase_if(quarantine_demotions_, [&](const PendingDemotion& dem) {
+            if (!in_tail(dem.anon_slot) && !in_tail(dem.pinned_slot)) return false;
+            if (dem.pinned_slot >= 0 && !in_tail(dem.pinned_slot)) {
+                const size_t d = static_cast<size_t>(dem.pinned_slot);
+                const size_t gid = static_cast<size_t>(dem.gid);
+                if (dem.gid >= 0 && gid < map_size_ && d < slot_to_gid_.size() &&
+                    map_[gid].load(std::memory_order_relaxed) == dem.pinned_slot &&
+                    slot_to_gid_[d] == dem.gid) {
+                    map_[gid].store(-1, std::memory_order_release);
+                    slot_to_gid_[d] = -1;
+                    if (d < slot_pinned_.size() && slot_pinned_[d] != 0) {
+                        swap_free_slots_.push_back(dem.pinned_slot);
+                    }
+                }
+            }
+            return true;
+        });
         for (int i = 0; i < tail.count; ++i) {
             const size_t s = static_cast<size_t>(begin + i);
             if (s < slot_to_gid_.size() && slot_to_gid_[s] >= 0) {

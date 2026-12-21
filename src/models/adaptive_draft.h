@@ -76,50 +76,74 @@ public:
 
     int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
         ++round_;
+        const int available = static_cast<int>(path.size());
         int selected = choose(path, l1_hit);
-        if (enabled_ && l1_hit < 1.f && selected >= 3 && bucket(selected + 1)) {
-            // A high hit rate makes extra CPU transfers cheap, but does not
-            // eliminate the work on GPU. Compare measured costs after the first replay.
-            const double full = costs_[(selected + 1) / 2].median();
-            if (full > 0) {
-                double prefix = 1, useful = 1, best = 0;
-                int timed = selected;
-                for (int i = 1; i <= selected; ++i) {
-                    const float raw = path[i - 1].confidence;
-                    if (!(raw >= 0.f && raw <= 1.f)) {
-                        timed = selected;
-                        break;
-                    }
-                    prefix *= calibrated_prob(raw);
-                    useful += prefix;
-                    if (!bucket(i + 1)) continue;
-                    const double ms = i == 1 ? pair_ms() : costs_[(i + 1) / 2].median();
-                    if (ms > 0 && useful / ms >= best) {
-                        best = useful / ms;
-                        timed = i;
-                    }
+        if (enabled_ && l1_hit < 1.f && available >= 2 && available <= 7) {
+            std::array<double, 8> useful{};
+            double prefix = 1.0;
+            double acc_useful = 1.0;
+            bool all_valid = true;
+            for (int k = 1; k <= available; ++k) {
+                const float raw = path[static_cast<size_t>(k - 1)].confidence;
+                if (!(raw >= 0.f && raw <= 1.f)) {
+                    all_valid = false;
+                    break;
                 }
-                // If timed pricing picked a narrower bucket than the L1-aware heuristic
-                // because a wider bucket was priced during a colder phase (e.g. initial
-                // topic expert swap), schedule a single bounded re-probe once L1 warms
-                // or the stale measurement ages out.
-                if (timed < selected && round_ >= last_reprobe_round_ + 4) {
-                    for (int i = timed + 2; i <= selected; i += 2) {
-                        if (!bucket(i + 1)) continue;
-                        const size_t idx = static_cast<size_t>((i + 1) / 2);
-                        auto& c = costs_[idx];
-                        if (c.est.measured &&
-                            c.est.needs_reprobe(round_, l1_hit, /*max_age=*/20) &&
-                            (reprobe_sent_round_[idx] == 0 || round_ >= reprobe_sent_round_[idx] + 16)) {
-                            c.est.mark_stale();
-                            reprobe_sent_round_[idx] = round_;
-                            last_reprobe_round_ = round_;
-                            timed = i;
-                            break;
+                prefix *= calibrated_prob(raw);
+                acc_useful += prefix;
+                useful[static_cast<size_t>(k)] = acc_useful;
+            }
+            if (all_valid) {
+                // A high hit rate makes extra CPU transfers cheap, but does not
+                // eliminate GPU work. Compare measured throughput across all legal
+                // even buckets up to available so a narrow L1 heuristic cannot trap
+                // decoding when a wider bucket already measured faster.
+                double best_rate = 0.0;
+                int best_measured_i = 0;
+                for (int i = 1; i <= available; i += 2) {
+                    if (!bucket(i + 1)) continue;
+                    const double ms = (i == 1)
+                        ? pair_ms()
+                        : costs_[static_cast<size_t>((i + 1) / 2)].median();
+                    if (ms > 0.0) {
+                        const double rate = useful[static_cast<size_t>(i)] / ms;
+                        if (rate >= best_rate) {
+                            best_rate = rate;
+                            best_measured_i = i;
                         }
                     }
                 }
-                selected = timed;
+                if (best_measured_i > 0) {
+                    const double sel_ms = bucket(selected + 1)
+                        ? (selected == 1 ? pair_ms() : costs_[static_cast<size_t>((selected + 1) / 2)].median())
+                        : 0.0;
+                    const bool explore_selected =
+                        selected != best_measured_i && bucket(selected + 1) && sel_ms <= 0.0;
+                    if (!explore_selected) {
+                        int timed = best_measured_i;
+                        // If timed pricing picked a narrower bucket than available
+                        // because a wider bucket was priced during a colder phase
+                        // (e.g. initial topic expert swap), schedule a single bounded
+                        // re-probe once L1 warms or the stale measurement ages out.
+                        if (timed < available && round_ >= last_reprobe_round_ + 4) {
+                            for (int i = timed + 2; i <= available; i += 2) {
+                                if (!bucket(i + 1)) continue;
+                                const size_t idx = static_cast<size_t>((i + 1) / 2);
+                                auto& c = costs_[idx];
+                                if (c.est.measured &&
+                                    c.est.needs_reprobe(round_, l1_hit, /*max_age=*/20) &&
+                                    (reprobe_sent_round_[idx] == 0 || round_ >= reprobe_sent_round_[idx] + 16)) {
+                                    c.est.mark_stale();
+                                    reprobe_sent_round_[idx] = round_;
+                                    last_reprobe_round_ = round_;
+                                    timed = i;
+                                    break;
+                                }
+                            }
+                        }
+                        selected = timed;
+                    }
+                }
             }
         }
         // A sampled path conditions later rows on earlier random draws. Using
@@ -183,12 +207,16 @@ private:
         const double four = costs_[2].median();
         if (four <= 0) return 0;
         for (int shape = 3; shape <= 4; ++shape) {
-            const double high = costs_[shape].median();
-            // Ignore startup stalls that imply a negative fixed cost.
-            if (high > four && high < four * shape / 2)
-                return four - (high - four) / (shape - 2);
+            const double high = costs_[static_cast<size_t>(shape)].median();
+            if (high > four) {
+                // Clamp steep slopes (which imply negative fixed cost) instead of
+                // returning 0 so M=2 remains priceable without underpricing fixed
+                // draft/dense/attention overhead or breaking existing M=4 preference.
+                const double est = four - (high - four) / (shape - 2);
+                return std::clamp(est, 0.60 * four, 0.85 * four);
+            }
         }
-        return 0;
+        return 0.60 * four;
     }
 
     bool enabled_;
