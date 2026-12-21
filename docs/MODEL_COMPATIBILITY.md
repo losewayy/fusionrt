@@ -84,6 +84,7 @@ To avoid overstating coverage, the table below records what was actually tested 
 | Local Checkpoint | Format / Quant | Architecture | Verified Scope |
 | :--- | :--- | :--- | :--- |
 | `Qwen4-35B-A3B-NVFP4` | Safetensors NVFP4 | `qwen4exp` | Real-weight CUDA inference, DFlash 2 + ShadowSAM, OpenCode multi-turn Agent E2E, config/sampling/reasoning recognition. |
+| [Swift-Qwen4-35B-A3B](#swift-qwen4) | Safetensors NVFP4 + FP8 | `qwen4exp` | CUDA autoregressive text, image, tool and multi-turn cache checks. |
 | `Qwen4-35B-A3B` | GGUF `UD-Q4_K_M` | `qwen4exp` | Real-weight CUDA inference, config/template check, Jinja2 parity vs HF. |
 | `gemma-4-E2B` | GGUF `Q4_K_M` | `gemma4` | **Full HTTP server E2E** (thinking + tool calling), real-weight CUDA/Vulkan inference, Jinja2 parity vs HF. |
 | `gemma-4-E4B` | GGUF `Q4_K_M` + `mmproj-F16` | `gemma4` | Real-weight inference & config/protocol recognition (not full HTTP Agent E2E). |
@@ -93,6 +94,14 @@ To avoid overstating coverage, the table below records what was actually tested 
 | `Qwen3.5-2B` | GGUF `Q4_K_M` / `Q6_K` | `qwen35` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3-0.6B` | GGUF `Q4_K_M` / `Q6_K` | `qwen3` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3VL-4B` | GGUF `Q4_K_M` + `mmproj-F16` | `qwen3vl` | Real-weight vision+text inference, config/protocol recognition, Jinja2 parity vs HF. |
+
+### Swift-Qwen4
+
+CUDA can load the original `primitive-ai/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4` Safetensors directory directly. Its 40 backbone layers use 20 NVFP4 expert banks and 20 FP8 banks. The loader maps the expert matrices and reads the sharded NVFP4 PLE table on demand.
+
+The FP8 path requires E4M3 weights, one finite positive FP32 multiplier per output row (`weight_scale` shaped `[rows, 1]`), and projection input widths divisible by 128. This layout differs from block-scaled `weight_scale_inv` above. The model card describes per-token FP8 activations. FusionRT does not apply dynamic per-token FP8 activation quantization on this path. Logit parity with that recipe remains unverified. Mixed banks currently fall back to slower prefill when the grouped expert kernels cannot handle every layer.
+
+On an RTX 5070 Ti Laptop with 12 GB VRAM, autoregressive serving passed a text calculation, a two-color image check, a tool call with an integer argument and a 14-request synthetic agent replay. The replay used 128 log records, two images, cancellation and retry. These checks establish basic functionality. Long-task quality, full 256K context and DFlash 2 compatibility remain unverified for this checkpoint.
 
 ---
 

@@ -17,7 +17,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 | **硬件画像（`--profile`）** | 依次检查 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
-| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
+| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
 | **弹性主机锁页二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；按实时可用内存比例自动锁定热专家至主机锁页内存并走 Direct I/O，不撑爆系统页面缓存，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0` 或 `--no-pin-l2` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
@@ -31,7 +31,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 
 ### Qwen4-35B-A3B 在 Blackwell 上使用 DFlash 2
 
-CUDA 下，`UD-Q4_K_M` 分片 GGUF 和 NVFP4 Safetensors 都可以直接使用匹配的 DFlash 2 草稿目录。把示例路径换成本地路径，按权重格式选一条命令。下面的上下文长度和 KV 格式已在 RTX 5070 Ti Laptop 12 GB 上验证。
+CUDA 下，`UD-Q4_K_M` 分片 GGUF 和 RadixArk NVFP4 Safetensors 都可以直接使用匹配的 DFlash 2 草稿目录。把示例路径换成本地路径，按权重格式选一条命令。下面的上下文长度和 KV 格式已在 RTX 5070 Ti Laptop 12 GB 上验证。
 
 ```sh
 fusionrt serve --model /models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --kv-dtype nvfp4 --max-seq 262144 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2
@@ -41,6 +41,16 @@ fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 26
 * 如果原来的启动命令带有 `--spec-ngram 7`，请用 `--dflash2 目录` 替换它。没有草稿权重时仍可单独使用 N-gram。
 * 在 `/health` 中确认 `speculative_mode` 为 `dflash2`。再检查单次请求的 `fusionrt_diagnostics.speculative_active`、`spec_proposed` 和 `spec_accepted`，确认实际验证和接受情况。
 * 用 `/health` 的 `warmup_state` 查看当前状态。对比首次请求和预热后的表现时，查每条请求自己的 `warmup_at_start`。启用懒加载时，`/v1/telemetry/stream` 会在模型加载、休眠和卸载时发布 `lifecycle`，即使期间没有请求完成。仪表盘据此刷新内存状态。
+
+### Swift-Qwen4 混合量化版
+
+以下命令使用普通自回归解码。指定包含配置、分词器和全部分片的原始目录，`--kv-dtype nvfp4` 只指定 KV 缓存格式。专家层保留各自的 NVFP4 或 FP8 权重。
+
+```sh
+fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --kv-dtype nvfp4 --max-seq 262144
+```
+
+在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。实际请求使用短提示和[多轮缓存回放](#多轮-agent-缓存回归)，尚未验证该版本的 256K 满长任务和 DFlash 2。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
 
 ---
 
@@ -430,6 +440,7 @@ python scripts/replay_agent.py --port 8080 --vision --rows 128
 - `--rows` 控制合成日志行数。长上下文可增至 2048 行，实际输入长度看 `prompt_tokens`。去掉 `--vision` 可只走文本路径。
 - 固定回传工具调用、思考和助手回复，依次加入两张合成色块图、文本追问和历史分叉。取消测试单独使用无工具的文本请求，收到生成片段即断开，确认服务记录取消后重试。最后通过 Chat Completions、Responses 和 Messages 分别回放闭合思考并重复请求。
 - 标准输出每行一条 JSON，含请求体摘要、命中量、准备时间、预填时间和首词延迟。测试检查 API 与遥测的用量、追加轮的前缀、分叉保留的工具历史及取消重试和同协议重发的完整命中。异常时以非零状态退出。不同协议的模板可能不同，跨协议首次命中仅记录。
+- 判断缓存是否生效时，先对照 `prompt_tokens`、`cached_tokens` 和 `prefilled_tokens`。例如一轮输入 28,933 个词元，命中 28,880 个，只需预填 53 个。短追加的固定开销占比高，比较同一轮的 `prefill_ms` 和 `first_token_ms` 更能反映等待时间。若 `prefilled_tokens` 仍有数万，另查历史分歧位置和长预填路径。
 - 请求使用固定随机采样和短输出以检验服务行为。它不评估回答质量或工具选择能力。对比版本时使用相同模型、配置和行数，按 `case` 核对 `sha256`，取消耗时受断开时机影响。
 
 ### CUDA 预填充诊断

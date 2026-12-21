@@ -36,6 +36,10 @@ ctest --test-dir build --output-on-failure
 ./build/fusionrt serve --model /path/to/model-dir-or.gguf --kv-dtype nvfp4 --max-seq 262144
 ```
 
+Qwen4-35B-A3B 的分片 GGUF 和 RadixArk NVFP4 Safetensors 都能[搭配匹配的 DFlash 2 草稿](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2)。下方四引擎对比中的 GGUF 成绩采用普通自回归解码。
+
+CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)。普通自回归解码已通过文本、视觉和工具调用基础检查。当前 FP8 层会拖慢长输入预填，下方 Qwen4 性能数据不适用于该版本。
+
 投机解码（`--dflash2`、`--spec-mtp`、`--mtp-model`）、视觉输入（`--mmproj`）与显存调度选项见 [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)。在支持的 CUDA 模型上，多模态图片输入后同样可以使用原生 MTP 或 DFlash 2。
 
 把 [webui 资源](webui/README.md#dashboard-without-the-launcher) 放在可执行文件同目录后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
