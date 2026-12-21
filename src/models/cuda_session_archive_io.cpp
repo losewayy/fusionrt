@@ -131,6 +131,7 @@ KvDiskCache::Key CudaSessionManager::disk_key(bool fused) const {
     mix(weights_.has_native_mtp());
     mix(static_cast<uint32_t>(c.qwen4exp.qsa_block_tokens));
     mix(static_cast<uint32_t>(c.qwen4exp.indexer_key_length));
+    if (weights_.loop_plan().enabled()) mix(weights_.loop_plan().signature());
     mix(cuda_kv_page_bytes());
     if (initialized()) mix(active().ssm_bytes);
     return {model, runtime};
@@ -244,7 +245,7 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
                     if (last_rows == kKvPageTokens) return write(page);
                     copy.assign(page.begin(), page.end());
                     clear_kv_archive_page(copy, kv(), rows, last_rows, [&](size_t i) {
-                        return weights_.dense_layers()[i].cfg.num_key_value_heads;
+                        return weights_.dense_layers()[weights_.kv_slot_dense_index(i)].cfg.num_key_value_heads;
                     });
                     return write(copy);
                 });

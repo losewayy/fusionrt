@@ -104,7 +104,8 @@ int append_ffn(MiniGraph& graph, int input, const Layer& layer, const std::strin
     return add_residual ? residual(graph, input, down, prefix + "h2", prefix + "add2", scale) : down;
 }
 
-int append_moe(MiniGraph& graph, int input, int index, const std::string& prefix) {
+int append_moe(MiniGraph& graph, int input, int index, const std::string& prefix,
+               int route_pin_slot = -1, bool route_pin_write = false) {
     const int output = graph.new_value(graph.hidden_size, prefix + "moe_out");
     IRNode node;
     node.op = OpKind::MOE_FFN_BLOCK;
@@ -112,13 +113,18 @@ int append_moe(MiniGraph& graph, int input, int index, const std::string& prefix
     node.out = output;
     node.layer_index = index;
     node.output_cols = graph.hidden_size;
+    if (route_pin_slot >= 0) {
+        node.route_pin_slot = route_pin_slot;
+        node.route_pin_write = route_pin_write;
+    }
     node.tag = prefix + "moe";
     graph.add_node(std::move(node));
     return output;
 }
 
 int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer& layer,
-                 const std::string& prefix) {
+                 const std::string& prefix, int kv_state_slot = -1,
+                 int route_pin_slot = -1, bool route_pin_write = false) {
     const auto& cfg = layer.cfg;
     const int normalized = layer.attn_norm_w.data
         ? norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
@@ -163,6 +169,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     node.out = output;
     node.output_cols = output_cols;
     node.layer_index = index;
+    node.state_slot = kv_state_slot;
     const bool per_head_qk = !layer.full_qk_norm;
     node.attention = {cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                       cfg.rotary_dims(),
@@ -181,11 +188,12 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
                          prefix + "attn_post_norm", prefix + "attn_post_norm");
     }
     const int next = residual(graph, input, projected, prefix + "h1", prefix + "add1");
-    if (layer.moe_index >= 0 && !layer.dense_post_norm_w.data) return append_moe(graph, next, layer.moe_index, prefix);
+    if (layer.moe_index >= 0 && !layer.dense_post_norm_w.data)
+        return append_moe(graph, next, layer.moe_index, prefix, route_pin_slot, route_pin_write);
     int ffn;
     if (layer.dense_post_norm_w.data) {
         const int shared = append_ffn(graph, next, layer, prefix, &layer.dense_post_norm_w, layer.geglu, 1.f, false);
-        const int routed = append_moe(graph, next, layer.moe_index, prefix);
+        const int routed = append_moe(graph, next, layer.moe_index, prefix, route_pin_slot, route_pin_write);
         const int routed_norm = norm(graph, routed, layer.routed_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                                      prefix + "routed_norm", prefix + "routed_norm");
         const int combined = residual(graph, shared, routed_norm, prefix + "ffn_sum", prefix + "ffn_sum");
@@ -226,7 +234,8 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
 }
 
 int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDeltaNetLayer& layer,
-                     const std::string& prefix, bool preview) {
+                     const std::string& prefix, bool preview, int gdn_state_slot = -1,
+                     int route_pin_slot = -1, bool route_pin_write = false) {
     const auto& cfg = layer.cfg;
     const int normalized = layer.attn_norm_w.data
         ? norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
@@ -254,6 +263,7 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
     node.out = output;
     node.output_cols = output_cols;
     node.layer_index = index;
+    node.state_slot = gdn_state_slot;
     node.recurrent = {cfg.num_k_heads, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim,
                       cfg.tiled_value_heads, cfg.channel_decay};
     node.norm_eps = cfg.rms_norm_eps;
@@ -261,13 +271,78 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
     graph.add_node(std::move(node));
     const int projected = linear(graph, output, layer.o_proj, prefix + "o");
     const int next = residual(graph, input, projected, prefix + "h1", prefix + "add1");
-    if (layer.moe_index >= 0) return append_moe(graph, next, layer.moe_index, prefix);
+    if (layer.moe_index >= 0) return append_moe(graph, next, layer.moe_index, prefix, route_pin_slot, route_pin_write);
     return append_ffn(graph, next, layer, prefix);
 }
 
 }  // namespace
 
+void CudaModelWeights::build_loop_plan() {
+    std::vector<LoopLayerDesc> descs;
+    if (cfg_.qwen4exp.enabled() && !qwen4exp_.layers.empty()) {
+        const size_t n = std::min(qwen4exp_.layers.size(), static_cast<size_t>(cfg_.num_layers));
+        descs.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& ql = qwen4exp_.layers[i];
+            LoopLayerDesc d;
+            if (ql.kind == 0) {
+                d.has_kv = true;
+                d.dense_index = ql.sub_index;
+                if (ql.sub_index < dense_layers_.size()) {
+                    d.kv_source_layer = dense_layers_[ql.sub_index].kv_source_layer;
+                    d.has_shared_kv = d.kv_source_layer >= 0;
+                }
+            } else if (ql.kind == 1) {
+                d.has_gdn = true;
+                d.gdn_index = ql.sub_index;
+            }
+            if (ql.qsa_index >= 0) {
+                d.has_qsa = true;
+                d.qsa_index = static_cast<size_t>(ql.qsa_index);
+            }
+            d.has_moe = ql.moe_index >= 0;
+            descs.push_back(d);
+        }
+    } else if (!layer_kinds_.empty() && layer_indices_.size() >= layer_kinds_.size()) {
+        const size_t n = std::min(layer_kinds_.size(), static_cast<size_t>(cfg_.num_layers));
+        descs.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            LoopLayerDesc d;
+            const int kind = layer_kinds_[i];
+            const size_t sub = layer_indices_[i];
+            if (kind == 0) {
+                d.has_kv = true;
+                d.dense_index = sub;
+                if (sub < dense_layers_.size()) {
+                    d.kv_source_layer = dense_layers_[sub].kv_source_layer;
+                    d.has_shared_kv = d.kv_source_layer >= 0;
+                    d.has_moe = dense_layers_[sub].moe_index >= 0;
+                }
+            } else if (kind == 1) {
+                d.has_gdn = true;
+                d.gdn_index = sub;
+                if (sub < gdn_layers_.size()) {
+                    d.has_moe = gdn_layers_[sub].moe_index >= 0;
+                }
+            } else {
+                d.has_moe = true;
+            }
+            descs.push_back(d);
+        }
+    }
+    if (descs.empty() && loop_spec_.active()) {
+        loop_plan_ = {};
+        loop_plan_.spec = loop_spec_;
+        return;
+    }
+    loop_plan_ = LoopPlan::build(loop_spec_, descs);
+}
+
 void CudaModelWeights::rebuild_ir() {
+    if (cfg_.deepseek_v4.enabled() && loop_spec_.active()) {
+        throw std::invalid_argument("Loop transformer is not supported for deepseek_v4");
+    }
+    build_loop_plan();
     if (cfg_.qwen4exp.enabled() || cfg_.deepseek_v4.enabled()) {
         MiniGraph stub;
         stub.hidden_size = cfg_.dense.hidden_size;
@@ -294,16 +369,68 @@ void CudaModelWeights::rebuild_ir() {
         if (embedding_norm_w_.data)
             hidden = norm(plan, hidden, embedding_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,
                           "embedding_norm", "embedding_norm");
-        for (int i = 0; i < cfg_.num_layers; ++i) {
-            const auto index = static_cast<int>(layer_indices_[i]);
-            const std::string prefix = "L" + std::to_string(i) + "_";
-            const size_t first_node = plan.nodes.size();
-            if (layer_kinds_[i] == 0) hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix);
-            else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
-            else hidden = append_moe(plan, hidden, index, prefix);
-            if (i < cfg_.deepstack_layers) plan.nodes.back().deepstack_index = i;
-            if (stage_.has_layer(i)) {
-                for (size_t n = first_node; n < plan.nodes.size(); ++n) plan.nodes[n].weight_stage = i;
+        if (!loop_plan_.enabled()) {
+            for (int i = 0; i < cfg_.num_layers; ++i) {
+                const auto index = static_cast<int>(layer_indices_[i]);
+                const std::string prefix = "L" + std::to_string(i) + "_";
+                const size_t first_node = plan.nodes.size();
+                if (layer_kinds_[i] == 0) hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix);
+                else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
+                else hidden = append_moe(plan, hidden, index, prefix);
+                if (i < cfg_.deepstack_layers) plan.nodes.back().deepstack_index = i;
+                if (stage_.has_layer(i)) {
+                    for (size_t n = first_node; n < plan.nodes.size(); ++n) plan.nodes[n].weight_stage = i;
+                }
+            }
+        } else {
+            size_t base_kv = 0;
+            for (const auto& l : dense_layers_) if (l.kv_source_layer < 0) ++base_kv;
+            int h_ref = -1;
+            for (const auto& step : loop_plan_.steps) {
+                const int i = step.physical_layer;
+                const auto index = static_cast<int>(layer_indices_[static_cast<size_t>(i)]);
+                const std::string prefix = (step.pass_idx == 0)
+                    ? ("L" + std::to_string(i) + "_")
+                    : ("L" + std::to_string(i) + "_p" + std::to_string(step.pass_idx) + "_");
+                if (step.is_loop_block_start && step.pass_idx >= 1) h_ref = hidden;
+                const size_t first_node = plan.nodes.size();
+                int kv_slot = -1;
+                int gdn_slot = -1;
+                if (step.pass_idx >= 1) {
+                    if (step.kv_slot >= 0) {
+                        kv_slot = static_cast<int>(dense_layers_.size()) +
+                                  (step.kv_slot - static_cast<int>(base_kv));
+                    }
+                    if (step.gdn_slot >= 0) gdn_slot = step.gdn_slot;
+                }
+                if (layer_kinds_[static_cast<size_t>(i)] == 0)
+                    hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix,
+                                          kv_slot, step.route_pin_slot, step.route_pin_write);
+                else if (layer_kinds_[static_cast<size_t>(i)] == 1)
+                    hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview,
+                                              gdn_slot, step.route_pin_slot, step.route_pin_write);
+                else
+                    hidden = append_moe(plan, hidden, index, prefix,
+                                        step.route_pin_slot, step.route_pin_write);
+                if (step.pass_idx == 0 && i < cfg_.deepstack_layers)
+                    plan.nodes.back().deepstack_index = i;
+                if (step.is_loop_block_end && step.pass_idx >= 1 && step.blend_lambda != 1.0f) {
+                    if (h_ref < 0) throw std::logic_error("Loop block end missing saved h_ref");
+                    const int blend_out = plan.new_value(plan.hidden_size, prefix + "loop_blend");
+                    IRNode blend;
+                    blend.op = OpKind::LOOP_AFFINE_BLEND;
+                    blend.inputs = {h_ref, hidden};
+                    blend.out = blend_out;
+                    blend.input_cols = blend.output_cols = plan.hidden_size;
+                    blend.blend_lambda = step.blend_lambda;
+                    blend.blend_eps = cfg_.dense.rms_norm_eps > 0.0f ? cfg_.dense.rms_norm_eps : 1e-6f;
+                    blend.tag = prefix + "loop_blend";
+                    plan.add_node(std::move(blend));
+                    hidden = blend_out;
+                }
+                if (stage_.has_layer(i)) {
+                    for (size_t n = first_node; n < plan.nodes.size(); ++n) plan.nodes[n].weight_stage = i;
+                }
             }
         }
         const int normalized = norm(plan, hidden, final_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,

@@ -1,4 +1,5 @@
 #include "fusionrt/models.h"
+#include "loop_plan.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_dflash2.h"
@@ -57,6 +58,20 @@ FusionModel::FusionModel(HybridModelConfig cfg) : cfg_(std::move(cfg))
 #endif
 {}
 
+void FusionModel::set_experimental_loop_layers(std::string spec) {
+    const auto parsed = LoopSpec::parse(spec);
+#ifdef FUSIONRT_ENABLE_CUDA
+    const std::lock_guard lock(cuda_mutex_);
+    experimental_loop_spec_ = std::move(spec);
+    if (weights_) weights_->set_loop_spec(experimental_loop_spec_);
+    (void)parsed;
+#else
+    if (parsed.active()) {
+        throw std::invalid_argument("--experimental-loop-layers requires the CUDA backend");
+    }
+#endif
+}
+
 #ifdef FUSIONRT_ENABLE_CUDA
 FusionModel::~FusionModel() {
     const CudaDeviceGuard device(cuda_driver_context_, std::nothrow);
@@ -104,6 +119,7 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     sleep_scratch_bytes_ = 0;
     dflash2_.reset();
     dflash2_path_.clear();
+    weights_->set_loop_spec(experimental_loop_spec_);
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
     sessions_->identify_kv_synthetic(seed);
 #ifdef FUSIONRT_HAS_NVRTC
@@ -132,6 +148,7 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     settings.speculative_graph = speculative_graph;
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
+    weights_->set_loop_spec(experimental_loop_spec_);
     const bool loaded = weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
     if (loaded) sessions_->identify_kv_model();
@@ -164,6 +181,7 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const auto modules = preload_prompt_modules(ctx);
+    weights_->set_loop_spec(experimental_loop_spec_);
     const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
     if (loaded) sessions_->identify_kv_model();

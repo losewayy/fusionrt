@@ -212,6 +212,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu
+        src/cuda/epilogue/loop_ops.cu
         src/cuda/epilogue/indexed_moe_q8.cu
         src/cuda/epilogue/gated_residual.cu
     )
@@ -746,6 +747,7 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_models_moe.cpp
         tests/test_model_state.cpp
         tests/test_block_diffusion.cpp
+        tests/test_loop_transformer.cpp
         tests/test_agent_protocols.cpp
         tests/test_spec_and_protocols.cpp
         tests/test_sam_draft.cpp

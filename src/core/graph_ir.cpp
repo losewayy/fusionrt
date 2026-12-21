@@ -201,6 +201,12 @@ void MiniGraph::validate() const {
             require(arity == 1 && node.layer_index >= 0 && node.input_cols == ple_width &&
                     width(0, ple_width) && (int64_t{node.layer_index} + 1) * ple_width <= ple_cols);
             break;
+        case OpKind::LOOP_AFFINE_BLEND:
+            require(arity == 2 && node.output_cols > 0 &&
+                    width(0, node.output_cols) && width(1, node.output_cols) &&
+                    std::isfinite(node.blend_lambda) && node.blend_lambda > 0.0f &&
+                    std::isfinite(node.blend_eps) && node.blend_eps >= 0.0f);
+            break;
         default:
             require(false);
         }
@@ -316,12 +322,15 @@ void optimize_graph(MiniGraph& g) {
         auto uses = compute_use_counts(g);
         for (size_t i = 0; i < g.nodes.size(); ++i) {
             IRNode& norm = g.nodes[i];
-            if (!norm.alive || norm.op != OpKind::RMSNORM) continue;
+            if (!norm.alive || norm.op != OpKind::RMSNORM ||
+                norm.state_slot >= 0 || norm.route_pin_slot >= 0 || norm.route_pin_write) continue;
             int norm_out = norm.out;
             if (norm_out < 0 || uses[norm_out] != 1) continue;
             for (size_t j = i + 1; j < g.nodes.size(); ++j) {
                 IRNode& lin = g.nodes[j];
-                if (!lin.alive || lin.op != OpKind::LINEAR) continue;
+                if (!lin.alive) continue;
+                if (lin.op == OpKind::LOOP_AFFINE_BLEND) break;
+                if (lin.op != OpKind::LINEAR) continue;
                 if (lin.weight_stage == norm.weight_stage && !lin.bias && lin.inputs.size() == 1 && lin.inputs[0] == norm_out) {
                     lin.op = OpKind::FUSED_RMSNORM_LINEAR;
                     lin.inputs[0] = norm.inputs[0];
@@ -353,12 +362,14 @@ void optimize_graph(MiniGraph& g) {
     {
         for (size_t i = 0; i < g.nodes.size(); ++i) {
             IRNode& add = g.nodes[i];
-            if (!add.alive || add.op != OpKind::ADD_RESIDUAL || add.output_scale != 1.0f || add.deepstack_index >= 0) continue;
+            if (!add.alive || add.op != OpKind::ADD_RESIDUAL || add.output_scale != 1.0f || add.deepstack_index >= 0 ||
+                add.state_slot >= 0 || add.route_pin_slot >= 0 || add.route_pin_write) continue;
             int v_res = add.out;
             int first_use_idx = -1;
             for (size_t j = i + 1; j < g.nodes.size(); ++j) {
                 const IRNode& c = g.nodes[j];
                 if (!c.alive) continue;
+                if (c.op == OpKind::LOOP_AFFINE_BLEND) break;
                 bool reads_v = std::find(c.inputs.begin(), c.inputs.end(), v_res) != c.inputs.end();
                 if (reads_v) {
                     first_use_idx = static_cast<int>(j);
@@ -389,6 +400,7 @@ void optimize_graph(MiniGraph& g) {
         IRNode& lin = g.nodes[i];
         const bool geglu = act.op == OpKind::GEGLU_INTERLEAVED;
         if (!act.alive || (act.op != OpKind::SWIGLU_INTERLEAVED && !geglu) || act.inputs.size() != 1 || uses[act.out] != 1 ||
+            act.state_slot >= 0 || act.route_pin_slot >= 0 || act.route_pin_write ||
             !lin.alive || lin.weight_stage != act.weight_stage || lin.op != OpKind::LINEAR || lin.inputs.size() != 1 ||
             lin.inputs[0] != act.out || lin.input_cols != act.output_cols || !gated_linear_weight(lin.weight)) continue;
         lin.op = geglu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR;
@@ -406,6 +418,7 @@ void optimize_graph(MiniGraph& g) {
         auto& b = g.nodes[i];
         if (!a.alive || !b.alive || a.op != OpKind::LINEAR || b.op != OpKind::LINEAR ||
             a.weight_stage != b.weight_stage || a.inputs != b.inputs || !quantized[a.inputs[0]] ||
+            a.state_slot != b.state_slot || a.route_pin_slot != b.route_pin_slot || a.route_pin_write != b.route_pin_write ||
             a.weight->dtype != DType::Q4_A || b.weight->dtype != DType::Q8_A ||
             a.output_cols < 4096 || b.output_cols > 64) continue;
         a.op = OpKind::SHARED_Q8_PROJECTIONS;

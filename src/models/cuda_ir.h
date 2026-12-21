@@ -9,6 +9,7 @@
 #include "gdn_replay_records.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include <algorithm>
 #include <cmath>
 
 namespace fusionrt {
@@ -69,6 +70,46 @@ struct CudaIRWorkspace {
     std::vector<int8_t> split_proofs;
     std::vector<int> last_use;
     std::vector<Tensor> bufs;
+    std::vector<Tensor> loop_route_pins;
+    int loop_route_pin_rows = 0;
+    int loop_route_pin_top_k = 0;
+    std::shared_ptr<CudaArena> loop_route_pin_arena;
+
+    void ensure_loop_route_pins(const std::vector<CudaSparseMoELayer>& moe_layers, int rows) {
+        if (rows <= 0) return;
+        int max_slot = -1;
+        int max_top_k = 0;
+        for (const auto& node : plan_graph->nodes) {
+            if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK || node.route_pin_slot < 0) continue;
+            if (node.route_pin_slot > max_slot) max_slot = node.route_pin_slot;
+            if (node.layer_index >= 0 && static_cast<size_t>(node.layer_index) < moe_layers.size()) {
+                max_top_k = std::max(max_top_k, moe_layers[static_cast<size_t>(node.layer_index)].cfg.top_k);
+            }
+        }
+        if (max_slot < 0 || max_top_k <= 0) return;
+        const size_t slots = static_cast<size_t>(max_slot) + 1;
+        if (loop_route_pins.size() >= slots && loop_route_pin_rows >= rows &&
+            loop_route_pin_top_k >= max_top_k) {
+            return;
+        }
+        const int alloc_rows = std::max(rows, loop_route_pin_rows);
+        const int alloc_top_k = std::max(max_top_k, loop_route_pin_top_k);
+        const auto align_up = [](size_t bytes) {
+            constexpr size_t a = CudaArena::default_alignment;
+            return (bytes + a - 1) & ~(a - 1);
+        };
+        const size_t slot_bytes = align_up(
+            static_cast<size_t>(alloc_rows) * static_cast<size_t>(alloc_top_k) * sizeof(int32_t));
+        const size_t total_bytes = align_up(slots * slot_bytes);
+        if (!loop_route_pin_arena) loop_route_pin_arena = std::make_shared<CudaArena>();
+        loop_route_pin_arena->init(total_bytes);
+        loop_route_pins.resize(slots);
+        for (size_t s = 0; s < slots; ++s) {
+            loop_route_pins[s] = loop_route_pin_arena->alloc_tensor({alloc_rows, alloc_top_k}, DType::I32);
+        }
+        loop_route_pin_rows = alloc_rows;
+        loop_route_pin_top_k = alloc_top_k;
+    }
 
     explicit CudaIRWorkspace(const MiniGraph& graph, const CudaModelWeights* model = nullptr)
         : plan_graph(&graph), weights(model), split_proofs(graph.nodes.size(), -1),

@@ -12,6 +12,7 @@
 #include "../bench/real_bench.h"
 #include "../io/spec_corpus.h"
 #include "../server/agent.h"
+#include "../models/loop_plan.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
@@ -62,6 +63,31 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
     return seconds;
 }
 
+Backend parse_cli_backend(std::string_view name) {
+    if (name == "cuda") return Backend::CUDA;
+    if (name == "vulkan") return Backend::Vulkan;
+    return Backend::CPU;
+}
+
+void validate_experimental_loop_cli(const std::string& spec, Backend backend,
+                                    bool dflash2, bool spec_mtp, bool fit) {
+    const auto parsed = LoopSpec::parse(spec);
+    if (!parsed.active()) return;
+    if (backend != Backend::CUDA) {
+        throw std::invalid_argument("--experimental-loop-layers requires the CUDA backend");
+    }
+    if (dflash2) {
+        throw std::invalid_argument("--experimental-loop-layers cannot be combined with --dflash2");
+    }
+    if (spec_mtp) {
+        throw std::invalid_argument("--experimental-loop-layers cannot be combined with --spec-mtp or --mtp-model");
+    }
+    if (fit) {
+        throw std::invalid_argument("--experimental-loop-layers cannot be combined with --fit (use --no-fit)");
+    }
+    std::cerr << "[EXPERIMENTAL] Loop Transformer enabled: " << parsed.to_string() << '\n';
+}
+
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N]";
@@ -84,6 +110,7 @@ void print_usage(std::string_view command = {}) {
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --mtp-model GGUF | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
+    const auto experimental_loop = "  [--experimental-loop-layers START:END[:REPEATS[:LAMBDA[:pin]]]] [experimental] (CUDA)\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
         << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl|eval-logits> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
@@ -92,6 +119,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
         << "  [--stream] [--ignore-eos] [--chatml] [--graph|--no-graph] [--unfused]\n"
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
+        << experimental_loop
         << "  [--json|--json-grammar] [--mmproj PATH|--no-mmproj] [--image PATH]...\n" << vision_source
         << "  CUDA: [--slots N] [--warmup N]\n"
         << cuda_draft << "        DFlash 2 requires a fresh prompt and supports image input on compatible targets.\n"
@@ -104,6 +132,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--max-identical-token-run N] (abort identical-token loop after N tokens; 0 disables, default 256)\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj PATH|--no-mmproj] [--image PATH]...\n" << vision_source
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
+        << experimental_loop
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
         << cuda_draft
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
@@ -125,10 +154,12 @@ void print_usage(std::string_view command = {}) {
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT|--prompt-file PATH] [--tokens N] [--max-seq N]\n"
         << "  [--graph|--no-graph] [--unfused]\n"
         << "  [--spec-mtp [--draft-tokens N|auto] [--spec-p-min N]]\n"
+        << experimental_loop
         << placement << "  Evaluate teacher-forced token perplexity over up to N tokens (CUDA).\n";
     if (show("eval-logits")) std::cout << "fusionrt eval-logits --model PATH (--token-ids CSV | --prompt TEXT) [--output FILE]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mode both|step|prefill] [--max-seq N]\n"
         << "  [--graph|--no-graph] [--unfused] [--trace-layers FILE]\n"
+        << experimental_loop
         << placement << vulkan << "  Dump raw FP32 logits and prefill/step/KV-reuse parity JSON for verification.\n";
     if (command == "info") std::cout << "fusionrt info\n";
 }
@@ -926,7 +957,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
 #else
     std::string backend = "cuda";
 #endif
-    std::string mmproj, route_trace_path;
+    std::string mmproj, route_trace_path, loop_spec;
     std::vector<std::string> image_paths;
     int max_seq = 4096, steps = 512, port = 8080, slots = 1;
     int dashboard_port = 0;
@@ -1015,6 +1046,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
         else if ((cmd == "serve" || cmd == "inspect") && arg == "--mmproj") mmproj = value;
         else if (cmd == "serve" && arg == "--trace-moe-routes") route_trace_path = value;
+        else if (cmd == "serve" && arg == "--experimental-loop-layers") loop_spec = value;
         else if (cmd == "serve" && arg == "--image") image_paths.push_back(value);
         else if (cmd == "serve" && arg == "--spec-corpus") speculative.add_corpus(value);
         else if (cmd == "serve" && speculative.parse(arg, value)) continue;
@@ -1053,6 +1085,13 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     sampling.validate();
     speculative.apply_corpus_default();
     speculative.validate(!path.empty(), cmd == "serve" && backend == "cuda");
+    if (cmd == "serve") {
+        validate_experimental_loop_cli(
+            loop_spec, parse_cli_backend(backend),
+            !speculative.dflash2_checkpoint.empty(),
+            speculative.mtp || !speculative.mtp_model.empty(),
+            placement.fit_explicit && placement.fit);
+    }
     GgufFile header;
     const bool inspect_gguf = cmd == "inspect" && is_gguf(path);
     if (inspect_gguf && !inspect_device) {
@@ -1256,6 +1295,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             throw std::runtime_error("Error reading model metadata for --lazy: " + cfg_err);
     }
     FusionModel model(std::move(initial_cfg));
+    if (cmd == "serve" && !loop_spec.empty()) model.set_experimental_loop_layers(loop_spec);
     const FlushDiskKvOnExit flush_disk_kv{ctx, model, !placement.cache_dir.empty() && placement.cache_budget != 0};
     struct SaveFprofOnExit {
         const FusionModel& model;
@@ -1817,7 +1857,7 @@ int cmd_bench_real(int argc, char** argv) {
 }
 
 int cmd_eval_ppl(int argc, char** argv) {
-    std::string path, prompt;
+    std::string path, prompt, loop_spec;
     bool prompt_set = false;
     int eval_tokens = 128, max_seq = 0;
     bool use_fused = true;
@@ -1858,6 +1898,7 @@ int cmd_eval_ppl(int argc, char** argv) {
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
+        else if (a == "--experimental-loop-layers" && i + 1 < argc) loop_spec = argv[++i];
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete eval-ppl option: " + a);
@@ -1869,6 +1910,16 @@ int cmd_eval_ppl(int argc, char** argv) {
         speculative.draft_tokens = 2;
     }
     speculative.validate(true);
+    validate_experimental_loop_cli(
+        loop_spec,
+#ifdef FUSIONRT_ENABLE_CUDA
+        Backend::CUDA,
+#else
+        Backend::CPU,
+#endif
+        !speculative.dflash2_checkpoint.empty(),
+        speculative.mtp || !speculative.mtp_model.empty(),
+        placement.fit_explicit && placement.fit);
 #ifndef FUSIONRT_ENABLE_CUDA
     (void)eval_tokens;
     (void)max_seq;
@@ -1906,6 +1957,7 @@ int cmd_eval_ppl(int argc, char** argv) {
     CudaContext ctx(0, 0, std::min<size_t>(cuda_prefill_scratch_mib(0), 128));
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
+    if (!loop_spec.empty()) model.set_experimental_loop_layers(loop_spec);
     placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
     if (!speculative.mtp_model.empty()) model.set_mtp_sidecar(speculative.mtp_model);
@@ -2005,7 +2057,7 @@ void write_logits_binary(const std::string& path, int32_t rows, int32_t vocab, c
 }
 
 int cmd_eval_logits(int argc, char** argv) {
-    std::string path, prompt, token_ids_csv, output_path, layer_trace;
+    std::string path, prompt, token_ids_csv, output_path, layer_trace, loop_spec;
     std::string mode = "both";
 #if defined(FUSIONRT_ENABLE_VULKAN) && !defined(FUSIONRT_ENABLE_CUDA)
     std::string backend = "vulkan";
@@ -2035,6 +2087,7 @@ int cmd_eval_logits(int argc, char** argv) {
         else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--output" && i + 1 < argc) output_path = argv[++i];
         else if (a == "--trace-layers" && i + 1 < argc) layer_trace = argv[++i];
+        else if (a == "--experimental-loop-layers" && i + 1 < argc) loop_spec = argv[++i];
         else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_integer(a, argv[++i]);
         else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
@@ -2046,6 +2099,9 @@ int cmd_eval_logits(int argc, char** argv) {
         throw std::invalid_argument("eval-logits requires --token-ids or --prompt");
     if (mode != "both" && mode != "step" && mode != "prefill")
         throw std::invalid_argument("Expected --mode both|step|prefill");
+    validate_experimental_loop_cli(
+        loop_spec, parse_cli_backend(backend),
+        false, false, placement.fit_explicit && placement.fit);
 
     std::vector<int32_t> tokens;
     if (!token_ids_csv.empty()) {
@@ -2129,6 +2185,7 @@ int cmd_eval_logits(int argc, char** argv) {
         CudaContext ctx(0, 0, std::min<size_t>(cuda_prefill_scratch_mib(0), 128));
         ctx.set_kv_dtype(kv_dtype);
         FusionModel model(placement.configure());
+        if (!loop_spec.empty()) model.set_experimental_loop_layers(loop_spec);
         placement.apply(ctx, model);
         configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
         load_cuda_model(ctx, model, path, context);
@@ -2232,7 +2289,7 @@ int cmd_run(int argc, char** argv) {
     CudaPlacementOptions placement;
     SamplingParams sampling;
     ServeBehaviorDefaults cli_sampling_overrides;
-    std::string profile_ops, layer_trace, route_trace_path, chat_template_name, chat_template_file;
+    std::string profile_ops, layer_trace, route_trace_path, chat_template_name, chat_template_file, loop_spec;
     ProfileSelection profile;
     bool stream = false, json_grammar = false, trace_moe = false, cpu_moe_f32 = false;
     bool use_fused = true;
@@ -2282,6 +2339,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--chatml") use_chatml = true;
         else if (a == "--block-diffusion") block_diffusion = true;
+        else if (a == "--experimental-loop-layers" && i + 1 < argc) loop_spec = argv[++i];
         else if (a == "--enable-thinking" || a == "--no-thinking")
             cli_sampling_overrides.enable_thinking = (a == "--enable-thinking");
         else if (a == "--reasoning-effort" && i + 1 < argc)
@@ -2330,6 +2388,11 @@ int cmd_run(int argc, char** argv) {
     if (json_grammar && chat_mode) throw std::invalid_argument("JSON grammar requires non-interactive run");
     if (speculative.enabled() && chat_mode)
         throw std::invalid_argument("Speculative decoding requires non-interactive run");
+    validate_experimental_loop_cli(
+        loop_spec, parse_cli_backend(backend_s),
+        !speculative.dflash2_checkpoint.empty(),
+        speculative.mtp || !speculative.mtp_model.empty(),
+        placement.fit_explicit && placement.fit);
 
     DType wdt = DType::F32;
     if (dtype_s == "q8") wdt = DType::Q8_0;
@@ -2349,6 +2412,7 @@ int cmd_run(int argc, char** argv) {
 
     placement.resolve_auto_fprof(model_path);
     FusionModel model(placement.configure(cfg));
+    if (!loop_spec.empty()) model.set_experimental_loop_layers(loop_spec);
     BpeTokenizer tok;
     if (model_path.empty()) tok.init_byte_fallback(cfg.vocab_size);
 

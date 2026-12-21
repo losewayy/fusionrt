@@ -1855,6 +1855,7 @@ void CudaModelWeights::release(CudaContext& ctx) {
     fused_ir_graph_ = {};
     preview_ir_graph_ = {};
     preview_fused_ir_graph_ = {};
+    loop_plan_ = {};
     placement_.reset();
     gguf_weights_.release();
     if (ctx.weight_arena_owner_.lock() == weight_arena_owner_) {
@@ -1896,6 +1897,39 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
         raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
+    raw.cfg.loop_spec = cfg_.loop_spec;
+    if (loop_spec_.active()) {
+        if (streams_weights())
+            throw std::invalid_argument("Loop transformer does not support weight streaming");
+        if (load_mtp_)
+            throw std::invalid_argument("Loop transformer does not support native MTP");
+        if (raw.cfg.deepseek_v4.enabled())
+            throw std::invalid_argument("Loop transformer does not support deepseek_v4");
+        std::vector<LoopLayerDesc> raw_descs;
+        raw_descs.reserve(raw.layers.size());
+        size_t d_idx = 0, g_idx = 0, q_idx = 0;
+        for (const auto& lr : raw.layers) {
+            LoopLayerDesc d;
+            if (lr.kind == 0) {
+                d.has_kv = true;
+                d.dense_index = d_idx++;
+                d.kv_source_layer = lr.kv_source_layer;
+                d.has_shared_kv = lr.kv_source_layer >= 0;
+            } else if (lr.kind == 1) {
+                d.has_gdn = true;
+                d.gdn_index = g_idx++;
+            }
+            if (raw.cfg.qwen4exp.enabled() && lr.kind == 0 && !lr.qwen4.indexer.q_proj.bytes().empty()) {
+                d.has_qsa = true;
+                d.qsa_index = q_idx++;
+            }
+            d.has_moe = !lr.router_w.bytes().empty();
+            raw_descs.push_back(d);
+        }
+        loop_plan_ = LoopPlan::build(loop_spec_, raw_descs);
+    } else {
+        build_loop_plan();
+    }
     DType kv_dtype;
     MoePlacement placement;
     bool pack_native = false;
@@ -1952,6 +1986,8 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
         }
     }
     stage_.init(ctx, fit, raw.cfg.num_layers);
+    if (loop_spec_.active() && streams_weights())
+        throw std::invalid_argument("Loop transformer does not support weight streaming");
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
     auto readonly_cache = weight_placement.readonly_expert_cache
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
@@ -1986,6 +2022,8 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
         upload_mtp_weights(ctx, weights, raw, cfg_, pack_native, mtp_draft_head_mode_, hooks,
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
+    if (loop_spec_.active() && has_native_mtp())
+        throw std::invalid_argument("Loop transformer does not support native MTP");
     uploads.finish();
     if (moe_prefetch_) moe_prefetch_->attach(*this);
     rebuild_ir();

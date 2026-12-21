@@ -11,6 +11,7 @@
 #include "expert_store.h"
 #include "../cuda/byte_interval.h"
 #include "../cuda/epilogue/elementwise_ops.h"
+#include "../cuda/epilogue/loop_ops.h"
 #include "../cuda/epilogue/moe_q8_workspace.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
@@ -1028,6 +1029,49 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
         cuda_ops::moe_skip_zero_routes(ids, probs, rows * K, stream);
 }
 
+void route_moe_pinned(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input,
+                      Tensor& logits, const int32_t* pinned_ids, Tensor& indices, Tensor& weights,
+                      int rows) {
+    const auto stream = ctx.stream();
+    const auto& cfg = layer.cfg;
+    const int E = cfg.num_experts, K = cfg.top_k;
+    if (qwen4_prefill::short_rows(rows)) {
+        constexpr int padded_rows = 16;
+        const int H = cfg.hidden_size;
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto pin = cuda_scratch(ctx, {padded_rows, H});
+        auto plog = cuda_scratch(ctx, {padded_rows, E});
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pin.ptr(), input.ptr(), rows * row_bytes,
+                                            cudaMemcpyDeviceToDevice, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(pin.ptr<float>() + rows * H, 0,
+                                            (padded_rows - rows) * row_bytes, stream));
+        if (layer.router_w.dtype == DType::BF16) {
+            cuda_ops::linear_w_bf16_f32(pin.ptr<float>(), layer.router_w.ptr<uint16_t>(),
+                                        plog.ptr<float>(), padded_rows, E, H, stream);
+        } else {
+            cuda_ops::linear_f32(pin.ptr<float>(), layer.router_w.ptr<float>(),
+                                 plog.ptr<float>(), padded_rows, E, H, stream);
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.ptr(), plog.ptr(), logits.nbytes(),
+                                            cudaMemcpyDeviceToDevice, stream));
+    } else if (layer.router_w.dtype == DType::BF16) {
+        cuda_ops::linear_w_bf16_f32(input.ptr<float>(), layer.router_w.ptr<uint16_t>(),
+                                    logits.ptr<float>(), rows, E, cfg.hidden_size, stream);
+    } else {
+        cuda_ops::linear_f32(input.ptr<float>(), layer.router_w.ptr<float>(),
+                             logits.ptr<float>(), rows, E, cfg.hidden_size, stream);
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(indices.ptr<int32_t>(), pinned_ids,
+                                        static_cast<size_t>(rows) * K * sizeof(int32_t),
+                                        cudaMemcpyDeviceToDevice, stream));
+    cuda_ops::moe_pinned_route_weights_f32(
+        logits.ptr<float>(), indices.ptr<int32_t>(), weights.ptr<float>(),
+        rows, E, K, cfg.norm_topk_prob, cfg.sigmoid_router,
+        layer.router_logit_bias.ptr<float>(), cfg.expert_weights_scale,
+        layer.down_scale.ptr<float>(), stream);
+}
+
 void run_shared_expert(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input,
                        Tensor& output, int rows, bool use_fused, bool accumulate, const Tensor* staging) {
     auto scratch = ctx.scratch_arena().scoped_rewind();
@@ -1147,6 +1191,7 @@ bool launch_shared_expert_async(CudaContext& ctx, const CudaSparseMoELayer& laye
 
 using moe_detail::launch_shared_expert_async;
 using moe_detail::route_moe;
+using moe_detail::route_moe_pinned;
 using moe_detail::run_shared_expert;
 
 bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& activations, const Tensor& staging,
@@ -1229,7 +1274,8 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
 void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observed,
-                                             bool device_routing, float coreset_top_p, CudaMoePrefillTile* tile) const {
+                                             bool device_routing, float coreset_top_p, CudaMoePrefillTile* tile,
+                                             const MoeRoutePin* route_pin) const {
     using Clock = std::chrono::steady_clock;
     static const bool pprof = []() {
         const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
@@ -1378,16 +1424,37 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         topk_w = cuda_scratch(ctx, {M, K});
     }
     const int source_rows = tile && tile->source_rows > 0 ? tile->source_rows : M;
-    if (source_rows < M) {
-        for (int offset = 0; offset < M; offset += source_rows) {
-            auto out = logits.slice_dim0(offset, source_rows);
-            auto ids = topk_idx.slice_dim0(offset, source_rows);
-            auto weights = topk_w.slice_dim0(offset, source_rows);
-            route_moe(ctx, *this, router_input.slice_dim0(offset, source_rows), out, ids, weights,
-                      source_rows, coreset_top_p);
+    const bool use_pin = route_pin != nullptr && route_pin->ids != nullptr;
+    if (use_pin && !route_pin->write) {
+        if (source_rows < M) {
+            for (int offset = 0; offset < M; offset += source_rows) {
+                const int chunk = std::min(source_rows, M - offset);
+                auto out = logits.slice_dim0(offset, chunk);
+                auto ids = topk_idx.slice_dim0(offset, chunk);
+                auto weights = topk_w.slice_dim0(offset, chunk);
+                route_moe_pinned(ctx, *this, router_input.slice_dim0(offset, chunk), out,
+                                 route_pin->ids + static_cast<size_t>(offset) * K, ids, weights, chunk);
+            }
+        } else {
+            route_moe_pinned(ctx, *this, router_input, logits, route_pin->ids, topk_idx, topk_w, M);
         }
     } else {
-        route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
+        if (source_rows < M) {
+            for (int offset = 0; offset < M; offset += source_rows) {
+                auto out = logits.slice_dim0(offset, source_rows);
+                auto ids = topk_idx.slice_dim0(offset, source_rows);
+                auto weights = topk_w.slice_dim0(offset, source_rows);
+                route_moe(ctx, *this, router_input.slice_dim0(offset, source_rows), out, ids, weights,
+                          source_rows, coreset_top_p);
+            }
+        } else {
+            route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
+        }
+        if (use_pin && route_pin->write) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(route_pin->ids, topk_idx.ptr<int32_t>(),
+                                                static_cast<size_t>(M) * K * sizeof(int32_t),
+                                                cudaMemcpyDeviceToDevice, stream));
+        }
     }
     if (!capturing && pool && pool->prefetch)
         pool->prefetch->record_sample(pool->layers[pool_layer_index].model_moe_index,

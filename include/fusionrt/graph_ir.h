@@ -27,6 +27,7 @@ enum class OpKind : uint8_t {
     GDN_PREVIEW_BLOCK = 16,
     FUSED_RMSNORM_RESIDUAL = 17,
     GEMMA_PLE_PROJECT = 18,
+    LOOP_AFFINE_BLEND = 19,
 };
 
 inline const char* op_kind_name(OpKind op) {
@@ -49,6 +50,7 @@ inline const char* op_kind_name(OpKind op) {
         case OpKind::GEGLU_Q8_LINEAR:          return "GEGLU_Q8_LINEAR";
         case OpKind::MOE_FFN_BLOCK:            return "MOE_FFN_BLOCK";
         case OpKind::GEMMA_PLE_PROJECT:        return "GEMMA_PLE_PROJECT";
+        case OpKind::LOOP_AFFINE_BLEND:        return "LOOP_AFFINE_BLEND";
     }
     return "UNKNOWN";
 }
@@ -115,6 +117,13 @@ struct IRNode {
     const Tensor* secondary_weight = nullptr;
     int secondary_out = -1;
     std::string tag{};
+
+    // Optional Loop Transformer metadata (virtual state slot, route pinning, affine blend).
+    int state_slot = -1;
+    int route_pin_slot = -1;
+    bool route_pin_write = false;
+    float blend_lambda = 1.0f;
+    float blend_eps = 1e-6f;
 };
 
 struct FusionPassStats {

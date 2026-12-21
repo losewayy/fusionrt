@@ -16,6 +16,7 @@
 #include "../core/moe_route_trace.h"
 #include "../core/ngram_table.h"
 #include "../cuda/epilogue/gated_residual.h"
+#include "../cuda/epilogue/loop_ops.h"
 #include "../cuda/sequence/flash_attention.h"
 #include "../cuda/sequence/gdn_output.h"
 #include "../cuda/sequence/qsa_attention.h"
@@ -703,8 +704,11 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             }
         }
     });
+    CudaQsaIndexerState* qs_ptr = has_indexer
+        ? (indexer_state ? indexer_state : &q4_state.qsa[static_cast<size_t>(q4l.qsa_index)])
+        : nullptr;
     if (has_indexer) {
-        auto& qs = indexer_state ? *indexer_state : q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
+        auto& qs = *qs_ptr;
         if (qsa_graph && M == 1 && qs.pooled_k.data && qs.raw_tail_k.data) {
             cuda_ops::qsa_append_and_pool_m1_f32(
                 k_idx_raw.ptr<float>(), qs.pooled_k.ptr<float>(), qs.raw_tail_k.ptr<float>(),
@@ -781,7 +785,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             const int total_blocks = qsa_graph && qsa_cap > 0 ? qsa_cap : ((start_pos + M) / block_tokens);
             const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
             qsa_indexer_topk_tiled(
-                ctx, q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
+                ctx, q_idx.ptr<float>(), qs_ptr->pooled_k.ptr<float>(),
                 topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
                 q4.qsa_top_k, idx_scale, /*relu_scores=*/true, qsa_graph ? pos_dev : nullptr);
         });
@@ -1030,6 +1034,16 @@ void execute_qwen4exp_trunk_cuda(
             cfg.dense.mrope_sections[0], cfg.dense.mrope_sections[1], cfg.dense.mrope_sections[2]};
     }
 
+    const auto& loop_plan = weights.loop_plan();
+    const bool loop_enabled = loop_plan.enabled();
+    if (loop_enabled && (q4_replay || gdn_replay)) {
+        throw std::logic_error("Qwen4Exp replay verification is not supported when loop_plan is enabled");
+    }
+    if (loop_enabled) {
+        group = nullptr;
+        suffix = nullptr;
+    }
+
     // 1. Lookup PLE n-gram embeddings on CPU/SSD pager and upload [M, ple_in_dim]
     auto& dp = decode_step_prof();
     const bool step_prof = dp.active && M == 1;
@@ -1039,7 +1053,7 @@ void execute_qwen4exp_trunk_cuda(
     // DFlash receives device positions only for reusable verification widths.
     // Avoid capturing one-off tail graphs on memory-constrained devices.
     const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M >= 1 && M <= 8);
-    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions &&
+    const bool can_graph = !loop_enabled && !group && use_graph && !weights.streams_weights() && !mrope_positions &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
 
@@ -1165,7 +1179,7 @@ void execute_qwen4exp_trunk_cuda(
         (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
     const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
     const bool alias_nextn = nextn_out != nullptr && !verify;
-    const bool use_bf16_res = bf16_res_hc && alias_nextn && !verify && !layer_trace &&
+    const bool use_bf16_res = !loop_enabled && bf16_res_hc && alias_nextn && !verify && !layer_trace &&
         !all_logits && !group && !use_graph && M >= 1024;
     auto res_hc = alias_nextn
         ? Tensor::make_contiguous({M, hc_dim}, use_bf16_res ? DType::BF16 : DType::F32, Backend::CUDA, nextn_out)
@@ -1181,7 +1195,33 @@ void execute_qwen4exp_trunk_cuda(
     const auto& moe_layers = weights.moe_layers();
     const int route_pos = ctx.moe_route_trace && ctx.moe_route_trace->enabled_for(&moe_layers) ? start_pos : -1;
 
-    const bool async_moe_ready = !group && (M >= 1 && M <= cuda_ops::kMoeAsyncMaxM && !layer_trace && !ctx.moe_route_trace) && [&]() {
+    Tensor h_ref_buf;
+    std::vector<Tensor> route_pin_bufs;
+    if (loop_enabled) {
+        if (loop_plan.spec.lambda != 1.0f) {
+            h_ref_buf = cuda_scratch(ctx, {M, hc_dim});
+        }
+        if (loop_plan.num_route_pin_slots > 0) {
+            std::vector<int> slot_topk(static_cast<size_t>(loop_plan.num_route_pin_slots), 0);
+            for (const auto& st : loop_plan.steps) {
+                if (st.route_pin_slot >= 0 && st.route_pin_write) {
+                    const auto& st_q4l = q4w.layers[static_cast<size_t>(st.physical_layer)];
+                    slot_topk[static_cast<size_t>(st.route_pin_slot)] =
+                        moe_layers[static_cast<size_t>(st_q4l.moe_index)].cfg.top_k;
+                }
+            }
+            route_pin_bufs.resize(static_cast<size_t>(loop_plan.num_route_pin_slots));
+            for (int s = 0; s < loop_plan.num_route_pin_slots; ++s) {
+                const int k = slot_topk[static_cast<size_t>(s)];
+                if (k <= 0) {
+                    throw std::logic_error("Loop route pin slot has invalid top_k");
+                }
+                route_pin_bufs[static_cast<size_t>(s)] = cuda_scratch(ctx, {M, k}, DType::I32);
+            }
+        }
+    }
+
+    const bool async_moe_ready = !loop_enabled && !group && (M >= 1 && M <= cuda_ops::kMoeAsyncMaxM && !layer_trace && !ctx.moe_route_trace) && [&]() {
         if (!ctx.cpu_moe_q8()) return false;
         for (const auto& ml : moe_layers) {
             if (ml.cfg.gpu_resident_experts >= ml.cfg.num_experts) continue;
@@ -1570,7 +1610,7 @@ void execute_qwen4exp_trunk_cuda(
     CudaWeightStaging::Pass pass(&staging, stream);
     // Let the next attention norm consume the MoE output while reading the
     // residual. PLE, trace and final outputs require the update immediately.
-    const bool fuse_residual = tiled_moe && M >= 1024 && !defer_post_moe && !verify &&
+    const bool fuse_residual = !loop_enabled && tiled_moe && M >= 1024 && !defer_post_moe && !verify &&
         !q4_replay && !gdn_replay && !layer_trace && !ctx.moe_route_trace && !weights.streams_weights() &&
         !group && use_fused && hc == 4 && H == 2048 && hc_lr == 256 && ctx.info().sm_major >= 8;
 #if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
@@ -1588,7 +1628,7 @@ void execute_qwen4exp_trunk_cuda(
     // advances only KV, the indexer and draft taps. Use the same proof
     // for the scheduler and the compute path.
     CudaSharedExpertPrefill* state_only_tail = nullptr;
-    if (cfg.num_layers > 0 && tiled_moe && alias_nextn && !group && !compute_logits &&
+    if (!loop_enabled && cfg.num_layers > 0 && tiled_moe && alias_nextn && !group && !compute_logits &&
         !all_logits && !verify && !layer_trace && !use_graph && !q4_replay && !gdn_replay &&
         !ctx.moe_route_trace && !mrope_positions && !rope_offset && !step_prof) {
         const auto& last = q4w.layers[static_cast<size_t>(cfg.num_layers - 1)];
@@ -1602,14 +1642,57 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
     bool pending_residual = false;
-    for (int il = 0; il < cfg.num_layers; ++il) {
+    const size_t step_count = loop_enabled ? loop_plan.steps.size() : static_cast<size_t>(cfg.num_layers);
+    for (size_t step_idx = 0; step_idx < step_count; ++step_idx) {
+        const LoopStep* step = loop_enabled ? &loop_plan.steps[step_idx] : nullptr;
+        const int il = step ? step->physical_layer : static_cast<int>(step_idx);
+        const bool updates_temporal = step ? step->updates_temporal : true;
         if (staging.streams_layer(il)) {
             pass.enter(il);
-            if (il + 1 < cfg.num_layers) pass.prefetch(il + 1);
+            if (step_idx + 1 < step_count) {
+                const int next_il = loop_enabled ? loop_plan.steps[step_idx + 1].physical_layer : static_cast<int>(step_idx + 1);
+                if (next_il != il) pass.prefetch(next_il);
+            }
         }
         const auto t_layer0 = pp.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const double h0 = pp.hc_ms, g0 = pp.gdn_ms, q0 = pp.qsa_ms, m0 = pp.moe_ms, p0 = pp.ple_proj_ms;
         const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+        const size_t gdn_slot = (q4l.kind == 1)
+            ? (step ? static_cast<size_t>(step->gdn_slot) : static_cast<size_t>(q4l.sub_index))
+            : 0;
+        const size_t kv_slot = (q4l.kind != 1)
+            ? (step ? static_cast<size_t>(step->kv_slot) : static_cast<size_t>(q4l.sub_index))
+            : 0;
+        CudaQsaIndexerState* virtual_qsa_state = nullptr;
+        if (step && q4l.kind != 1) {
+            if (step->kv_slot < 0 || static_cast<size_t>(step->kv_slot) >= kv_states.size()) {
+                throw std::logic_error("Loop step kv_slot out of range");
+            }
+            if (q4l.qsa_index >= 0) {
+                if (step->qsa_slot < 0 || static_cast<size_t>(step->qsa_slot) >= q4_state.qsa.size()) {
+                    throw std::logic_error("Loop step qsa_slot out of range");
+                }
+                virtual_qsa_state = &q4_state.qsa[static_cast<size_t>(step->qsa_slot)];
+            }
+        }
+        if (step && q4l.kind == 1) {
+            if (step->gdn_slot < 0 || static_cast<size_t>(step->gdn_slot) >= gdn_states.size()) {
+                throw std::logic_error("Loop step gdn_slot out of range");
+            }
+        }
+        MoeRoutePin route_pin{};
+        const MoeRoutePin* route_pin_ptr = nullptr;
+        if (step && step->route_pin_slot >= 0) {
+            route_pin.ids = route_pin_bufs[static_cast<size_t>(step->route_pin_slot)].ptr<int32_t>();
+            route_pin.write = step->route_pin_write;
+            route_pin_ptr = &route_pin;
+        }
+        if (step && step->is_loop_block_start && step->pass_idx >= 1 && loop_plan.spec.lambda != 1.0f) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                h_ref_buf.ptr(), res_hc.ptr(),
+                static_cast<size_t>(M) * hc_dim * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream));
+        }
         if (defer_post_moe) {
             auto* le = step_prof ? &dp.layer(il) : nullptr;
             if (q4l.kind == 1) {
@@ -1752,10 +1835,10 @@ void execute_qwen4exp_trunk_cuda(
                 g.head_k_dim == 128 && g.head_v_dim == 128 && layer.o_proj.dtype == DType::Q4_A &&
                 !layer.o_proj.hadamard_block)
                 panel = prepare_prompt_panel(ctx, layer.projection_packs[0], q4l.has_ple,
-                                             gdn_states[q4l.sub_index].recurrence.dtype == DType::BF16);
+                                             gdn_states[gdn_slot].recurrence.dtype == DType::BF16);
         }
 #endif
-        auto* state_only = il + 1 == cfg.num_layers ? state_only_tail : nullptr;
+        auto* state_only = (!loop_enabled && step_idx + 1 == step_count) ? state_only_tail : nullptr;
         const void* hc_attn_down_panel = nullptr;
         const void* hc_ffn_down_panel = nullptr;
 #if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
@@ -1788,10 +1871,10 @@ void execute_qwen4exp_trunk_cuda(
         // Hoist packed QSA K4V4/NVFP4 cells once per QSA layer sweep so sub-tiles only
         // incrementally pack newly appended KV cells instead of repacking [0..pos+m) on every tile.
         QsaHoistedCells hoisted_cells{};
-        if (q4l.kind != 1 && !state_only && !verify && !qwen4_prefill::active &&
+        if (!loop_enabled && q4l.kind != 1 && !state_only && !verify && !qwen4_prefill::active &&
             !q4_replay && !pos_dev && M > sub_cap && sub_cap >= 64) {
             const auto& dl = dense_layers[q4l.sub_index];
-            const auto& kv_st = kv_states[q4l.sub_index];
+            const auto& kv_st = kv_states[kv_slot];
             const int bt = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
             const bool sparse_any = q4l.qsa_index >= 0 && q4l.indexer_k_proj.data != nullptr &&
                 bt > 0 && q4.qsa_top_k >= 8 && q4.qsa_top_k <= 512 && (q4.qsa_top_k % 8 == 0) &&
@@ -1831,11 +1914,11 @@ void execute_qwen4exp_trunk_cuda(
             };
             float* sub_mixed = mixed.ptr<float>() + static_cast<size_t>(sub) * H;
             float* sub_inject = inject.ptr<float>() + static_cast<size_t>(sub) * hc;
-            const Tensor sub_ple = (q4l.has_ple && ple_emb.data)
+            const Tensor sub_ple = (updates_temporal && q4l.has_ple && ple_emb.data)
                 ? (sub_cap < M ? ple_emb.slice_dim0(sub, sm) : ple_emb)
                 : Tensor{};
 
-            if (q4l.has_ple && sub_ple.data) {
+            if (updates_temporal && q4l.has_ple && sub_ple.data) {
                 pp_run(pp.ple_proj_ms, [&]() {
                     run_qwen4_ple(ctx, q4l, q4, q4_state, sub_ple, sub_res_hc_at(0),
                                   sm, hc, H, eps, use_fused, verify, q4_replay, use_bf16_res);
@@ -1856,7 +1939,7 @@ void execute_qwen4exp_trunk_cuda(
             record_draft_tap(il, sub_mixed, sub, sm);
             if (q4l.kind == 1) {
                 pp_run(pp.gdn_ms, [&]() {
-                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[gdn_slot], q4l.sub_index,
                                   sub_mixed, block_out.ptr<float>(), sm, use_fused, verify, gdn_replay,
                                   wide_gdn ? sub_cap : 0, panel);
                 });
@@ -1870,11 +1953,11 @@ void execute_qwen4exp_trunk_cuda(
                 }
                 pp_run(pp.qsa_ms, [&]() {
                     for (int r = 0; r < sm; r += sub_cap) {
-                        run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                        run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[kv_slot], q4_state,
                                       sub_mixed + r * H, state_only ? nullptr : block_out.ptr<float>() + r * H, std::min(sub_cap, sm - r),
                                       start_pos + sub + r, use_fused, verify, q4_replay, nullptr, nullptr, 0,
                                       mrope_positions ? mrope_positions + 4 * (sub + r) : nullptr, rope_offset,
-                                      nullptr, hoisted_cells.keys ? &hoisted_cells : nullptr);
+                                      virtual_qsa_state, hoisted_cells.keys ? &hoisted_cells : nullptr);
                     }
                 });
                 if (le) {
@@ -1918,11 +2001,12 @@ void execute_qwen4exp_trunk_cuda(
             }
             if (!tiled_moe) {
                 Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
-                moe.forward_prefill_cuda(ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
+                moe.forward_prefill_cuda(ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true,
+                                         nullptr, false, 0.0f, nullptr, route_pin_ptr);
                 return;
             }
             // Attention no longer uses block_out; both paths use the same stream.
-            if (!state_only && !suffix && moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos))
+            if (!state_only && !suffix && !route_pin_ptr && moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos))
                 return;
             CudaMoePrefillTile tile;
             if (state_only) {
@@ -1941,9 +2025,14 @@ void execute_qwen4exp_trunk_cuda(
                     tile.source_rows = rows > sub_cap ? sub_cap : 0;
                     auto activations = mixed.slice_dim0(row, rows);
                     tile.last = !suffix && row + rows == M;
+                    MoeRoutePin tile_pin{};
+                    if (route_pin_ptr) {
+                        tile_pin.ids = route_pin_ptr->ids + static_cast<size_t>(row) * static_cast<size_t>(moe.cfg.top_k);
+                        tile_pin.write = route_pin_ptr->write;
+                    }
                     moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
                                              route_pos < 0 ? route_pos : route_pos + row, true,
-                                             nullptr, false, 0.0f, &tile);
+                                             nullptr, false, 0.0f, &tile, route_pin_ptr ? &tile_pin : nullptr);
                     row += rows;
                 }
             }
@@ -1984,7 +2073,7 @@ void execute_qwen4exp_trunk_cuda(
                 cuda_ops::hc_post_inject_f32(res, x, inj, n, hc, H, stream);
             }
         });
-        pending_residual = fuse_residual && il + 1 < cfg.num_layers &&
+        pending_residual = fuse_residual && step_idx + 1 < step_count &&
             !q4w.layers[static_cast<size_t>(il + 1)].has_ple;
         if (!pending_residual && !state_only) pp_run(pp.hc_ms, [&]() {
             if (use_bf16_res) {
@@ -1993,6 +2082,11 @@ void execute_qwen4exp_trunk_cuda(
                 cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
             }
         });
+        if (step && step->is_loop_block_end && step->pass_idx >= 1 && step->blend_lambda != 1.0f) {
+            cuda_ops::affine_blend_rmsmatch_f32(
+                h_ref_buf.ptr<float>(), res_hc.ptr<float>(), res_hc.ptr<float>(),
+                M, hc_dim, step->blend_lambda, eps, stream);
+        }
 
         if (layer_trace) {
             if (layer_trace->outputs.size() <= static_cast<size_t>(il)) layer_trace->outputs.resize(static_cast<size_t>(il) + 1);
@@ -2003,7 +2097,7 @@ void execute_qwen4exp_trunk_cuda(
                 static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         }
 
-        if (progress) progress->layer(stream, M, il + 1, cfg.num_layers);
+        if (progress) progress->layer(stream, M, static_cast<int>(step_idx) + 1, static_cast<int>(step_count));
         if (pp.on && M >= 3968) {
             const double lw = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_layer0).count();
             if (lw > 75.0 || il == 0 || il == cfg.num_layers - 1) {

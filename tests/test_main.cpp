@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
         test_safetensors_moe_attention();
         test_nvfp4_safetensors_loader();
         test_block_diffusion_cpu();
+        test_loop_transformer();
         test_frontier_gguf();
         test_q2_k_format();
         test_universal_weight_codecs();

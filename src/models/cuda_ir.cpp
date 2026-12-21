@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "fusionrt/cuda_ext_kernels.h"
 #include "../cuda/epilogue/elementwise_ops.h"
+#include "../cuda/epilogue/loop_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../cuda/sequence/flash_attention.h"
 #include "../cuda/sequence/gdn_output.h"
@@ -137,6 +138,7 @@ void execute_ir_graph_cuda(
                     (segment->first == 0 ? segment->input_value != g.input_value :
                      !ws.can_split(segment->first, segment->input_value))))
         throw std::invalid_argument("Invalid CUDA IR segment");
+    ws.ensure_loop_route_pins(moe_layers, M);
     auto& scratch = ctx.scratch_arena();
     auto restore = scratch.scoped_rewind();
     int H = g.hidden_size;
@@ -513,13 +515,14 @@ void execute_ir_graph_cuda(
                 if (decode_batch)
                     throw std::invalid_argument("Batched multi-slot decode is unsupported for MLA layers");
                 const auto index = static_cast<size_t>(node.layer_index);
-                if (index >= dense_layers.size() || index >= kv_states.size())
+                const auto kv_idx = node.state_slot >= 0 ? static_cast<size_t>(node.state_slot) : index;
+                if (index >= dense_layers.size() || kv_idx >= kv_states.size())
                     throw std::invalid_argument("Invalid CUDA MLA layer index");
                 const auto& layer = dense_layers[index];
                 const auto& d = layer.cfg;
                 const int heads = d.num_attention_heads;
                 const auto& mla = d.mla;
-                const auto& state = kv_states[index];
+                const auto& state = kv_states[kv_idx];
                 if (heads != node.attention.query_heads || d.head_dim != node.attention.head_dim ||
                     mla.latent_rank <= 0 || g.values[node.inputs[1]].cols != mla.latent_width() ||
                     int64_t{heads} * mla.value_dim != node.output_cols || !state.pages || !state.latent ||
@@ -533,8 +536,8 @@ void execute_ir_graph_cuda(
                     const int topk = layer.dsa.topk;
                     int32_t* topk_ptr = nullptr;
                     if (layer.dsa.active()) {
-                        if (node.inputs.size() < 5 || !ws.dsa_keys || index >= ws.dsa_keys->size() ||
-                            !(*ws.dsa_keys)[index].data)
+                        if (node.inputs.size() < 5 || !ws.dsa_keys || kv_idx >= ws.dsa_keys->size() ||
+                            !(*ws.dsa_keys)[kv_idx].data)
                             throw std::invalid_argument("Invalid CUDA DSA indexer inputs or key cache");
                         const int score_stride = pos_dev ? d.max_seq_len : (start_pos + rows);
                         Tensor local_topk;
@@ -572,7 +575,7 @@ void execute_ir_graph_cuda(
                                 layer.dsa.k_norm_b.data ? layer.dsa.k_norm_b.ptr<float>() : nullptr,
                                 bufs[node.inputs[4]].ptr<float>() + static_cast<int64_t>(r0) * w_stride_dsa,
                                 layer.rope_factors.ptr<float>(),
-                                q_rot.ptr<float>(), (*ws.dsa_keys)[index].ptr<float>(),
+                                q_rot.ptr<float>(), (*ws.dsa_keys)[kv_idx].ptr<float>(),
                                 score_buf.ptr<float>(), topk_ptr + static_cast<int64_t>(r0) * topk,
                                 chunk, layer.dsa.n_heads, layer.dsa.head_dim, layer.dsa.rope_dims, topk,
                                 score_stride, start_pos + r0, pos_dev, node.norm_eps, mla.rope_amplitude,
@@ -588,7 +591,7 @@ void execute_ir_graph_cuda(
                         bufs[node.inputs[0]].ptr<float>(), bufs[node.inputs[1]].ptr<float>(),
                         layer.mla_kv_a_norm.ptr<float>(), layer.mla_k_b, layer.mla_v_b, layer.rope_factors.ptr<float>(),
                         topk_ptr, topk,
-                        query.ptr<float>(), latent.ptr<float>(), output.template ptr<float>(), kv_states[node.layer_index],
+                        query.ptr<float>(), latent.ptr<float>(), output.template ptr<float>(), kv_states[kv_idx],
                         rows, heads, d.head_dim, start_pos, pos_dev, d.rms_norm_eps, mla.attention_scale,
                         mla.rope_amplitude, ctx.stream());
                     scratch.reset(mark);
@@ -606,7 +609,7 @@ void execute_ir_graph_cuda(
                 auto* partial = bytes ? static_cast<float*>(scratch.alloc(bytes)) : nullptr;
                 cuda_ops::mla_attention_splitk_f32(bufs[node.inputs[0]].ptr<float>(), bufs[node.inputs[1]].ptr<float>(),
                     layer.mla_kv_a_norm.ptr<float>(), layer.mla_k_b, layer.mla_v_b, layer.rope_factors.ptr<float>(),
-                    query.ptr<float>(), latent.ptr<float>(), output.template ptr<float>(), kv_states[node.layer_index],
+                    query.ptr<float>(), latent.ptr<float>(), output.template ptr<float>(), kv_states[kv_idx],
                     rows, heads, d.head_dim, start_pos, pos_dev, d.rms_norm_eps, mla.attention_scale,
                     mla.rope_amplitude, splits, partial, ctx.stream());
                 scratch.reset(mark);
@@ -620,7 +623,9 @@ void execute_ir_graph_cuda(
                     const auto& L = dense_layers[index];
                     const auto& cfg = node.attention;
                     const bool shared = L.kv_source_layer >= 0;
-                    const auto cache = shared ? static_cast<size_t>(L.kv_source_layer) : index;
+                    const auto cache = node.state_slot >= 0
+                        ? static_cast<size_t>(node.state_slot)
+                        : (shared ? static_cast<size_t>(L.kv_source_layer) : index);
                     if (cache >= kv_states.size() || shared != (node.inputs.size() == 1))
                         throw std::invalid_argument("Invalid CUDA GQA inputs or KV state");
                     const auto& state = kv_states[cache];
@@ -843,7 +848,8 @@ void execute_ir_graph_cuda(
             case OpKind::GDN_PREVIEW_BLOCK: {
                 const auto index = static_cast<size_t>(node.layer_index);
                 const auto& L = gdn_layers.at(index);
-                const auto& state = gdn_states.at(index);
+                const auto gdn_idx = node.state_slot >= 0 ? static_cast<size_t>(node.state_slot) : index;
+                const auto& state = gdn_states.at(gdn_idx);
                 const auto& cfg = node.recurrent;
                 const int nk = cfg.key_heads, nv = cfg.value_heads, dk = cfg.key_dim, dv = cfg.value_dim;
                 const Tensor conv = cuda_scratch(ctx, {rows, 2 * nk * dk + nv * dv});
@@ -861,12 +867,13 @@ void execute_ir_graph_cuda(
             case OpKind::GDN_RECURRENT_BLOCK: {
                 auto run_gdn = [&]() {
                     const auto index = static_cast<size_t>(node.layer_index);
-                    if (index >= gdn_layers.size() || index >= gdn_states.size() ||
-                        (replay && index >= replay->layer_count()))
+                    const auto gdn_idx = node.state_slot >= 0 ? static_cast<size_t>(node.state_slot) : index;
+                    if (index >= gdn_layers.size() || gdn_idx >= gdn_states.size() ||
+                        (replay && gdn_idx >= replay->layer_count()))
                         throw std::invalid_argument("Invalid CUDA recurrent layer index");
                     const auto& L = gdn_layers[index];
                     const auto& cfg = node.recurrent;
-                    const auto& state = gdn_states[index];
+                    const auto& state = gdn_states[gdn_idx];
                     const int nk = cfg.key_heads, nv = cfg.value_heads, dk = cfg.key_dim, dv = cfg.value_dim;
                     const int conv_dim = 2 * nk * dk + nv * dv;
                     const int v_dim = nv * dv;
@@ -906,7 +913,7 @@ void execute_ir_graph_cuda(
                         const std::array<int, 4> strides{g.values[node.inputs[0]].cols, g.values[node.inputs[1]].cols,
                             g.values[node.inputs[2]].cols, g.values[node.inputs[3]].cols};
                         // Read-only verify: S0 stays intact; the accepted prefix is folded later.
-                        replay->record(ctx, index, L, state, rows, {qkv_p, z_p, a_p, b_p}, strides,
+                        replay->record(ctx, gdn_idx, L, state, rows, {qkv_p, z_p, a_p, b_p}, strides,
                                        gdn_out.ptr<float>(), node.norm_eps);
                     } else if (rows == 1) {
                         if (use_fused) {
@@ -1096,9 +1103,33 @@ void execute_ir_graph_cuda(
                 const auto& L = moe_layers[static_cast<size_t>(node.layer_index)];
                 const bool trace_routes = ctx.moe_route_trace && ctx.moe_route_trace->enabled_for(&moe_layers);
                 const int index = trace_routes || (rows == 1 && !(segment && segment->boundary)) ? node.layer_index : -1;
+                MoeRoutePin route_pin;
+                const MoeRoutePin* route_pin_ptr = nullptr;
+                if (node.route_pin_slot >= 0) {
+                    const size_t pin_slot = static_cast<size_t>(node.route_pin_slot);
+                    if (pin_slot >= ws.loop_route_pins.size() || !ws.loop_route_pins[pin_slot].data ||
+                        ws.loop_route_pins[pin_slot].shape[0] < rows ||
+                        ws.loop_route_pins[pin_slot].shape[1] < L.cfg.top_k) {
+                        throw std::runtime_error("Loop route pin buffer missing or undersized");
+                    }
+                    route_pin.ids = ws.loop_route_pins[pin_slot].ptr<int32_t>();
+                    route_pin.write = node.route_pin_write;
+                    route_pin_ptr = &route_pin;
+                }
                 L.forward_prefill_cuda(ctx, x_v, rows, use_fused, index, trace_routes ? start_pos : -1,
                     !verify, observed ? &observed->moe : nullptr, segment && segment->device_moe_routing,
-                    g.moe_coreset_top_p, segment ? segment->moe_tile : nullptr);
+                    g.moe_coreset_top_p, segment ? segment->moe_tile : nullptr, route_pin_ptr);
+                break;
+            }
+            case OpKind::LOOP_AFFINE_BLEND: {
+                if (node.inputs.size() != 2 || !valid_id(node.inputs[0]) || !valid_id(node.inputs[1]))
+                    throw std::invalid_argument("Invalid LOOP_AFFINE_BLEND inputs");
+                Tensor& out_t = get_out_buf(node.out, node.output_cols, rows);
+                cuda_ops::affine_blend_rmsmatch_f32(
+                    bufs[node.inputs[0]].ptr<float>(),
+                    bufs[node.inputs[1]].ptr<float>(),
+                    out_t.ptr<float>(),
+                    rows, node.output_cols, node.blend_lambda, node.blend_eps, ctx.stream());
                 break;
             }
         }

@@ -1,4 +1,5 @@
 #include "cuda_placement.h"
+#include "loop_plan.h"
 #include "cuda_weight_layout.h"
 #include "cuda_expert_cache.h"
 #include "../cuda/vmm_elastic_kv.h"
@@ -64,6 +65,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const size_t max_pages = 1 + (d.max_seq_len - 1) / kKvPageTokens;
     std::vector<std::pair<int, int>> kv_layer_geom;
     std::vector<MoeLayerCost> costs(raw.layers.size());
+    const LoopSpec loop_spec = LoopSpec::parse(raw.cfg.loop_spec);
+    std::vector<LoopLayerDesc> loop_descs;
+    std::vector<size_t> dense_to_raw, gdn_to_raw, qsa_to_raw;
+    if (loop_spec.active()) loop_descs.reserve(raw.layers.size());
     int expert_layers = 0;
     for (size_t i = 0; i < raw.layers.size(); ++i) {
         const auto& layer = raw.layers[i];
@@ -127,6 +132,27 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                 }
             }
         }
+        if (loop_spec.active()) {
+            LoopLayerDesc ld;
+            if (layer.kind == 0) {
+                ld.has_kv = true;
+                ld.dense_index = dense_to_raw.size();
+                dense_to_raw.push_back(i);
+                ld.kv_source_layer = layer.kv_source_layer;
+                ld.has_shared_kv = layer.kv_source_layer >= 0;
+            } else if (layer.kind == 1) {
+                ld.has_gdn = true;
+                ld.gdn_index = gdn_to_raw.size();
+                gdn_to_raw.push_back(i);
+            }
+            if (raw.cfg.qwen4exp.enabled() && layer.kind == 0 && !layer.qwen4.indexer.q_proj.bytes().empty()) {
+                ld.has_qsa = true;
+                ld.qsa_index = qsa_to_raw.size();
+                qsa_to_raw.push_back(i);
+            }
+            ld.has_moe = !layer.router_w.bytes().empty();
+            loop_descs.push_back(ld);
+        }
         if (layer.router_w.bytes().empty()) continue;
         auto& c = costs[i];
         c.experts = static_cast<int>(layer.router_w.desc.shape[0]);
@@ -140,6 +166,46 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                                      layer.experts_down.bytes().size() / c.experts};
         }
         ++expert_layers;
+    }
+    if (loop_spec.active()) {
+        const LoopPlan loop_plan = LoopPlan::build(loop_spec, loop_descs);
+        const size_t base_kv = kv_layer_geom.size();
+        const size_t base_gdn = gdn_to_raw.size();
+        const size_t base_qsa = qsa_to_raw.size();
+        for (size_t s = base_kv; s < loop_plan.kv_slot_to_dense.size(); ++s) {
+            const auto& layer = raw.layers[dense_to_raw[loop_plan.kv_slot_to_dense[s]]];
+            const int heads = layer.kv_heads > 0 ? layer.kv_heads : d.num_key_value_heads;
+            const int dim = mla ? d.mla.latent_width() : layer.head_dim > 0 ? layer.head_dim : d.head_dim;
+            kv_layer_geom.emplace_back(heads, dim);
+            kv_page_bytes += fit_offload::kv_page_bytes(dtype, kKvPageTokens, heads, dim, mla);
+            session_bytes += align(max_pages * sizeof(uint8_t*));
+            if (layer.dsa.head_dim > 0 && !layer.dsa.shared && !layer.dsa.wq_b.bytes().empty()) {
+                session_bytes += align(static_cast<size_t>(d.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+            }
+        }
+        const auto& g = raw.cfg.gdn;
+        for (size_t s = base_gdn; s < loop_plan.gdn_slot_to_gdn.size(); ++s) {
+            const auto& layer = raw.layers[gdn_to_raw[loop_plan.gdn_slot_to_gdn[s]]];
+            const auto bytes = align(layer.conv_w.desc.shape[0] * 3 * sizeof(float)) +
+                align(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
+                      dtype_type_size(settings.gdn_state_dtype));
+            session_bytes += bytes;
+            recurrent_bytes += bytes;
+        }
+        if (raw.cfg.qwen4exp.enabled() && raw.cfg.qwen4exp.qsa_block_tokens > 0) {
+            const auto& q4 = raw.cfg.qwen4exp;
+            const size_t max_pools = static_cast<size_t>((d.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
+            const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
+            const size_t full_pool_bytes = align(max_pools * idx_dim * sizeof(float));
+            const bool elastic_pooled = full_pool_bytes > (size_t{2} << 20) &&
+                VmmElasticKv::is_supported(ctx.info().device_id);
+            const size_t per_qsa_bytes = (elastic_pooled ? (size_t{2} << 20) : full_pool_bytes) +
+                align(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float)) +
+                align(4 * sizeof(int32_t));
+            for (size_t s = base_qsa; s < loop_plan.qsa_slot_to_qsa.size(); ++s) {
+                session_bytes += per_qsa_bytes;
+            }
+        }
     }
     const size_t trunk_cost_count = std::min<size_t>(costs.size(), static_cast<size_t>(raw.cfg.num_layers));
     int experts_per_layer = 0;

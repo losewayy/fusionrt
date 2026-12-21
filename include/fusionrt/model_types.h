@@ -120,6 +120,11 @@ struct MoEConfig {
     bool mtp_draft_q2 = false;
 };
 
+struct MoeRoutePin {
+    int32_t* ids = nullptr;
+    bool write = false;
+};
+
 // Same-position preview followed by causal replay for each completed block.
 struct BlockDiffusionConfig {
     static constexpr int max_block_size = 64;
@@ -214,6 +219,7 @@ struct HybridModelConfig {
     float embed_scale = 1.0f;
     float final_logit_softcapping = 0.0f;
     float logit_multiplier = 1.0f;
+    std::string loop_spec;
 };
 
 struct PromptContextError : std::invalid_argument {
@@ -526,7 +532,8 @@ struct CudaSparseMoELayer {
     void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                               int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr,
                               bool device_routing = false, float coreset_top_p = 0.0f,
-                              CudaMoePrefillTile* tile = nullptr) const;
+                              CudaMoePrefillTile* tile = nullptr,
+                              const MoeRoutePin* route_pin = nullptr) const;
     bool try_prefill_expert_chunk(CudaContext& ctx, Tensor& activations, const Tensor& staging,
                                   int rows, int row_tile,
                                   bool use_fused, int route_pos) const;

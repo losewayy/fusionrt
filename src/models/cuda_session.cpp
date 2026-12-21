@@ -367,11 +367,23 @@ void CudaSessionManager::set_num_slots(int n) {
 size_t CudaSessionManager::session_storage_bytes() const {
     auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
     size_t table_bytes = 0;
+    const auto& loop_plan = weights_.loop_plan();
+    size_t base_kv = 0;
     for (const auto& layer : weights_.dense_layers()) {
         if (layer.kv_source_layer >= 0) continue;
+        ++base_kv;
         table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
         if (layer.dsa.active()) {
             table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+        }
+    }
+    if (loop_plan.enabled()) {
+        for (size_t s = base_kv; s < loop_plan.kv_slot_to_dense.size(); ++s) {
+            const auto& layer = weights_.dense_layers()[loop_plan.kv_slot_to_dense[s]];
+            table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
+            if (layer.dsa.active()) {
+                table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+            }
         }
     }
     size_t state_bytes = 0;
@@ -381,6 +393,15 @@ size_t CudaSessionManager::session_storage_bytes() const {
                        aligned(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
                                dtype_type_size(gdn_state_dtype_));
     }
+    if (loop_plan.enabled()) {
+        for (size_t s = weights_.gdn_layers().size(); s < loop_plan.gdn_slot_to_gdn.size(); ++s) {
+            const auto& layer = weights_.gdn_layers()[loop_plan.gdn_slot_to_gdn[s]];
+            const auto& g = layer.cfg;
+            state_bytes += aligned(static_cast<size_t>(layer.conv_w.shape[0]) * 3 * sizeof(float)) +
+                           aligned(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
+                                   dtype_type_size(gdn_state_dtype_));
+        }
+    }
     const auto& q4 = weights_.config().qwen4exp;
     size_t qsa_bytes = 0;
     if (q4.enabled()) {
@@ -389,7 +410,9 @@ size_t CudaSessionManager::session_storage_bytes() const {
             const size_t hist = static_cast<size_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
             state_bytes += aligned(hist * static_cast<size_t>(q4.residual_streams) * weights_.config().dense.hidden_size * sizeof(float));
         }
-        const int qsa_n = weights_.qwen4exp().qsa_layer_count;
+        const int qsa_n = loop_plan.enabled()
+            ? static_cast<int>(loop_plan.qsa_slot_to_qsa.size())
+            : weights_.qwen4exp().qsa_layer_count;
         if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
             const size_t max_pools = static_cast<size_t>((weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
             const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
@@ -435,11 +458,23 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
     auto slot = std::make_unique<CudaSession>();
     auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
     size_t table_bytes = 0;
+    const auto& loop_plan = weights_.loop_plan();
+    size_t base_kv = 0;
     for (const auto& layer : weights_.dense_layers()) {
         if (layer.kv_source_layer >= 0) continue;
+        ++base_kv;
         table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
         if (layer.dsa.active()) {
             table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+        }
+    }
+    if (loop_plan.enabled()) {
+        for (size_t s = base_kv; s < loop_plan.kv_slot_to_dense.size(); ++s) {
+            const auto& layer = weights_.dense_layers()[loop_plan.kv_slot_to_dense[s]];
+            table_bytes += aligned((1 + (layer.cfg.max_seq_len - 1) / kKvPageTokens) * sizeof(uint8_t*));
+            if (layer.dsa.active()) {
+                table_bytes += aligned(static_cast<size_t>(layer.cfg.max_seq_len) * layer.dsa.head_dim * sizeof(float));
+            }
         }
     }
     size_t state_bytes = 0;
@@ -449,6 +484,16 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             Tensor::from_shape({layer.conv_w.shape[0], 3}, DType::F32, Backend::CUDA),
             Tensor::from_shape({g.num_v_heads, g.head_k_dim, g.head_v_dim}, gdn_state_dtype_, Backend::CUDA)});
         state_bytes += aligned(slot->gdn.back().convolution.nbytes()) + aligned(slot->gdn.back().recurrence.nbytes());
+    }
+    if (loop_plan.enabled()) {
+        for (size_t s = weights_.gdn_layers().size(); s < loop_plan.gdn_slot_to_gdn.size(); ++s) {
+            const auto& layer = weights_.gdn_layers()[loop_plan.gdn_slot_to_gdn[s]];
+            const auto& g = layer.cfg;
+            slot->gdn.push_back({
+                Tensor::from_shape({layer.conv_w.shape[0], 3}, DType::F32, Backend::CUDA),
+                Tensor::from_shape({g.num_v_heads, g.head_k_dim, g.head_v_dim}, gdn_state_dtype_, Backend::CUDA)});
+            state_bytes += aligned(slot->gdn.back().convolution.nbytes()) + aligned(slot->gdn.back().recurrence.nbytes());
+        }
     }
     const auto& q4 = weights_.config().qwen4exp;
     size_t qsa_bytes = 0;
@@ -464,7 +509,9 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             slot->qwen4exp.ple_conv_state = Tensor::from_shape({ple_hist, ple_hc_dim}, DType::F32, Backend::CUDA);
             state_bytes += aligned(slot->qwen4exp.ple_conv_state.nbytes());
         }
-        const int qsa_n = weights_.qwen4exp().qsa_layer_count;
+        const int qsa_n = loop_plan.enabled()
+            ? static_cast<int>(loop_plan.qsa_slot_to_qsa.size())
+            : weights_.qwen4exp().qsa_layer_count;
         if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
             const int64_t max_pools = (weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens;
             const int64_t idx_dim = q4.indexer_key_length;
@@ -542,6 +589,22 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
                               mla ? d.mla.latent_width() : d.head_dim, mla));
         if (layer.dsa.active()) {
             slot->dsa_keys[li] = slot->storage.alloc_tensor({d.max_seq_len, layer.dsa.head_dim}, DType::F32);
+        }
+    }
+    if (loop_plan.enabled() && loop_plan.kv_slot_to_dense.size() > base_kv) {
+        const size_t extra_kv = loop_plan.kv_slot_to_dense.size() - base_kv;
+        slot->dsa_keys.resize(slot->kv.size() + extra_kv);
+        for (size_t s = base_kv; s < loop_plan.kv_slot_to_dense.size(); ++s) {
+            const auto& layer = weights_.dense_layers()[loop_plan.kv_slot_to_dense[s]];
+            const auto& d = layer.cfg;
+            const bool mla = d.mla.latent_rank > 0;
+            const size_t idx = slot->kv.size();
+            slot->kv.push_back(make_cuda_kv_view(slot->storage, cuda_kv_dtype_, d.max_seq_len,
+                                                 d.num_key_value_heads,
+                                                 mla ? d.mla.latent_width() : d.head_dim, mla));
+            if (layer.dsa.active()) {
+                slot->dsa_keys[idx] = slot->storage.alloc_tensor({d.max_seq_len, layer.dsa.head_dim}, DType::F32);
+            }
         }
     }
     if (state_bytes != 0) {

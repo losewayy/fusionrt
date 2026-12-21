@@ -520,16 +520,17 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     }
     const auto trunk = CudaTrunkPolicy::from(weights_.config());
     const bool layered = trunk.is_layered();
+    const bool loop_enabled = weights_.loop_plan().enabled();
     const int nextn_cols = trunk.draft_seed_columns(H);
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
     ws.dsa_keys = &sessions_.dsa_keys();
-    if (!layered && allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
+    if (!layered && !loop_enabled && allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
         const auto prune = prefill_row_prune(ctx, weights_, ir, capture_mtp_hidden_);
         ws.prefill_tail = prune.tail;
         ws.compact_prefill_last = prune.compact_last;
     }
-    const auto prefix = !layered && replay && replay->enabled && inputs_embeds.empty() && !rope_offset
+    const auto prefix = !layered && !loop_enabled && replay && replay->enabled && inputs_embeds.empty() && !rope_offset
         ? resident_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
@@ -567,12 +568,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const bool shared_text_window = inputs_embeds.empty() && !rope_offset &&
         (!layered || (cpu_passes > 1) || (pcie_bw > cpu_bw)) && count >= minimum &&
         !pools.empty() && std::ranges::all_of(pools, [](const auto& p) { return p && p->readonly_cache; });
-    const bool allow_prefill_windows = (count >= kWindowPrefillRows || image_window || shared_text_window) &&
+    const bool allow_prefill_windows = !loop_enabled &&
+        (count >= kWindowPrefillRows || image_window || shared_text_window) &&
         !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed));
-    const bool ranked_chunks = layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
+    const bool ranked_chunks = !loop_enabled && layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
         !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
         ranked_prompt_ready(weights_);
-    const bool group_prompt = ranked_chunks && !capture_mtp_hidden_ && !pa.enabled &&
+    const bool group_prompt = !loop_enabled && ranked_chunks && !capture_mtp_hidden_ && !pa.enabled &&
         capacity >= 2 * CudaPromptGroup::tile && (!draft || draft->window_size() >= count) &&
         CudaPromptGroup::supported(ctx, weights_);
     PromptReadAhead read_ahead;
@@ -583,7 +585,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     if (ranked_chunks)
         capacity = std::min(capacity, group_prompt ? CudaPromptGroup::width(H) : qwen4_prefill::kMixedRows);
     std::span<const CudaSparseMoELayer> ordered_layers;
-    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
+    if (!loop_enabled && allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
         // The eager graph must visit the complete routed layer sequence once
         // per chunk. A graph segment or reordered graph cannot borrow it.
         const auto& routed = weights_.moe_layers();
@@ -1171,7 +1173,8 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
     }
     // Once a windowed prompt reaches a checkpoint, replay its unaligned
     // tail like live decode, including when no disk archive is configured.
-    const bool canonical = weights_.config().qwen4exp.enabled() && ctx.kv_dtype() != DType::F32 &&
+    const bool loop_enabled = weights_.loop_plan().enabled();
+    const bool canonical = !loop_enabled && weights_.config().qwen4exp.enabled() && ctx.kv_dtype() != DType::F32 &&
         use_fused && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset &&
         (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
          static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));
@@ -1235,7 +1238,7 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         const bool last = done + rows == count;
         if (!folded)
             execute_prefill_chunks(ctx, token_ids + done, rows, pos, use_fused, layer_trace, op_trace, last,
-                                   save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
+                                   save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune && !loop_enabled,
                                    prefix_anchor_tokens, nullptr, rope_offset, draft, progress);
         else if (progress) progress->complete(rows);
         done += rows;
@@ -1539,6 +1542,7 @@ struct CudaExecutor::DecodeBatchWorkspace {
 };
 
 bool CudaExecutor::can_decode_batch() const {
+    if (weights_.loop_plan().enabled()) return false;
     const auto& dense = weights_.dense_layers();
     return !dense.empty() && weights_.gdn_layers().empty() && !capture_mtp_hidden_ &&
         !weights_.ir(true).block_preview && std::none_of(dense.begin(), dense.end(), [](const auto& layer) {

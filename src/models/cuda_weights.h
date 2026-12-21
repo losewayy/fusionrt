@@ -5,6 +5,7 @@
 
 #include "fusionrt/model_types.h"
 #include "cuda_weight_staging.h"
+#include "loop_plan.h"
 #include "../core/global_expert_arena.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -116,6 +117,20 @@ public:
     const CudaWeightStaging& weight_staging() const { return stage_; }
     int recurrent_weight_stage(size_t index) const { return streams_weights() ? gdn_stages_.at(index) : -1; }
     void set_device_profile(CudaContext&, const DeviceProfile&);
+    void set_loop_spec(std::string spec) {
+        loop_spec_ = LoopSpec::parse(spec);
+        cfg_.loop_spec = loop_spec_.active() ? loop_spec_.to_string() : std::string{};
+    }
+    const LoopSpec& loop_spec() const { return loop_spec_; }
+    const LoopPlan& loop_plan() const { return loop_plan_; }
+    size_t kv_slot_dense_index(size_t kv_slot) const {
+        if (kv_slot < dense_layers_.size()) return kv_slot;
+        size_t base_kv = 0;
+        for (const auto& l : dense_layers_) if (l.kv_source_layer < 0) ++base_kv;
+        const size_t mapped = base_kv + (kv_slot - dense_layers_.size());
+        return mapped < loop_plan_.kv_slot_to_dense.size() ? loop_plan_.kv_slot_to_dense[mapped] : kv_slot;
+    }
+    void build_loop_plan();
     void rebuild_ir();
     void inspect_cuda(CudaContext&, ModelMemory&) const;
     void release(CudaContext&);
@@ -227,6 +242,8 @@ private:
     bool auto_fit_ = false;
     int mtp_draft_head_mode_ = 0;  // 0=native, 1=auto, 2=q4
     bool recommend_cuda_graph_ = false;
+    LoopSpec loop_spec_{};
+    LoopPlan loop_plan_{};
 };
 
 }  // namespace fusionrt

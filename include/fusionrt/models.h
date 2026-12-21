@@ -100,6 +100,7 @@ public:
     explicit FusionModel(HybridModelConfig cfg);
 
     const HybridModelConfig& config() const { return cfg_; }
+    void set_experimental_loop_layers(std::string spec);
 
 #ifdef FUSIONRT_ENABLE_CUDA
     ~FusionModel();
@@ -232,6 +233,7 @@ private:
     std::unique_ptr<CudaExecutor> executor_;
     std::unique_ptr<DraftProvider> dflash2_;
     std::string dflash2_path_;
+    std::string experimental_loop_spec_;
     friend struct CudaReviewTestAccess;
 #endif
 
