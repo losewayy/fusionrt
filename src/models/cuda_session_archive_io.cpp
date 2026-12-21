@@ -1,4 +1,5 @@
 #include "cuda_session.h"
+#include "kv_archive_page.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_weights.h"
 #include "cuda_moe_pool.h"
@@ -226,7 +227,22 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
         }
         if (wait) kv_disk_cache_->update_index_after_write(true);
         const auto export_data = [&](const auto& write) {
-            return cuda_kv_pool_.export_pages(ctx, pages, static_cast<int>(tokens.size()), write);
+            const size_t last_tokens = weights_.has_native_mtp()
+                ? std::min(tokens.size(), static_cast<size_t>(std::max(0, mtp_valid))) : tokens.size();
+            size_t offset = 0;
+            std::vector<uint8_t> copy;
+            return cuda_kv_pool_.export_pages(ctx, pages, static_cast<int>(tokens.size()),
+                [&](std::span<const uint8_t> page) {
+                    const size_t rows = std::min<size_t>(kKvPageTokens, tokens.size() - offset);
+                    const size_t last_rows = std::min(rows, last_tokens - std::min(last_tokens, offset));
+                    offset += kKvPageTokens;
+                    if (last_rows == kKvPageTokens) return write(page);
+                    copy.assign(page.begin(), page.end());
+                    clear_kv_archive_page(copy, kv(), rows, last_rows, [&](size_t i) {
+                        return weights_.dense_layers()[i].cfg.num_key_value_heads;
+                    });
+                    return write(copy);
+                });
         };
         if (wait)
             return kv_disk_cache_->write(key, tokens, bytes, count, static_cast<uint32_t>(mtp_valid),

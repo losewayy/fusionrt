@@ -4,6 +4,7 @@
 #include "fusionrt/nvme_page_store.h"
 #include "fusionrt/nvme_blob_store.h"
 #include "../src/models/kv_disk_cache.h"
+#include "../src/models/kv_archive_page.h"
 #include "io/mapped_file.h"
 #include "io/packed_weights.h"
 
@@ -287,6 +288,42 @@ static void test_nvme_blob_roundtrip() {
     lease.reset();
     CHECK(store.used_bytes() == 0 && std::filesystem::is_empty(root));
     std::filesystem::remove(root);
+}
+
+static void test_kv_archive_tail() {
+    constexpr size_t valid = 17;
+    const auto check = [&](DType type, bool latent, std::initializer_list<size_t> row_sizes) {
+        const int heads = latent ? 1 : 2;
+        const int elements = heads * kKvPageTokens * 64;
+        const CudaKvView view{nullptr, row_nbytes(kv_key_dtype(type), elements), elements, 1, type, latent};
+        std::vector<uint8_t> page(view.page_bytes(), 0x5a);
+        clear_kv_archive_tail(page, view, heads, valid);
+        size_t pos = 0;
+        for (size_t row : row_sizes) {
+            for (size_t i = 0; i < row * kKvPageTokens; ++i) {
+                CHECK(pos < page.size());
+                CHECK(page[pos++] == (i < row * valid ? 0x5a : 0));
+            }
+        }
+        CHECK(pos == page.size());
+    };
+    check(DType::F16, false, {256, 256});
+    check(DType::F16, true, {128});
+    check(DType::Q8_0, true, {64, 4});
+    check(DType::K8V4, false, {64, 64, 4, 4, 32, 32, 4, 4});
+    check(DType::NVFP4, false, {32, 32, 4, 4, 32, 32, 4, 4});
+    check(DType::TQ3, false, {24, 24, 4, 4, 24, 24, 4, 4});
+
+    const CudaKvView layer{nullptr, 2 * kKvPageTokens, kKvPageTokens, 1, DType::F16, false};
+    const CudaKvView layers[]{layer, {}, layer};
+    for (size_t draft_rows : {0u, 1u, 128u}) {
+        std::vector<uint8_t> page(2 * layer.page_bytes(), 0x5a);
+        clear_kv_archive_page(page, layers, kKvPageTokens, draft_rows, [](size_t) { return 1; });
+        for (size_t i = 0; i < page.size(); ++i) {
+            const bool keep = i < layer.page_bytes() || (i % layer.plane_bytes) < 2 * draft_rows;
+            CHECK(page[i] == (keep ? 0x5a : 0));
+        }
+    }
 }
 
 static void test_kv_disk_cache_integrity() {
@@ -739,6 +776,7 @@ int main() {
         test_nvme_page_store_roundtrip();
         test_nvme_aligned_batches();
         test_nvme_blob_roundtrip();
+        test_kv_archive_tail();
         test_kv_disk_cache_integrity();
         measure_nvme_aligned_io();
         test_elastic_host_memory_reclaim();
