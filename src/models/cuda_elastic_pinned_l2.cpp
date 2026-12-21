@@ -2,11 +2,13 @@
 #include "../io/direct_mapped_reader.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <syncstream>
 #include <utility>
 
 #ifdef _WIN32
+#include <malloc.h>
 #include <windows.h>
 #endif
 
@@ -21,7 +23,8 @@ void ElasticPinnedL2::start(int device_id,
                             int ram_reserve_mib,
                             std::vector<std::shared_ptr<const ExpertStore>> stores,
                             std::vector<PinL2Candidate> candidates,
-                            size_t shared_budget_cap_bytes) {
+                            size_t pinned_budget_cap_bytes,
+                            size_t total_budget_cap_bytes) {
     release();
     const size_t unit = unit_gate + unit_up + unit_down;
     if (num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
@@ -31,8 +34,9 @@ void ElasticPinnedL2::start(int device_id,
     (void)elastic_host::reclaim_if_pressured(/*force=*/true);
     const size_t avail = query_host_available_memory_bytes();
     floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
-    const size_t budget = pin_l2_budget_bytes(avail, floor_bytes_, shared_budget_cap_bytes);
-    if (budget < unit) {
+    const size_t total_cap = total_budget_cap_bytes == 0 ? pinned_budget_cap_bytes : total_budget_cap_bytes;
+    const auto tiers = pin_l2_tier_budgets(avail, floor_bytes_, pinned_budget_cap_bytes, total_cap);
+    if (tiers.total_bytes < unit) {
         std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
                   << " floor_mib=" << (floor_bytes_ >> 20) << ")\n";
         return;
@@ -47,7 +51,36 @@ void ElasticPinnedL2::start(int device_id,
         return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
     });
 
-    const size_t target = std::min(candidates.size(), budget / unit);
+    const size_t pinned_slots_budget = tiers.pinned_bytes / unit;
+    const size_t total_slots_budget = tiers.total_bytes / unit;
+    size_t pinned_slots_cap = pinned_slots_budget;
+    int spare_count = 0;
+    Slab spare_slab;
+    if (pinned_slots_cap >= static_cast<size_t>(kSwapSpareSlots + kSlabSlots)) {
+        spare_slab.count = kSwapSpareSlots;
+        spare_slab.pinned = true;
+        spare_slab.gate_host = alloc_pinned(static_cast<size_t>(kSwapSpareSlots) * unit_gate);
+        if (unit_up > 0 && (unit_gate == 0 || spare_slab.gate_host)) {
+            spare_slab.up_host = alloc_pinned(static_cast<size_t>(kSwapSpareSlots) * unit_up);
+        }
+        if (unit_down > 0 && (unit_gate == 0 || spare_slab.gate_host) && (unit_up == 0 || spare_slab.up_host)) {
+            spare_slab.down_host = alloc_pinned(static_cast<size_t>(kSwapSpareSlots) * unit_down);
+        }
+        const bool ok = (unit_gate == 0 || spare_slab.gate_host) &&
+                        (unit_up == 0 || spare_slab.up_host) &&
+                        (unit_down == 0 || spare_slab.down_host);
+        if (ok) {
+            spare_count = kSwapSpareSlots;
+            pinned_slots_cap -= static_cast<size_t>(kSwapSpareSlots);
+        } else {
+            spare_slab = {};
+        }
+    }
+
+    const size_t cand_budget_slots = spare_count > 0
+        ? (total_slots_budget > static_cast<size_t>(spare_count) ? total_slots_budget - static_cast<size_t>(spare_count) : 0)
+        : total_slots_budget;
+    const size_t target = std::min(candidates.size(), cand_budget_slots);
     if (target == 0) return;
     candidates.resize(target);
 
@@ -70,23 +103,51 @@ void ElasticPinnedL2::start(int device_id,
     unit_up_ = unit_up;
     unit_down_ = unit_down;
     target_slots_ = static_cast<int>(target);
+    pinned_slots_cap_ = static_cast<int>(std::min(target, pinned_slots_cap));
 
     const size_t total_gids = static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts);
     map_size_ = total_gids;
     map_ = std::make_unique<std::atomic<int32_t>[]>(total_gids);
     for (size_t i = 0; i < total_gids; ++i) map_[i].store(-1, std::memory_order_relaxed);
 
-    gate_ptrs_.assign(target, nullptr);
-    if (unit_up_ > 0) up_ptrs_.assign(target, nullptr);
-    down_ptrs_.assign(target, nullptr);
-    slab_tail_.assign(target, 0);
-    slot_to_gid_.assign(target, -1);
+    const size_t ptr_count = target + static_cast<size_t>(spare_count);
+    gate_ptrs_.assign(ptr_count, nullptr);
+    if (unit_up_ > 0) up_ptrs_.assign(ptr_count, nullptr);
+    down_ptrs_.assign(ptr_count, nullptr);
+    slot_pinned_.assign(ptr_count, 0);
+    slab_tail_.assign(ptr_count, 0);
+    slot_to_gid_.assign(ptr_count, -1);
+    swap_free_slots_.clear();
+    quarantine_spares_.clear();
+    if (spare_count > 0) {
+        spare_slab.slot_begin = static_cast<int>(target);
+        for (int i = 0; i < spare_count; ++i) {
+            const size_t s = target + static_cast<size_t>(i);
+            if (unit_gate_ > 0) gate_ptrs_[s] = spare_slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_;
+            if (unit_up_ > 0) up_ptrs_[s] = spare_slab.up_host.get() + static_cast<size_t>(i) * unit_up_;
+            if (unit_down_ > 0) down_ptrs_[s] = spare_slab.down_host.get() + static_cast<size_t>(i) * unit_down_;
+            slot_pinned_[s] = 1;
+            slab_tail_[s] = static_cast<uint8_t>(spare_count - i - 1);
+            slot_to_gid_[s] = -1;
+        }
+        swap_free_slots_.reserve(static_cast<size_t>(spare_count));
+        for (int i = spare_count - 1; i >= 0; --i) {
+            swap_free_slots_.push_back(static_cast<int32_t>(target + static_cast<size_t>(i)));
+        }
+        swap_spare_slab_ = std::move(spare_slab);
+    }
+
     ready_slots_.store(0, std::memory_order_relaxed);
     packing_.store(true, std::memory_order_release);
     active_.store(true, std::memory_order_release);
 
+    const size_t planned_pinned_slots = static_cast<size_t>(pinned_slots_cap_) + static_cast<size_t>(spare_count);
+    const size_t planned_anon_slots = target - static_cast<size_t>(pinned_slots_cap_);
     std::clog << "MoE elastic pinned L2: async target_slots=" << target
               << " target_mib=" << ((target * unit) >> 20)
+              << " pinned_mib=" << ((planned_pinned_slots * unit) >> 20)
+              << " cpu_l2_mib=" << ((planned_anon_slots * unit) >> 20)
+              << " spare_slots=" << spare_count
               << " avail_mib=" << (avail >> 20)
               << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
 
@@ -107,15 +168,81 @@ void ElasticPinnedL2::release() {
     }
     std::lock_guard lock(mu_);
     slabs_.clear();
+    swap_spare_slab_ = {};
+    swap_free_slots_.clear();
+    quarantine_spares_.clear();
     gate_ptrs_.clear();
     up_ptrs_.clear();
     down_ptrs_.clear();
+    slot_pinned_.clear();
     slab_tail_.clear();
     slot_to_gid_.clear();
     map_.reset();
     map_size_ = 0;
     ready_slots_.store(0, std::memory_order_relaxed);
     target_slots_ = 0;
+    pinned_slots_cap_ = 0;
+}
+
+int32_t ElasticPinnedL2::acquire_swap_spare() noexcept {
+    if (!active() || packing()) return -1;
+    std::lock_guard lock(mu_);
+    if (swap_free_slots_.empty()) return -1;
+    const int32_t slot = swap_free_slots_.back();
+    swap_free_slots_.pop_back();
+    return slot;
+}
+
+void ElasticPinnedL2::release_unused_swap_spare(int32_t slot) noexcept {
+    if (slot < 0) return;
+    std::lock_guard lock(mu_);
+    const size_t s = static_cast<size_t>(slot);
+    if (s < slot_pinned_.size() && slot_pinned_[s] != 0) {
+        swap_free_slots_.push_back(slot);
+    }
+}
+
+uint8_t* ElasticPinnedL2::writable_ptr(int32_t slot, size_t plane) noexcept {
+    if (slot < 0) return nullptr;
+    const size_t s = static_cast<size_t>(slot);
+    if (s >= slot_pinned_.size() || slot_pinned_[s] == 0) return nullptr;
+    if (plane == 0) return s < gate_ptrs_.size() ? const_cast<uint8_t*>(gate_ptrs_[s]) : nullptr;
+    if (plane == 1) return s < up_ptrs_.size() ? const_cast<uint8_t*>(up_ptrs_[s]) : nullptr;
+    if (plane == 2) return s < down_ptrs_.size() ? const_cast<uint8_t*>(down_ptrs_[s]) : nullptr;
+    return nullptr;
+}
+
+void ElasticPinnedL2::commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
+                                  int promo_pl, int promo_e, int32_t src_slot) noexcept {
+    if (!active_.load(std::memory_order_acquire) || !map_) return;
+    std::lock_guard lock(mu_);
+    if (victim_pl >= 0 && victim_pl < num_layers_ && victim_e >= 0 && victim_e < E_ && dst_slot >= 0) {
+        const size_t v_gid = static_cast<size_t>(victim_pl) * static_cast<size_t>(E_) + static_cast<size_t>(victim_e);
+        const size_t d = static_cast<size_t>(dst_slot);
+        if (v_gid < map_size_ && d < slot_to_gid_.size()) {
+            slot_to_gid_[d] = static_cast<int32_t>(v_gid);
+            if (d < slab_tail_.size()) slab_tail_[d] = 0;
+            map_[v_gid].store(dst_slot, std::memory_order_release);
+        }
+    }
+    if (promo_pl >= 0 && promo_pl < num_layers_ && promo_e >= 0 && promo_e < E_ && src_slot >= 0) {
+        const size_t p_gid = static_cast<size_t>(promo_pl) * static_cast<size_t>(E_) + static_cast<size_t>(promo_e);
+        const size_t s = static_cast<size_t>(src_slot);
+        if (p_gid < map_size_ && s < slot_to_gid_.size() &&
+            map_[p_gid].load(std::memory_order_relaxed) == src_slot) {
+            map_[p_gid].store(-1, std::memory_order_release);
+            slot_to_gid_[s] = -1;
+            if (s < slab_tail_.size()) slab_tail_[s] = 0;
+            quarantine_spares_.push_back(src_slot);
+        }
+    }
+}
+
+void ElasticPinnedL2::reclaim_quarantined_spares() noexcept {
+    std::lock_guard lock(mu_);
+    if (quarantine_spares_.empty()) return;
+    swap_free_slots_.insert(swap_free_slots_.end(), quarantine_spares_.begin(), quarantine_spares_.end());
+    quarantine_spares_.clear();
 }
 
 size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated) {
@@ -143,8 +270,13 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
     int freed_slabs = 0;
     while (!slabs_.empty() && freed_bytes < deficit) {
         const Slab& tail = slabs_.back();
+        const int begin = tail.slot_begin;
+        const int end = tail.slot_begin + tail.count;
+        const auto in_tail = [begin, end](int32_t slot) { return slot >= begin && slot < end; };
+        std::erase_if(swap_free_slots_, in_tail);
+        std::erase_if(quarantine_spares_, in_tail);
         for (int i = 0; i < tail.count; ++i) {
-            const size_t s = static_cast<size_t>(tail.slot_begin + i);
+            const size_t s = static_cast<size_t>(begin + i);
             if (s < slot_to_gid_.size() && slot_to_gid_[s] >= 0) {
                 const size_t idx = static_cast<size_t>(slot_to_gid_[s]);
                 if (idx < map_size_) map_[idx].store(-1, std::memory_order_release);
@@ -153,6 +285,8 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
             if (s < gate_ptrs_.size()) gate_ptrs_[s] = nullptr;
             if (s < up_ptrs_.size()) up_ptrs_[s] = nullptr;
             if (s < down_ptrs_.size()) down_ptrs_[s] = nullptr;
+            if (s < slot_pinned_.size()) slot_pinned_[s] = 0;
+            if (s < slab_tail_.size()) slab_tail_[s] = 0;
         }
         const size_t slab_bytes = static_cast<size_t>(tail.count) * unit;
         ready_slots_.fetch_sub(tail.count, std::memory_order_release);
@@ -187,6 +321,24 @@ std::shared_ptr<uint8_t> ElasticPinnedL2::alloc_pinned(size_t bytes) {
     return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
         if (ptr) (void)cuda_host_free(ptr);
     });
+}
+
+std::shared_ptr<uint8_t> ElasticPinnedL2::alloc_pageable(size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - 63u) return {};
+#ifdef _WIN32
+    void* p = _aligned_malloc(bytes, 64);
+    if (!p) return {};
+    return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
+        if (ptr) _aligned_free(ptr);
+    });
+#else
+    const size_t aligned_bytes = (bytes + 63u) & ~size_t{63u};
+    void* p = std::aligned_alloc(64, aligned_bytes);
+    if (!p) return {};
+    return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
+        if (ptr) std::free(ptr);
+    });
+#endif
 }
 
 void ElasticPinnedL2::populate_loop(std::stop_token stop,
@@ -245,6 +397,9 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
     };
 
     size_t cursor = 0;
+    size_t pinned_slots_used = 0;
+    size_t anon_slots_used = 0;
+    bool pinned_exhausted = (pinned_slots_cap_ <= 0);
     while (cursor < cands.size() && !stop.stop_requested()) {
         const int mode = acquire_pack_mode();
         if (mode == 0) break;
@@ -276,7 +431,12 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
         const bool trickle = (mode == 1);
 
         const int slab_limit = trickle ? kTrickleSlabSlots : kSlabSlots;
-        const int cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(slab_limit), cands.size() - cursor));
+        const bool want_pinned = !pinned_exhausted && cursor < static_cast<size_t>(pinned_slots_cap_);
+        size_t max_cap = std::min<size_t>(static_cast<size_t>(slab_limit), cands.size() - cursor);
+        if (want_pinned) {
+            max_cap = std::min(max_cap, static_cast<size_t>(pinned_slots_cap_) - cursor);
+        }
+        const int cap = static_cast<int>(max_cap);
         const size_t slab_bytes = static_cast<size_t>(cap) * unit;
         size_t avail = query_host_available_memory_bytes();
         if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
@@ -299,14 +459,36 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
         Slab slab;
         slab.slot_begin = static_cast<int>(cursor);
         slab.count = cap;
-        slab.gate_host = alloc_pinned(static_cast<size_t>(cap) * unit_gate_);
-        if (unit_gate_ > 0 && !slab.gate_host) break;
-        if (unit_up_ > 0) {
-            slab.up_host = alloc_pinned(static_cast<size_t>(cap) * unit_up_);
-            if (!slab.up_host) break;
+        slab.pinned = want_pinned;
+        if (want_pinned) {
+            slab.gate_host = alloc_pinned(static_cast<size_t>(cap) * unit_gate_);
+            if (unit_up_ > 0 && (unit_gate_ == 0 || slab.gate_host)) {
+                slab.up_host = alloc_pinned(static_cast<size_t>(cap) * unit_up_);
+            }
+            if (unit_down_ > 0 && (unit_gate_ == 0 || slab.gate_host) && (unit_up_ == 0 || slab.up_host)) {
+                slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down_);
+            }
+            const bool ok = (unit_gate_ == 0 || slab.gate_host) &&
+                            (unit_up_ == 0 || slab.up_host) &&
+                            (unit_down_ == 0 || slab.down_host);
+            if (!ok) {
+                slab.gate_host.reset();
+                slab.up_host.reset();
+                slab.down_host.reset();
+                pinned_exhausted = true;
+                slab.pinned = false;
+            }
         }
-        slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down_);
-        if (unit_down_ > 0 && !slab.down_host) break;
+        if (!slab.pinned) {
+            slab.gate_host = alloc_pageable(static_cast<size_t>(cap) * unit_gate_);
+            if (unit_gate_ > 0 && !slab.gate_host) break;
+            if (unit_up_ > 0) {
+                slab.up_host = alloc_pageable(static_cast<size_t>(cap) * unit_up_);
+                if (!slab.up_host) break;
+            }
+            slab.down_host = alloc_pageable(static_cast<size_t>(cap) * unit_down_);
+            if (unit_down_ > 0 && !slab.down_host) break;
+        }
 
         std::atomic<int> next_i{0};
         std::atomic<bool> aborted{false};
@@ -380,17 +562,21 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
         // Publish slot pointers BEFORE setting atomic map_ entries with release semantics.
         {
             std::lock_guard lock(mu_);
+            const uint8_t is_pinned = slab.pinned ? 1 : 0;
             for (int i = 0; i < cap; ++i) {
                 const size_t s = cursor + static_cast<size_t>(i);
                 const auto& c = cands[s];
                 if (unit_gate_ > 0) gate_ptrs_[s] = slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_;
                 if (unit_up_ > 0) up_ptrs_[s] = slab.up_host.get() + static_cast<size_t>(i) * unit_up_;
                 if (unit_down_ > 0) down_ptrs_[s] = slab.down_host.get() + static_cast<size_t>(i) * unit_down_;
+                slot_pinned_[s] = is_pinned;
                 const size_t idx = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) + static_cast<size_t>(c.e);
                 slab_tail_[s] = static_cast<uint8_t>(cap - i - 1);
                 slot_to_gid_[s] = static_cast<int32_t>(idx);
                 map_[idx].store(static_cast<int32_t>(s), std::memory_order_release);
             }
+            if (slab.pinned) pinned_slots_used += static_cast<size_t>(cap);
+            else anon_slots_used += static_cast<size_t>(cap);
             slabs_.push_back(std::move(slab));
         }
         ready_slots_.fetch_add(cap, std::memory_order_release);
@@ -423,7 +609,9 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         // Multiple pools can finish together. Keep each worker's counters on one line.
         std::osyncstream(std::clog) << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
-                                    << " pinned_mib=" << ((cursor * unit) >> 20)
+                                    << " pinned_mib=" << (((pinned_slots_used + static_cast<size_t>(swap_spare_slab_.count)) * unit) >> 20)
+                                    << " cpu_l2_mib=" << ((anon_slots_used * unit) >> 20)
+                                    << " spare_slots=" << swap_spare_slab_.count
                                     << " bg_pack_ms=" << ms
                                     << " direct_io_planes=" << direct_io_planes.load(std::memory_order_relaxed)
                                     << " fallback_planes=" << fallback_planes.load(std::memory_order_relaxed) << '\n';

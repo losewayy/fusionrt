@@ -287,7 +287,7 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
                 loc[e] = slot;
             } else {
                 loc[e] = ~cold++;
-                if (pl >= 0 && pool.pin_l2_has(pl, e)) ++pinned_cold;
+                if (pl >= 0 && pool.pinned_l2.is_slot_pinned(pool.pinned_l2.slot_of(pl, e))) ++pinned_cold;
             }
         }
         for (size_t p = 0; p < stride.size(); ++p) {
@@ -653,7 +653,8 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
                 std::vector<int32_t> unpinned_locs(static_cast<size_t>(pool.E), 0);
                 bool any_unpinned = false;
                 for (int e = 0; e < pool.E; ++e) {
-                    if (entry.host_locations[e] < 0 && !pool.pin_l2_has(pl, e)) {
+                    if (entry.host_locations[e] < 0 &&
+                        !pool.pinned_l2.is_slot_pinned(pool.pinned_l2.slot_of(pl, e))) {
                         unpinned_locs[static_cast<size_t>(e)] = entry.host_locations[e];
                         any_unpinned = true;
                     }
@@ -732,7 +733,7 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
                 if (in_retired || in_active) {
                     int l = -1, e = -1;
                     GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-                    if (const uint8_t* src = pool.pin_l2_ptr(l, e, p)) {
+                    if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
                         (in_retired ? copies_l2 : early_l2).push_back({dst, src, stride[p]});
                     } else {
                         const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
@@ -817,7 +818,7 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
         if (slot.gid < 0 || slot.ready[p]) continue;
         int l = -1, e = -1;
         GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p)) {
+        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
             direct_l2.push_back({base + i * step, src});
         } else {
             const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
@@ -932,7 +933,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
             if (!native && pl >= 0) {
                 size_t slab_tail = 0;
-                if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail)) {
+                if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail, /*require_pinned=*/true)) {
                     ++l2_experts;
                     if (run.can_extend(dst, src)) {
                         run.bytes += stride[p];

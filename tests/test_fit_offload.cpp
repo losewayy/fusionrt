@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -574,6 +575,27 @@ void unified_cost_planner_tests() {
                 "Pinned L2 borrow cover must account for extra single-sweep scratch borrow bytes");
         require(compute_pin_l2_borrow_cover(300, 256) == 0,
                 "Pinned L2 borrow cover must clamp cleanly to 0 for small pools");
+        const auto t1 = pin_l2_tier_budgets(16 * gib, 4 * gib, 5 * gib, 10 * gib);
+        require(t1.pinned_bytes == 5 * gib && t1.total_bytes == 10 * gib,
+                "Two-tier budget must allow anonymous CPU-L2 headroom beyond pinned cap");
+        const auto t2 = pin_l2_tier_budgets(10 * gib, 4 * gib, 5 * gib, 10 * gib);
+        require(t2.pinned_bytes == 5 * gib && t2.total_bytes == 6 * gib,
+                "Two-tier budget must clamp total to avail - floor while preserving pinned cap");
+        const auto t3 = pin_l2_tier_budgets(8 * gib, 4 * gib, 5 * gib, 10 * gib);
+        require(t3.pinned_bytes == 4 * gib && t3.total_bytes == 4 * gib,
+                "Two-tier budget must clamp both tiers when host RAM headroom binds");
+        const auto t4 = pin_l2_tier_budgets(12 * gib, 4 * gib, 6 * gib, 6 * gib);
+        require(t4.pinned_bytes == 6 * gib && t4.total_bytes == 6 * gib,
+                "Two-tier budget must match single-tier behavior when pinned_cap == total_cap");
+        const auto t5 = pin_l2_tier_budgets(12 * gib, 4 * gib, 8 * gib, 6 * gib);
+        require(t5.pinned_bytes == 6 * gib && t5.total_bytes == 6 * gib,
+                "Two-tier budget must never let pinned_bytes exceed total_bytes");
+        const auto t6 = pin_l2_tier_budgets(4 * gib, 4 * gib, 5 * gib, 10 * gib);
+        require(t6.pinned_bytes == 0 && t6.total_bytes == 0,
+                "Two-tier budget must return zero for both tiers at or under floor");
+        const auto t7 = pin_l2_tier_budgets(12 * gib, 4 * gib, 0, 6 * gib);
+        require(t7.pinned_bytes == 0 && t7.total_bytes == 6 * gib,
+                "Two-tier budget must still allow CPU-L2 when pinned_cap is zero");
     }
 
     // 8. Blackwell primary compressed KV: NVFP4 strictly beats K8V4 and K4V4 when VRAM is tight,
@@ -908,6 +930,157 @@ void direct_io_l2_reader_and_parity() {
     }
 #endif
 }
+#ifdef FUSIONRT_ENABLE_CUDA
+void elastic_two_tier_l2_and_swap_recycling() {
+    using namespace fusionrt;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return;
+    }
+
+    constexpr int kLayers = 1;
+    constexpr int kExperts = 160;
+    constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 64 pinned + 64 anon
+    const auto desc = Tensor::make_contiguous({kExperts, 2, 256}, DType::Q4_K, Backend::CPU);
+    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
+    for (size_t i = 0; i < bytes->size(); ++i) {
+        (*bytes)[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xffu);
+    }
+    auto synth = HostTensor::mapped(desc, {bytes, bytes->data()}, bytes->size());
+    const auto store = ExpertStore::from_mapped(synth, {}, synth);
+    require(static_cast<bool>(store), "Failed to create synthetic ExpertStore for two-tier L2 test");
+    const size_t unit_plane = store->expert_bytes(0);
+    const size_t unit = unit_plane * 2;
+
+    std::vector<PinL2Candidate> cands;
+    cands.reserve(kCandExperts);
+    for (int e = 0; e < kCandExperts; ++e) {
+        cands.push_back({0, e, 0, -1, static_cast<double>(kCandExperts - e)});
+    }
+
+    const size_t pinned_cap = static_cast<size_t>(ElasticPinnedL2::kSlabSlots + ElasticPinnedL2::kSwapSpareSlots) * unit;
+    const size_t total_cap = static_cast<size_t>(kCandExperts + ElasticPinnedL2::kSwapSpareSlots) * unit;
+
+    ElasticPinnedL2 l2;
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, std::move(cands), pinned_cap, total_cap);
+    if (!l2.enabled()) return;
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == kCandExperts, "Two-tier L2 must populate both pinned and anonymous slabs");
+
+    int pinned_hits = 0;
+    int anon_hits = 0;
+    int promo_e = -1;
+    int32_t promo_slot = -1;
+    int anon_e = -1;
+    std::vector<int32_t> all_cands(kCandExperts);
+    for (int e = 0; e < kCandExperts; ++e) {
+        all_cands[static_cast<size_t>(e)] = e;
+        const int32_t s = l2.slot_of(0, e);
+        require(s >= 0, "Every candidate expert must be mapped in two-tier L2");
+        if (l2.ptr(0, e, 0, nullptr, /*require_pinned=*/true) != nullptr) {
+            ++pinned_hits;
+            if (promo_e < 0) {
+                promo_e = e;
+                promo_slot = s;
+            }
+        } else {
+            require(l2.ptr(0, e, 0, nullptr, /*require_pinned=*/false) != nullptr,
+                    "Anonymous CPU-L2 slot must still be readable without require_pinned");
+            ++anon_hits;
+            if (anon_e < 0) anon_e = e;
+        }
+    }
+    require(pinned_hits == ElasticPinnedL2::kSlabSlots && anon_hits == ElasticPinnedL2::kSlabSlots,
+            "Two-tier L2 must split candidate slabs cleanly between pinned and anonymous RAM");
+
+    std::vector<int32_t> scratch_map;
+    CpuMoeL2Slabs slabs{};
+    require(l2.fill_cpu_slabs(0, all_cands, nullptr, {}, scratch_map, slabs, /*allow_partial=*/false),
+            "fill_cpu_slabs must serve both pinned and anonymous CPU-L2 slots");
+    require(slabs.expert_to_l2_slot[promo_e] >= 0 && slabs.expert_to_l2_slot[anon_e] >= 0,
+            "fill_cpu_slabs map must include both pinned and anonymous expert slots");
+
+    // Exhaustion, exclusive swap-back commit, quarantine, and quiescent reclaim.
+    std::vector<int32_t> spares;
+    while (true) {
+        const int32_t sp = l2.acquire_swap_spare();
+        if (sp < 0) break;
+        spares.push_back(sp);
+    }
+    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
+            "Two-tier L2 must reserve kSwapSpareSlots DMA-pinned spare slots");
+    const int32_t dst_slot = spares.back();
+    spares.pop_back();
+    for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
+    spares.clear();
+
+    uint8_t* dst_g = l2.writable_ptr(dst_slot, 0);
+    uint8_t* dst_d = l2.writable_ptr(dst_slot, 2);
+    require(dst_g != nullptr && dst_d != nullptr, "Spare slot must expose writable DMA-pinned pointers");
+    std::memset(dst_g, 0x5a, unit_plane);
+    std::memset(dst_d, 0xa5, unit_plane);
+
+    constexpr int kVictimE = kCandExperts;
+    require(!l2.has(0, kVictimE), "Victim expert must start unmapped in L2");
+    l2.commit_swap(0, kVictimE, dst_slot, 0, promo_e, promo_slot);
+    require(l2.slot_of(0, kVictimE) == dst_slot, "Victim expert must publish into dst_slot");
+    require(!l2.has(0, promo_e), "Promoted expert must be unmapped from L2 on commit_swap");
+    const uint8_t* victim_g = l2.ptr(0, kVictimE, 0, nullptr, /*require_pinned=*/true);
+    require(victim_g != nullptr && victim_g[0] == 0x5a && victim_g[unit_plane - 1] == 0x5a,
+            "Victim expert bytes written via writable_ptr must be visible through ptr()");
+
+    while (true) {
+        const int32_t sp = l2.acquire_swap_spare();
+        if (sp < 0) break;
+        spares.push_back(sp);
+    }
+    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots - 1),
+            "Quarantined src_slot must not be re-acquired before reclaim_quarantined_spares()");
+    for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
+    spares.clear();
+
+    l2.reclaim_quarantined_spares();
+    while (true) {
+        const int32_t sp = l2.acquire_swap_spare();
+        if (sp < 0) break;
+        spares.push_back(sp);
+    }
+    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
+            "reclaim_quarantined_spares must conserve all swap spare slots");
+    bool found_recycled = false;
+    for (const int32_t sp : spares) {
+        if (sp == promo_slot) found_recycled = true;
+        l2.release_unused_swap_spare(sp);
+    }
+    require(found_recycled, "Recycled promo_slot must reappear after reclaim_quarantined_spares()");
+
+    // Anonymous tail slab must be trimmed first; pinned slab and swap_spare_slab_ remain intact.
+    const size_t floor = compute_pin_l2_floor_bytes(0);
+    if (floor > 0) {
+        l2.trim_if_pressured(floor - 1, /*force_simulated=*/true);
+        require(l2.ready_slots() == ElasticPinnedL2::kSlabSlots,
+                "trim_if_pressured must free anonymous tail slab before touching pinned slabs");
+        require(!l2.has(0, anon_e), "Anonymous expert must be unmapped after tail trim");
+        require(l2.slot_of(0, kVictimE) == dst_slot, "Victim in swap_spare_slab_ must survive tail trim");
+
+        // Trimming the pinned slab must also scrub any recycled slots from swap_free_slots_.
+        const size_t big_deficit = static_cast<size_t>(ElasticPinnedL2::kSlabSlots) * unit;
+        l2.trim_if_pressured(floor > big_deficit ? floor - big_deficit : 0, /*force_simulated=*/true);
+        require(l2.ready_slots() == 0, "Severe trim must release pinned slab after anonymous slab");
+        require(l2.slot_of(0, kVictimE) == dst_slot, "swap_spare_slab_ must remain live until release()");
+        int spare_remaining = 0;
+        while (true) {
+            const int32_t sp = l2.acquire_swap_spare();
+            if (sp < 0) break;
+            require(sp >= kCandExperts, "Trimmed pinned slab slot must be scrubbed from swap_free_slots_");
+            ++spare_remaining;
+        }
+        require(spare_remaining == ElasticPinnedL2::kSwapSpareSlots - 1,
+                "All unallocated swap_spare_slab_ slots must remain valid after trimming slabs_");
+    }
+}
+#endif
 }  // namespace
 
 int main() {
@@ -924,6 +1097,9 @@ int main() {
         mapped_expert_backing();
         unified_cost_planner_tests();
         direct_io_l2_reader_and_parity();
+#ifdef FUSIONRT_ENABLE_CUDA
+        elastic_two_tier_l2_and_swap_recycling();
+#endif
         std::cout << "Fit planner: 10 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {

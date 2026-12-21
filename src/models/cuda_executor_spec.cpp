@@ -217,7 +217,12 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             // An anchor-only round always commits its one input. Advance the
             // live state as in Decode; there is no verification prefix to fold.
             const bool record_prefix = rows > 1;
+            static const bool pin_df2_graph = []() {
+                const char* e = std::getenv("FUSIONRT_DFLASH2_PIN_GRAPH");
+                return e && e[0] == '1' && e[1] == '\0';
+            }();
             const bool verify_graph_pos = ((!draft && rows >= 2 && rows <= 8) || rows == 8 ||
+                                           (pin_df2_graph && rows >= 2 && rows <= 8) ||
                                            (adaptive_draft && AdaptiveDraft::bucket(rows))) &&
                                           capture && capture->enabled && position != nullptr;
             const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;

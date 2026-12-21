@@ -288,10 +288,12 @@ void CudaMoePool::release_pinned_l2() {
     if (readonly_cache) readonly_cache->set_direct_io_overflow(false);
 }
 
-void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib, size_t shared_budget_cap_bytes) {
+void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib,
+                                 size_t pinned_cap_bytes, size_t total_cap_bytes) {
     release_pinned_l2();
     const size_t unit = slot_weight_bytes();
-    if (!readonly_cache || layers.empty() || E <= 0 || unit == 0 || shared_budget_cap_bytes < unit) return;
+    const size_t effective_total = total_cap_bytes == 0 ? pinned_cap_bytes : total_cap_bytes;
+    if (!readonly_cache || layers.empty() || E <= 0 || unit == 0 || effective_total < unit) return;
 
     device_id = ctx.info().device_id;
     std::vector<std::shared_ptr<const ExpertStore>> stores(layers.size());
@@ -323,7 +325,7 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib, size_t s
     }
     pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
                     unit_gate, unit_up, unit_down, ram_reserve_mib,
-                    std::move(stores), std::move(cands), shared_budget_cap_bytes);
+                    std::move(stores), std::move(cands), pinned_cap_bytes, effective_total);
     if (readonly_cache) readonly_cache->set_direct_io_overflow(pinned_l2.enabled());
 }
 
@@ -332,7 +334,7 @@ bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int exper
     if (!dst || pool_layer < 0) return false;
     const std::array<size_t, 3> strides{unit_gate, unit_up, unit_down};
     if (plane >= strides.size() || strides[plane] == 0) return true;
-    const uint8_t* src = pin_l2_ptr(pool_layer, expert, plane);
+    const uint8_t* src = pin_l2_ptr(pool_layer, expert, plane, /*require_pinned=*/true);
     if (!src) return false;
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, strides[plane], cudaMemcpyHostToDevice, stream));
     return true;
@@ -340,24 +342,25 @@ bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int exper
 
 bool CudaMoePool::try_copy_expert_from_pinned_l2(int pool_layer, int expert, int dst_slot,
                                                  int capacity, cudaStream_t stream) const {
-    if (pool_layer < 0 || dst_slot < 0 || dst_slot >= capacity || !pin_l2_has(pool_layer, expert))
-        return false;
+    if (pool_layer < 0 || dst_slot < 0 || dst_slot >= capacity) return false;
+    const int32_t slot = pinned_l2.slot_of(pool_layer, expert);
+    if (slot < 0 || !pinned_l2.is_slot_pinned(slot)) return false;
     if (unit_gate > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 0);
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 0, /*require_pinned=*/true);
         if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_gate_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_gate,
             src, unit_gate, cudaMemcpyHostToDevice, stream));
     }
     if (unit_up > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 1);
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 1, /*require_pinned=*/true);
         if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_up,
             src, unit_up, cudaMemcpyHostToDevice, stream));
     }
     if (unit_down > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 2);
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 2, /*require_pinned=*/true);
         if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_down_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_down,
@@ -660,6 +663,9 @@ void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
             layers[static_cast<size_t>(c.pool_layer)].expert_to_l2_slot[c.expert] = -1;
             l2_to_expert[static_cast<size_t>(c.src_l2_slot)] = -1;
             l2_free_slots.push_back(c.src_l2_slot);
+        } else if (!disjoint_l2 && c.dst_l2_slot >= 0) {
+            pinned_l2.commit_swap(c.evict_layer, c.evict_expert, c.dst_l2_slot,
+                                  c.pool_layer, c.expert, c.src_l2_slot);
         }
         dirty[static_cast<size_t>(c.pool_layer)] = true;
     }
@@ -746,6 +752,16 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
             layers[static_cast<size_t>(v_layer)].expert_to_l2_slot[static_cast<size_t>(v_exp)] = dst_l2;
             l2_to_expert[static_cast<size_t>(dst_l2)] = op.evict_expert;
             swap_inflight_evicts_.push_back(op.evict_expert);
+        } else if (readonly_cache && pinned_l2.active() && !pinned_l2.packing() &&
+                   !pinned_l2.has(v_layer, v_exp)) {
+            const int32_t src_s = pinned_l2.slot_of(n_layer, n_exp);
+            if (src_s >= 0 && pinned_l2.is_slot_pinned(src_s)) {
+                const int32_t dst_s = pinned_l2.acquire_swap_spare();
+                if (dst_s >= 0) {
+                    src_l2 = src_s;
+                    dst_l2 = dst_s;
+                }
+            }
         }
         dirty[static_cast<size_t>(v_layer)] = true;
         pending_commits.push_back({n_layer, n_exp, op.evict_slot, v_layer, v_exp, src_l2, dst_l2});
@@ -1064,6 +1080,34 @@ void CudaMoePool::issue_decode_upload() {
     // The issuer runs independently of verification. A global graph capture
     // forbids even querying our staging-slot events from this thread.
     const std::lock_guard submission(cuda_graph_submission_mutex());
+    // Phase A: D2H save evicted L1 experts into exclusive pinned L2 spare slots
+    // strictly BEFORE Phase B H2D overwrites those same L1 slots on swap_stream.
+    for (const auto& c : pending_commits) {
+        if (disjoint_l2 || c.dst_l2_slot < 0) continue;
+        uint8_t* dst_g = unit_gate > 0 ? pinned_l2.writable_ptr(c.dst_l2_slot, 0) : nullptr;
+        uint8_t* dst_u = unit_up > 0 ? pinned_l2.writable_ptr(c.dst_l2_slot, 1) : nullptr;
+        uint8_t* dst_d = unit_down > 0 ? pinned_l2.writable_ptr(c.dst_l2_slot, 2) : nullptr;
+        if ((unit_gate > 0 && !dst_g) || (unit_up > 0 && !dst_u) || (unit_down > 0 && !dst_d)) continue;
+        if (unit_gate > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                dst_g,
+                gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_gate,
+                unit_gate, cudaMemcpyDeviceToHost, swap_stream));
+        }
+        if (unit_up > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                dst_u,
+                gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_up,
+                unit_up, cudaMemcpyDeviceToHost, swap_stream));
+        }
+        if (unit_down > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                dst_d,
+                gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_down,
+                unit_down, cudaMemcpyDeviceToHost, swap_stream));
+        }
+    }
+    // Phase B: H2D promote new experts into c.slot.
     const int cap = l1_slots + prefetch_slots;
     for (const auto& c : pending_commits) {
         if (!try_copy_expert_from_pinned_l2(c.pool_layer, c.expert, c.slot, cap, swap_stream)) {
@@ -1615,21 +1659,22 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             if (l < 0 || e < 0) continue;
             const auto& layer = *layers[static_cast<size_t>(l)].layer;
             const auto ready = shared ? shared->restored_planes(*this, s, gid) : std::array<bool, 3>{};
-            if (pin_l2_has(l, e)) {
+            const int32_t l2_slot = pinned_l2.slot_of(l, e);
+            if (l2_slot >= 0 && pinned_l2.is_slot_pinned(l2_slot)) {
                 if (unit_gate > 0 && !ready[0]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
-                        pin_l2_ptr(l, e, 0), unit_gate, cudaMemcpyHostToDevice, swap_stream));
+                        pin_l2_ptr(l, e, 0, /*require_pinned=*/true), unit_gate, cudaMemcpyHostToDevice, swap_stream));
                 }
                 if (unit_up > 0 && !ready[1]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
-                        pin_l2_ptr(l, e, 1), unit_up, cudaMemcpyHostToDevice, swap_stream));
+                        pin_l2_ptr(l, e, 1, /*require_pinned=*/true), unit_up, cudaMemcpyHostToDevice, swap_stream));
                 }
                 if (unit_down > 0 && !ready[2]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
-                        pin_l2_ptr(l, e, 2), unit_down, cudaMemcpyHostToDevice, swap_stream));
+                        pin_l2_ptr(l, e, 2, /*require_pinned=*/true), unit_down, cudaMemcpyHostToDevice, swap_stream));
                 }
             } else if (readonly_cache) {
                 if (!layer.expert_store) continue;
@@ -1793,10 +1838,12 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
 
 void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream) {
     if (!async_ring || !async_ring->ready()) {
+        pinned_l2.reclaim_quarantined_spares();
         on_layer_step_begin(-1, stream);
         return;
     }
     if (!async_step_in_flight) {
+        pinned_l2.reclaim_quarantined_spares();
         on_layer_step_begin(-1, stream);
         return;
     }
@@ -1821,6 +1868,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
     }
     if (!any_fired) {
+        pinned_l2.reclaim_quarantined_spares();
         on_layer_step_begin(-1, stream);
         return;
     }
@@ -1829,6 +1877,105 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const int64_t prev_ticks = decode_ticks;
     decode_ticks += max_step_m;
     has_decoded_ = true;
+
+    // Record per-pool and per-width speculative profiling BEFORE on_layer_step_begin
+    // publishes any completed swaps, so expert_to_slot matches the finished dispatch.
+    CudaSpecPoolProfile* spec_pp = nullptr;
+    if (ctx.spec_profile.enabled) {
+        spec_pp = ctx.spec_profile.find_or_add_pool(
+            this, dtype_gate, static_cast<int>(L), l1_slots, pinned_l2.ready_slots(), slot_weight_bytes());
+        if (spec_pp) {
+            const uint64_t unit = static_cast<uint64_t>(slot_weight_bytes());
+            for (size_t l = 0; l < L; ++l) {
+                const auto* m = async_ring->host_meta(static_cast<int>(l));
+                if (!m || m->seq <= async_consumed_seq[l]) continue;
+                const int M = m->M, K = m->K;
+                const int routes = M * K;
+                if (routes <= 0 || routes > cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK) continue;
+                const int M_step = std::clamp<int>(M, 1, 9);
+                const int cpu = m->miss_count;
+                const int pcie = m->zc_count;
+                const int vram = std::max(0, routes - cpu - pcie);
+                const bool all_hot = (cpu + pcie == 0);
+                const bool mask_valid = (prefetch != nullptr || m->keep_ranks != 0);
+                const auto* slot_map = (layers[l].layer && !layers[l].layer->expert_to_slot.empty())
+                    ? layers[l].layer->expert_to_slot.data() : nullptr;
+                const size_t slot_map_size = layers[l].layer ? layers[l].layer->expert_to_slot.size() : 0;
+
+                std::array<uint64_t, 16> seen_hot_stack{};
+                std::array<uint64_t, 16> seen_cold_stack{};
+                std::vector<uint64_t> seen_hot_heap;
+                std::vector<uint64_t> seen_cold_heap;
+                uint64_t* seen_hot = seen_hot_stack.data();
+                uint64_t* seen_cold = seen_cold_stack.data();
+                if (E > 1024) {
+                    const size_t words = (static_cast<size_t>(E) + 63u) / 64u;
+                    seen_hot_heap.assign(words, 0);
+                    seen_cold_heap.assign(words, 0);
+                    seen_hot = seen_hot_heap.data();
+                    seen_cold = seen_cold_heap.data();
+                }
+
+                int64_t u_hot = 0, u_cold = 0, u_cold_l2 = 0, u_cold_mmap = 0;
+                for (int r = 0; r < routes; ++r) {
+                    const int32_t eid = m->routed_ids[r];
+                    if (eid < 0 || eid >= E) continue;
+                    const size_t word = static_cast<size_t>(eid) >> 6;
+                    const uint64_t bit = uint64_t{1} << (static_cast<unsigned>(eid) & 63u);
+                    if (!all_hot && m->zc_mask[r] != 0) continue;
+                    bool is_cold = false;
+                    if (!all_hot) {
+                        if (mask_valid) {
+                            is_cold = (m->miss_mask[r] != 0);
+                        } else if (slot_map && static_cast<size_t>(eid) < slot_map_size) {
+                            is_cold = (slot_map[static_cast<size_t>(eid)] < 0);
+                        }
+                    }
+                    if (is_cold) {
+                        if ((seen_cold[word] & bit) == 0) {
+                            seen_cold[word] |= bit;
+                            ++u_cold;
+                            if (pin_l2_has(static_cast<int>(l), eid)) ++u_cold_l2;
+                            else ++u_cold_mmap;
+                        }
+                    } else {
+                        if ((seen_hot[word] & bit) == 0) {
+                            seen_hot[word] |= bit;
+                            ++u_hot;
+                        }
+                    }
+                }
+
+                const uint64_t c_uniq_bytes = static_cast<uint64_t>(u_cold) * unit;
+                const uint64_t c_route_bytes = static_cast<uint64_t>(cpu) * unit;
+                spec_pp->step_layers += 1;
+                spec_pp->total_routes += routes;
+                spec_pp->vram_routes += vram;
+                spec_pp->pcie_routes += pcie;
+                spec_pp->cpu_routes += cpu;
+                spec_pp->unique_hot += u_hot;
+                spec_pp->unique_cold += u_cold;
+                spec_pp->unique_cold_l2 += u_cold_l2;
+                spec_pp->unique_cold_mmap += u_cold_mmap;
+                spec_pp->wait_ns += m->wait_ns;
+                spec_pp->cpu_unique_bytes += c_uniq_bytes;
+                spec_pp->cpu_route_bytes += c_route_bytes;
+
+                auto& wp = ctx.spec_profile.widths[static_cast<size_t>(M_step)];
+                wp.wait_ns += m->wait_ns;
+                wp.total_routes += routes;
+                wp.vram_routes += vram;
+                wp.cpu_routes += cpu;
+                wp.unique_hot += u_hot;
+                wp.unique_cold += u_cold;
+                wp.unique_cold_l2 += u_cold_l2;
+                wp.unique_cold_mmap += u_cold_mmap;
+                wp.cpu_unique_bytes += c_uniq_bytes;
+            }
+        }
+    }
+
+    pinned_l2.reclaim_quarantined_spares();
     on_layer_step_begin(-1, stream);
 
     auto& dp = decode_step_prof();
@@ -1935,11 +2082,17 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
                 : (!regular_tick ? 4
                    : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1))));
             int dbg_moves = 0;
+            size_t spec_swap_bytes = 0;
+            const bool want_swap_bytes = dp.active || spec_pp != nullptr;
             launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
                                dp.active ? &dp.moe_admit_host_ms : nullptr,
-                               dp.active ? &dp.moe_admit_bytes : nullptr,
+                               want_swap_bytes ? &spec_swap_bytes : nullptr,
                                &dbg_moves, /*cadence_checked=*/true);
-            if (dp.active) dp.moe_admit_moves += dbg_moves;
+            if (dp.active) {
+                dp.moe_admit_bytes += spec_swap_bytes;
+                dp.moe_admit_moves += dbg_moves;
+            }
+            if (spec_pp) spec_pp->swap_h2d_bytes += spec_swap_bytes;
             static const bool pprof = []() {
                 const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
                 return e && e[0] == '1';

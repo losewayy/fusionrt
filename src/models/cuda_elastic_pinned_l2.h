@@ -36,6 +36,20 @@ inline size_t pin_l2_budget_bytes(size_t available, size_t floor, size_t cap) no
     return available > floor ? std::min(available - floor, cap) : 0;
 }
 
+struct PinL2TierBudgets {
+    size_t pinned_bytes = 0;
+    size_t total_bytes = 0;
+};
+
+// Two-tier host L2 budget split: total_bytes covers both DMA-pinned slabs and
+// anonymous CPU-only L2 slabs; pinned_bytes is further capped by WDDM NON_LOCAL
+// headroom so CPU-only workers can use free host RAM beyond the DXGI pin cap.
+inline PinL2TierBudgets pin_l2_tier_budgets(size_t available, size_t floor,
+                                            size_t pinned_cap, size_t total_cap) noexcept {
+    const size_t total = pin_l2_budget_bytes(available, floor, total_cap);
+    return {std::min(total, pinned_cap), total};
+}
+
 // A prefetched window may fault its full payload into the working set.
 inline bool fits_prefetched_window(size_t available, size_t floor, size_t window) noexcept {
     return available > floor && window <= available - floor;
@@ -90,10 +104,12 @@ class ElasticPinnedL2 {
 public:
     static constexpr int kSlabSlots = 64;
     static constexpr int kTrickleSlabSlots = 16;
+    static constexpr int kSwapSpareSlots = 16;
 
     struct Slab {
         int slot_begin = 0;
         int count = 0;
+        bool pinned = true;
         std::shared_ptr<uint8_t> gate_host;
         std::shared_ptr<uint8_t> up_host;
         std::shared_ptr<uint8_t> down_host;
@@ -110,7 +126,8 @@ public:
                int ram_reserve_mib,
                std::vector<std::shared_ptr<const ExpertStore>> stores,
                std::vector<PinL2Candidate> candidates,
-               size_t shared_budget_cap_bytes);
+               size_t pinned_budget_cap_bytes,
+               size_t total_budget_cap_bytes = 0);
 
     void release();
 
@@ -146,27 +163,46 @@ public:
         return bytes_for_slots(target_slots_);
     }
 
-    bool has(int pool_layer, int expert) const noexcept {
+    int32_t slot_of(int pool_layer, int expert) const noexcept {
         if (!active_.load(std::memory_order_acquire) || !map_ || pool_layer < 0 || expert < 0 || expert >= E_)
-            return false;
+            return -1;
         const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert);
-        return idx < map_size_ && map_[idx].load(std::memory_order_acquire) >= 0;
+        return idx < map_size_ ? map_[idx].load(std::memory_order_acquire) : -1;
     }
 
-    const uint8_t* ptr(int pool_layer, int expert, size_t plane, size_t* slab_tail = nullptr) const noexcept {
-        if (!active_.load(std::memory_order_acquire) || !map_ || pool_layer < 0 || expert < 0 || expert >= E_)
-            return nullptr;
-        const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert);
-        if (idx >= map_size_) return nullptr;
-        const int32_t slot = map_[idx].load(std::memory_order_acquire);
+    bool is_slot_pinned(int32_t slot) const noexcept {
+        if (slot < 0) return false;
+        const size_t s = static_cast<size_t>(slot);
+        return s < slot_pinned_.size() && slot_pinned_[s] != 0;
+    }
+
+    bool has(int pool_layer, int expert) const noexcept {
+        return slot_of(pool_layer, expert) >= 0;
+    }
+
+    const uint8_t* ptr(int pool_layer, int expert, size_t plane,
+                       size_t* slab_tail = nullptr, bool require_pinned = false) const noexcept {
+        const int32_t slot = slot_of(pool_layer, expert);
         if (slot < 0) return nullptr;
         const size_t s = static_cast<size_t>(slot);
+        if (require_pinned && (s >= slot_pinned_.size() || slot_pinned_[s] == 0)) return nullptr;
         if (slab_tail) *slab_tail = s < slab_tail_.size() ? slab_tail_[s] : 0;
         if (plane == 0) return s < gate_ptrs_.size() ? gate_ptrs_[s] : nullptr;
         if (plane == 1) return s < up_ptrs_.size() ? up_ptrs_[s] : nullptr;
         if (plane == 2) return s < down_ptrs_.size() ? down_ptrs_[s] : nullptr;
         return nullptr;
     }
+
+    // Exclusive L1<->L2 swap-back recycling over DMA-pinned slots.
+    // `dst_slot` stays unmapped while swap_stream D2H writes the evicted L1
+    // expert; `src_slot` is quarantined on commit and only returned to the free
+    // list at the next quiescent finish_async_step() when zero CPU workers run.
+    int32_t acquire_swap_spare() noexcept;
+    void release_unused_swap_spare(int32_t slot) noexcept;
+    uint8_t* writable_ptr(int32_t slot, size_t plane) noexcept;
+    void commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
+                     int promo_pl, int promo_e, int32_t src_slot) noexcept;
+    void reclaim_quarantined_spares() noexcept;
 
     // Populates `out` for cold routed experts resident in pinned L2.
     // When `allow_partial` is false, requires EVERY cold expert in `routes` to be
@@ -219,6 +255,7 @@ private:
     void stop_worker();
 
     static std::shared_ptr<uint8_t> alloc_pinned(size_t bytes);
+    static std::shared_ptr<uint8_t> alloc_pageable(size_t bytes);
 
     void populate_loop(std::stop_token stop,
                        const std::vector<std::shared_ptr<const ExpertStore>>& stores,
@@ -232,6 +269,7 @@ private:
     size_t unit_down_ = 0;
     size_t floor_bytes_ = 0;
     int target_slots_ = 0;
+    int pinned_slots_cap_ = 0;
 
     std::atomic<bool> active_{false};
     std::atomic<bool> packing_{false};
@@ -245,11 +283,15 @@ private:
     std::vector<double> pending_heat_;
     std::atomic<bool> heat_dirty_{false};
     std::vector<Slab> slabs_;
+    Slab swap_spare_slab_;
+    std::vector<int32_t> swap_free_slots_;
+    std::vector<int32_t> quarantine_spares_;
     std::vector<const uint8_t*> gate_ptrs_;
     std::vector<const uint8_t*> up_ptrs_;
     std::vector<const uint8_t*> down_ptrs_;
+    std::vector<uint8_t> slot_pinned_;
     // Number of subsequent slots in the same allocation, published with map_.
-    static_assert(std::max(kSlabSlots, kTrickleSlabSlots) - 1 <= std::numeric_limits<uint8_t>::max());
+    static_assert(std::max({kSlabSlots, kTrickleSlabSlots, kSwapSpareSlots}) - 1 <= std::numeric_limits<uint8_t>::max());
     std::vector<uint8_t> slab_tail_;
     std::vector<int32_t> slot_to_gid_;
     std::jthread worker_;

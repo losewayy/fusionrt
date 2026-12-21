@@ -1780,7 +1780,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.aux_join_event(), 0));
         }
         if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_pcie, stream));
-        pool->async_ring->launch_wait_done(pool_layer_index, stream, pool->profile_async_wait);
+        pool->async_ring->launch_wait_done(pool_layer_index, stream, pool->profile_async_wait || ctx.spec_profile.enabled);
         const bool add_residual = !router_scale.data && !prenormalized;
         if (ranked) {
             const auto* shared = shared_async ? sh_async_out.ptr<float>()

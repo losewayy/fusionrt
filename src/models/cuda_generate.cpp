@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 
@@ -370,6 +371,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     auto tp1 = std::chrono::high_resolution_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
     // Measure VRAM/PCIe/CPU routing hit rates over decode/verify only.
+    const char* spec_prof_env = std::getenv("FUSIONRT_SPEC_PROFILE");
+    const bool spec_prof = spec_prof_env && spec_prof_env[0] == '1' && spec_prof_env[1] == '\0';
+    struct SpecProfileScope {
+        CudaContext& ctx;
+        bool prev;
+        SpecProfileScope(CudaContext& c, bool enable) : ctx(c), prev(c.spec_profile.enabled) {
+            ctx.spec_profile.reset(enable);
+        }
+        ~SpecProfileScope() { ctx.spec_profile.enabled = prev; }
+    } spec_profile_scope{ctx, spec_prof};
     if (stats) {
         route_counters.counters.reset();
         // Decode commits advance the ring. Snapshot prompt coverage before the first step.
@@ -394,6 +405,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool replayed = executor_->decode(ctx, *request, pos++, use_graph, greedy, first_step,
                                                 nullptr, true, &wrote_history);
         used_cuda_graph |= replayed;
+        return replayed;
     };
     auto emit = [&](int32_t token) {
         if (cancelled()) return false;
@@ -432,12 +444,23 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             return e && e[0] == '1';
         }();
         for (int step = 1; step < max_new_tokens; ++step) {
-            const auto ts0 = dprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            decode(step == 1);
+            const auto ts0 = (dprof || spec_prof) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool replayed = decode(step == 1);
             if (!wrote_history) executor_->store_token_history(ctx, pos);
-            if (dprof) {
+            if (dprof || spec_prof) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                if (ms > 40.0 || step <= 3) {
+                if (spec_prof) {
+                    auto& wp = ctx.spec_profile.widths[1];
+                    if (step == 1) {
+                        ++wp.capture_calls;
+                    } else {
+                        ++wp.calls;
+                        if (replayed) ++wp.graph_calls;
+                        wp.verify_ms += ms;
+                        ++wp.tokens_emitted;
+                    }
+                }
+                if (dprof && (ms > 40.0 || step <= 3)) {
                     std::cerr << "[DEC_STEP step=" << step << " pos=" << pos << " reuse=" << (reuse ? 1 : 0) << "] " << ms << "ms\n";
                 }
             }
@@ -456,7 +479,20 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (need_set_token) {
                 executor_->set_token(ctx, &next_tok);
             }
-            decode(step == 0);
+            const auto ts0 = spec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool replayed = decode(step == 0);
+            if (spec_prof) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                auto& wp = ctx.spec_profile.widths[1];
+                if (step == 0) {
+                    ++wp.capture_calls;
+                } else {
+                    ++wp.calls;
+                    if (replayed) ++wp.graph_calls;
+                    wp.verify_ms += ms;
+                    ++wp.tokens_emitted;
+                }
+            }
             if (should_force_think_close()) {
                 target_step.finish(true);
                 next_tok = options.think_close_id;
@@ -566,6 +602,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         AdaptiveDraft window(options.adaptive_draft.value_or(partial_offload) && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
+        const char* pin_df2_env = std::getenv("FUSIONRT_DFLASH2_PIN_GRAPH");
+        const bool pin_df2_graph = pin_df2_env && pin_df2_env[0] == '1' && pin_df2_env[1] == '\0';
         bool prepared_width[9]{};
         bool retried_width[9]{};
         // The executor's batch limit bounds memory; measured costs price offload.
@@ -791,7 +829,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     }
                 }
             } else if (provider && limit > 0) {
-                if (profile_verify || window.enabled() || hybrid_sam) proposal_start = std::chrono::steady_clock::now();
+                if (profile_verify || spec_prof || window.enabled() || hybrid_sam) proposal_start = std::chrono::steady_clock::now();
                 if (hybrid_sam && limit >= SamDraftGate::max_draft) {
                     const int sam_w = hybrid_sam->propose(tokens, SamDraftGate::max_draft, input, options.cancel,
                                                           nullptr, kHybridSamMinMatch, SamDraftGate::max_draft);
@@ -834,10 +872,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                             }
                         }
                     }
-                    if (profile_verify) {
-                        ++draft_calls;
-                        draft_total_ms += std::chrono::duration<double, std::milli>(
+                    if (profile_verify || spec_prof) {
+                        const double dms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - proposal_start).count();
+                        if (profile_verify) {
+                            ++draft_calls;
+                            draft_total_ms += dms;
+                        }
+                        if (spec_prof) {
+                            if (ctx.spec_profile.draft_calls == 0 && ctx.spec_profile.draft_capture_calls == 0) {
+                                ++ctx.spec_profile.draft_capture_calls;
+                            } else {
+                                ++ctx.spec_profile.draft_calls;
+                                ctx.spec_profile.draft_ms += dms;
+                            }
+                        }
                     }
                 }
             } else if (sam) {
@@ -914,7 +963,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const int width = proposed + 1;
             const bool layered_verify = (provider || native_mtp || sam) && use_graph &&
                                         executor_->supports_split_cuda_graph() &&
-                                        (provider ? (AdaptiveDraft::bucket(width) && (window.enabled() || width == 8))
+                                        (provider ? ((AdaptiveDraft::bucket(width) && (window.enabled() || width == 8)) ||
+                                                     (pin_df2_graph && width >= 2 && width <= 8))
                                                   : (width >= 2 && width <= 8));
             if (layered_verify && !prepared_width[width]) {
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
@@ -928,10 +978,23 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 &verify_topk_vals, &verify_topk_ids,
                 options.sampling.repeat_penalty, options.sampling.repeat_last_n, tokens};
             bool verify_freshly_captured = false;
+            const auto spec_verify_t0 = spec_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
                              (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr, &verify_freshly_captured);
+            if (spec_prof && width >= 1 && width <= 9) {
+                const double spec_verify_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - spec_verify_t0).count();
+                auto& wp = ctx.spec_profile.widths[static_cast<size_t>(width)];
+                if (verify_freshly_captured) {
+                    ++wp.capture_calls;
+                } else {
+                    ++wp.calls;
+                    if (verify_used_graph) ++wp.graph_calls;
+                    wp.verify_ms += spec_verify_ms;
+                }
+            }
             // Keep adapting even when image-relative verification falls back to eager.
             const bool eager_positions = !verify_used_graph && provider && rope_offset != 0;
             if (!round_used_hybrid_sam && window.enabled() && (verify_used_graph || eager_positions) &&
@@ -1145,6 +1208,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (!accepted || !running) break;
             }
             if (!round_used_hybrid_sam && window.enabled()) window.observe_round(draft_confs, accepted_count);
+            if (spec_prof && !verify_freshly_captured && width >= 1 && width <= 9) {
+                auto& wp = ctx.spec_profile.widths[static_cast<size_t>(width)];
+                wp.accepted += accepted_count;
+                wp.tokens_emitted += 1 + accepted_count;
+            }
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retain_rows && retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
@@ -1227,6 +1295,60 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
     }
     target_step.finish(true);
+    if (spec_prof) {
+        weights_->finish_moe_async_step(ctx, true);
+        const auto& sp = ctx.spec_profile;
+        char buf[512];
+        const double draft_steady_ms = sp.draft_calls > 0 ? sp.draft_ms / static_cast<double>(sp.draft_calls) : 0.0;
+        std::snprintf(buf, sizeof(buf),
+                      "[SPEC_PROFILE] draft calls=%d steady_ms=%.3f capture_calls=%d\n",
+                      sp.draft_calls, draft_steady_ms, sp.draft_capture_calls);
+        std::clog << buf;
+        for (int i = 0; i < sp.num_pools; ++i) {
+            const auto& p = sp.pools[static_cast<size_t>(i)];
+            const double unit_kib = static_cast<double>(p.slot_weight_bytes) / 1024.0;
+            const double vram_pct = p.total_routes > 0 ? 100.0 * static_cast<double>(p.vram_routes) / static_cast<double>(p.total_routes) : 0.0;
+            const double cpu_pct = p.total_routes > 0 ? 100.0 * static_cast<double>(p.cpu_routes) / static_cast<double>(p.total_routes) : 0.0;
+            const double dedup_hot = p.unique_hot > 0 ? static_cast<double>(p.vram_routes) / static_cast<double>(p.unique_hot) : 0.0;
+            const double dedup_cold = p.unique_cold > 0 ? static_cast<double>(p.cpu_routes) / static_cast<double>(p.unique_cold) : 0.0;
+            const double cold_l2_pct = p.unique_cold > 0 ? 100.0 * static_cast<double>(p.unique_cold_l2) / static_cast<double>(p.unique_cold) : 0.0;
+            const double cold_mmap_pct = p.unique_cold > 0 ? 100.0 * static_cast<double>(p.unique_cold_mmap) / static_cast<double>(p.unique_cold) : 0.0;
+            const double wait_ms = static_cast<double>(p.wait_ns) / 1e6;
+            const double cpu_uniq_mib = static_cast<double>(p.cpu_unique_bytes) / (1024.0 * 1024.0);
+            const double swap_h2d_mib = static_cast<double>(p.swap_h2d_bytes) / (1024.0 * 1024.0);
+            std::snprintf(buf, sizeof(buf),
+                          "[SPEC_PROFILE] pool=%d dtype=%s layers=%d l1=%d l2=%d unit_kib=%.1f routes=%lld "
+                          "vram=%.2f%% cpu=%.2f%% uniq_hot=%lld uniq_cold=%lld dedup_hot=%.2f dedup_cold=%.2f "
+                          "cold_l2=%.2f%% cold_mmap=%.2f%% wait_ms=%.3f cpu_uniq_mib=%.2f swap_h2d_mib=%.2f\n",
+                          i, dtype_name(p.dtype_gate), p.num_layers, p.l1_slots, p.pinned_l2_slots, unit_kib,
+                          static_cast<long long>(p.total_routes), vram_pct, cpu_pct,
+                          static_cast<long long>(p.unique_hot), static_cast<long long>(p.unique_cold),
+                          dedup_hot, dedup_cold, cold_l2_pct, cold_mmap_pct,
+                          wait_ms, cpu_uniq_mib, swap_h2d_mib);
+            std::clog << buf;
+        }
+        for (size_t m = 1; m < sp.widths.size(); ++m) {
+            const auto& w = sp.widths[m];
+            if (w.calls == 0 && w.capture_calls == 0 && w.total_routes == 0) continue;
+            const int tot_steps = w.calls + w.capture_calls;
+            const double mean_ms = w.calls > 0 ? w.verify_ms / static_cast<double>(w.calls) : 0.0;
+            const double wait_ms_step = tot_steps > 0 ? (static_cast<double>(w.wait_ns) / 1e6) / static_cast<double>(tot_steps) : 0.0;
+            const double mean_tok = w.calls > 0 ? static_cast<double>(w.tokens_emitted) / static_cast<double>(w.calls) : 0.0;
+            const double ms_per_tok = w.tokens_emitted > 0 ? w.verify_ms / static_cast<double>(w.tokens_emitted) : 0.0;
+            const double vram_pct = w.total_routes > 0 ? 100.0 * static_cast<double>(w.vram_routes) / static_cast<double>(w.total_routes) : 0.0;
+            const double u_hot_step = tot_steps > 0 ? static_cast<double>(w.unique_hot) / static_cast<double>(tot_steps) : 0.0;
+            const double u_cold_step = tot_steps > 0 ? static_cast<double>(w.unique_cold) / static_cast<double>(tot_steps) : 0.0;
+            const double u_mmap_step = tot_steps > 0 ? static_cast<double>(w.unique_cold_mmap) / static_cast<double>(tot_steps) : 0.0;
+            const double cpu_mib_step = tot_steps > 0 ? (static_cast<double>(w.cpu_unique_bytes) / (1024.0 * 1024.0)) / static_cast<double>(tot_steps) : 0.0;
+            std::snprintf(buf, sizeof(buf),
+                          "[SPEC_PROFILE] width M=%zu calls=%d cap=%d graph=%d mean_ms=%.3f wait_ms_per_step=%.3f "
+                          "mean_tok=%.2f ms_per_tok=%.3f vram=%.2f%% u_hot_per_step=%.1f u_cold_per_step=%.1f "
+                          "u_mmap_per_step=%.1f cpu_mib_per_step=%.2f\n",
+                          m, w.calls, w.capture_calls, w.graph_calls, mean_ms, wait_ms_step,
+                          mean_tok, ms_per_tok, vram_pct, u_hot_step, u_cold_step, u_mmap_step, cpu_mib_step);
+            std::clog << buf;
+        }
+    }
     if (!cancelled()) {
         // The most recently sampled token has not been forwarded into KV/SSM state.
         if (reuse) {

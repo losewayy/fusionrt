@@ -101,6 +101,79 @@ struct CudaMoeRouteCounters {
     void reset() { total = vram = pcie = cpu = decode_windows = 0; }
 };
 
+struct CudaSpecPoolProfile {
+    const void* pool_key = nullptr;
+    DType dtype_gate = DType::F32;
+    int num_layers = 0;
+    int l1_slots = 0;
+    int pinned_l2_slots = 0;
+    size_t slot_weight_bytes = 0;
+    int64_t step_layers = 0;       // layer invocations recorded
+    int64_t total_routes = 0;
+    int64_t vram_routes = 0;
+    int64_t pcie_routes = 0;
+    int64_t cpu_routes = 0;
+    int64_t unique_hot = 0;        // unique VRAM experts summed across layer steps
+    int64_t unique_cold = 0;       // unique cold experts summed across layer steps
+    int64_t unique_cold_l2 = 0;    // subset of unique_cold present in pinned_l2
+    int64_t unique_cold_mmap = 0;  // subset of unique_cold NOT in pinned_l2 (unpinned mmap)
+    uint64_t wait_ns = 0;          // GPU spin-wait inside k_moe_async_wait_done
+    uint64_t swap_h2d_bytes = 0;   // swap/admit H2D bytes
+    uint64_t cpu_unique_bytes = 0; // unique_cold * slot_weight_bytes
+    uint64_t cpu_route_bytes = 0;  // cpu_routes * slot_weight_bytes
+};
+
+struct CudaSpecWidthProfile {
+    int calls = 0;
+    int capture_calls = 0;
+    int graph_calls = 0;
+    int64_t tokens_emitted = 0;
+    int64_t accepted = 0;
+    double verify_ms = 0.0;        // steady-state only (excludes capture_calls)
+    uint64_t wait_ns = 0;          // sum of pool wait_ns at this M
+    int64_t total_routes = 0;
+    int64_t vram_routes = 0;
+    int64_t cpu_routes = 0;
+    int64_t unique_hot = 0;
+    int64_t unique_cold = 0;
+    int64_t unique_cold_l2 = 0;
+    int64_t unique_cold_mmap = 0;
+    uint64_t cpu_unique_bytes = 0;
+};
+
+struct CudaSpecProfile {
+    bool enabled = false;
+    std::array<CudaSpecPoolProfile, 4> pools{};
+    int num_pools = 0;
+    std::array<CudaSpecWidthProfile, 10> widths{}; // indexed by M in [1..9]
+    int draft_calls = 0;
+    int draft_capture_calls = 0;
+    double draft_ms = 0.0;
+    void reset(bool enable) noexcept {
+        *this = {};
+        enabled = enable;
+    }
+    CudaSpecPoolProfile* find_or_add_pool(const void* key, DType dt, int layers,
+                                          int l1, int l2, size_t unit_bytes) noexcept {
+        for (int i = 0; i < num_pools; ++i) {
+            if (pools[i].pool_key == key) {
+                pools[i].pinned_l2_slots = l2;
+                return &pools[i];
+            }
+        }
+        if (num_pools >= static_cast<int>(pools.size())) return nullptr;
+        auto& p = pools[num_pools++];
+        p = {};
+        p.pool_key = key;
+        p.dtype_gate = dt;
+        p.num_layers = layers;
+        p.l1_slots = l1;
+        p.pinned_l2_slots = l2;
+        p.slot_weight_bytes = unit_bytes;
+        return &p;
+    }
+};
+
 struct CudaArenaExhausted : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -305,6 +378,7 @@ public:
     CudaMoeTiming* moe_timing = nullptr;
     MoeRouteTrace* moe_route_trace = nullptr;
     CudaMoeRouteCounters* moe_route_counters = nullptr;
+    CudaSpecProfile spec_profile{};
     void set_cpu_threads(int threads, bool spread_affinity = false);
     void set_cpu_moe_q8(bool enabled) { cpu_moe_q8_ = enabled; }
     bool cpu_moe_q8() const { return cpu_moe_q8_; }
