@@ -739,6 +739,28 @@ void configure_cuda_model_profile(CudaContext& ctx, FusionModel& model, const Pr
     model.set_device_profile(ctx, device_profile);
 }
 
+// Streamed vision weights share scratch with generation. Plan the model and
+// draft first so an optional resident encoder cannot displace MoE experts.
+std::unique_ptr<VisionEncoder> load_cuda_vision(CudaContext& ctx, FusionModel& model, FusionModel* draft,
+                                                const VisionEncoder::WeightPlan& plan) {
+    const auto placed = model.cuda_placement();
+    const int hidden = model.config().dense.hidden_size;
+    const auto stream = [&](const char* reason) {
+        auto vision = VisionEncoder::create_streamed(ctx, plan, hidden);
+        std::clog << "auto-config: streaming vision encoder (" << (plan.bytes() >> 20)
+                  << " MiB) layer-by-layer via scratch arena (" << reason << ")\n";
+        return vision;
+    };
+    if (placed && placed->moe_global_arena && placed->gpu_resident_experts < placed->total_experts)
+        return stream("0 MiB permanent VRAM; preserves MoE L1 slots and prefix cache");
+    const size_t reserve = model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0);
+    try {
+        return std::make_unique<VisionEncoder>(ctx, plan, hidden, reserve);
+    } catch (const std::exception& e) {
+        return stream(e.what());
+    }
+}
+
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
                      size_t attached_device_bytes = 0, const FusionModel* draft = nullptr,
                      bool speculative_graph = false) {
@@ -1304,26 +1326,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
                 ctx.set_prefill_batch(auto_ubatch);
         }
-        if (cmd == "serve" && !mmproj.empty()) {
-            const auto placed = model.cuda_placement();
-            const bool partial_moe = placed && placed->moe_global_arena &&
-                                     placed->gpu_resident_experts < placed->total_experts;
-            if (partial_moe) {
-                vision = VisionEncoder::create_streamed(ctx, vision_plan, model.config().dense.hidden_size);
-                std::clog << "auto-config: streaming vision encoder (" << (mmproj_bytes >> 20)
-                          << " MiB) layer-by-layer via scratch arena (0 MiB permanent VRAM; preserves MoE L1 slots and prefix cache)\n";
-            } else {
-                const size_t reserve = model.cuda_generation_reserve_bytes() +
-                                       (draft ? draft->cuda_generation_reserve_bytes() : 0);
-                try {
-                    vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size, reserve);
-                } catch (const std::exception& e) {
-                    vision = VisionEncoder::create_streamed(ctx, vision_plan, model.config().dense.hidden_size);
-                    std::clog << "auto-config: streaming vision encoder (" << (mmproj_bytes >> 20)
-                              << " MiB) layer-by-layer via scratch arena (" << e.what() << ")\n";
-                }
-            }
-        }
+        if (cmd == "serve" && !mmproj.empty())
+            vision = load_cuda_vision(ctx, model, draft.get(), vision_plan);
     };
     if (cmd != "serve" || !lazy) load_cuda_assets();
     if (vocabulary.valid()) vocabulary.get();
@@ -2325,8 +2329,9 @@ int cmd_run(int argc, char** argv) {
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj or supported embedded vision weights");
     if (!mmproj.empty() && chat_mode)
         throw std::invalid_argument("--mmproj requires non-interactive run");
-    if (!image_paths.empty() && speculative.enabled() && !(backend_s == "cuda" && speculative.mtp))
-        throw std::invalid_argument("Image input requires standard decoding or CUDA native MTP");
+    if (!image_paths.empty() && speculative.enabled() &&
+        (backend_s != "cuda" || !ServeSpeculation::supports_images(speculative.mtp, speculative.dflash2_checkpoint)))
+        throw std::invalid_argument("Image input requires standard decoding, CUDA native MTP or CUDA DFlash 2");
     speculative.validate(!model_path.empty(), backend_s == "cuda" && !chat_mode);
     if (json_grammar && chat_mode) throw std::invalid_argument("JSON grammar requires non-interactive run");
     if (speculative.enabled() && chat_mode)
@@ -2386,11 +2391,8 @@ int cmd_run(int argc, char** argv) {
             model.set_mtp_draft_head(speculative.mtp_draft_head);
             configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
             draft = load_draft_model(ctx, tok, speculative, max_seq);
-            const size_t mmproj_bytes = vision_plan.bytes();
             const auto draft_bytes = dflash2_attachment_bytes(speculative.dflash2_checkpoint);
-            if (draft_bytes > std::numeric_limits<size_t>::max() - mmproj_bytes)
-                throw std::overflow_error("CUDA attachment budget overflow");
-            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes + draft_bytes, draft.get(), draft_bytes != 0);
+            load_cuda_model(ctx, model, model_path, max_seq, draft_bytes, draft.get(), draft_bytes != 0);
             if (!speculative.dflash2_checkpoint.empty())
                 model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
             if (!ubatch) {
@@ -2403,10 +2405,10 @@ int cmd_run(int argc, char** argv) {
         }
         std::unique_ptr<VisionEncoder> vision;
         if (!mmproj.empty()) {
-            const size_t reserve = model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0);
-            const int hidden = model.config().dense.hidden_size;
-            if (model_path.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, hidden, 0, reserve);
-            else vision = std::make_unique<VisionEncoder>(ctx, vision_plan, hidden, reserve);
+            if (model_path.empty())
+                vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, 0,
+                                                         model.cuda_generation_reserve_bytes());
+            else vision = load_cuda_vision(ctx, model, draft.get(), vision_plan);
         }
         const bool use_graph = graph_option.value_or(model.recommended_cuda_graph());
         const bool stop_on_eos = !model_path.empty() && !ignore_eos;

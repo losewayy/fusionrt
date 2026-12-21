@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 
 namespace fusionrt {
 
@@ -56,7 +57,10 @@ struct ServeSpeculation {
 
     // Feature drafts see the image-conditioned target activations. A separate
     // text model and token lookup only see placeholders.
-    bool supports_images() const { return mtp || !dflash2_checkpoint.empty(); }
+    static bool supports_images(bool native_mtp, std::string_view dflash2) {
+        return native_mtp || !dflash2.empty();
+    }
+    bool supports_images() const { return supports_images(mtp, dflash2_checkpoint); }
 
     GenerationOptions for_inputs(std::span<const InputEmbedding> embeds) const {
         GenerationOptions options;
