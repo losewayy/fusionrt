@@ -1277,7 +1277,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     };
     const SaveFprofOnExit save_fprof_on_exit{
         model,
-        placement.save_heat_profile,
+        preflight ? std::string{} : placement.save_heat_profile,
         (cmd == "serve" || cmd == "chat") && !placement.no_heat_profile && !preflight
             ? cli::default_fprof_cache_path(path) : std::string{}};
     model.set_num_slots(slots);
@@ -1293,13 +1293,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     model.set_mtp_draft_head(speculative.mtp_draft_head);
     configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
     const size_t dflash2_bytes = cmd == "serve" ? dflash2_attachment_bytes(speculative.dflash2_checkpoint) : 0;
-    const auto with_draft = [dflash2_bytes](size_t bytes) {
-        if (bytes > std::numeric_limits<size_t>::max() - dflash2_bytes)
-            throw std::overflow_error("CUDA attachment budget overflow");
-        return bytes + dflash2_bytes;
-    };
+    const auto vision_plan = VisionEncoder::plan_weights(mmproj);
+    const size_t mmproj_bytes = vision_plan.bytes();
+    // Serve can stream the encoder after placement. Inspect counts resident weights.
+    const size_t attached_bytes = cmd == "serve" ? dflash2_bytes : mmproj_bytes;
     if (preflight) {
-        const size_t attached_bytes = with_draft(mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj));
         const auto report = model.preflight_cuda_gguf(ctx, path, max_seq, attached_bytes, scratch_mib << 20, dflash2_bytes != 0);
         std::cout << JsonValue(cuda_placement_json(report)).dump(0) << '\n';
         return 0;
@@ -1307,17 +1305,12 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "inspect" && !vocabulary.valid()) load_tokenizer(tokenizer, path);
     std::unique_ptr<FusionModel> draft;
     std::unique_ptr<VisionEncoder> vision;
-    const auto vision_plan = VisionEncoder::plan_weights(mmproj);
-    const size_t mmproj_bytes = vision_plan.bytes();
-
-    const bool can_stream_vision = cmd == "serve" && !mmproj.empty();
     auto load_cuda_assets = [&] {
         vision.reset();
         draft.reset();
         if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
         serve_placement.apply(ctx, model);
         if (!speculative.draft_path.empty()) draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
-        const size_t attached_bytes = with_draft(can_stream_vision ? 0 : mmproj_bytes);
         load_cuda_model(ctx, model, path, max_seq, attached_bytes, draft.get(), dflash2_bytes != 0);
         if (cmd == "serve" && !speculative.dflash2_checkpoint.empty())
             model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);

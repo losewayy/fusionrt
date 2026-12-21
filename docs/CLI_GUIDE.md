@@ -379,7 +379,7 @@ fusionrt serve --model /path/to/model.gguf --no-spec-mtp --no-mmproj
 fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --preflight
 ```
 
-`serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。JSON 中的 `host_kv_budget_bytes` 与 `host_checkpoint_budget_bytes` 报告本次采用的主机 KV 溢出与递归状态检查点预算（显式或自适应）。
+`serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。对支持按层上传视觉权重的 CUDA 服务，`attached_device_bytes` 包含 DFlash 2 的预留量。视觉编码器在主模型放置后才决定常驻或按层上传，因此它的权重不计入该字段。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。JSON 中的 `host_kv_budget_bytes` 与 `host_checkpoint_budget_bytes` 报告本次采用的主机 KV 溢出与递归状态检查点预算（显式或自适应）。
 
 ### CUDA 预填充诊断
 
