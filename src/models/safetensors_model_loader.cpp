@@ -1424,6 +1424,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         }
     }
 
+    double yarn_amplitude = 1.0;
     auto& mla = out.cfg.dense.mla;
     if (is_mla) {
         mla.query_rank = get_int("q_lora_rank", 0);
@@ -1464,15 +1465,33 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     } else {
         std::string rtype = obj_string(rope_cfg_src, "rope_type", obj_string(rope_cfg_src, "type", "default"));
         if (rtype != "default" && rtype != "none" && rtype != "mrope") {
+            const double original = obj_number(rope_cfg_src, "original_max_position_embeddings",
+                                               static_cast<float>(raw_max_pos));
+            const double factor = obj_number(rope_cfg_src, "factor",
+                rtype == "yarn" && original > 0 ? static_cast<float>(raw_max_pos / original) : 1.0f);
             out.rope_factors = compute_gqa_rope_factors(
                 rtype, out.cfg.dense.rope_theta, rot_dim_st,
-                obj_number(rope_cfg_src, "factor", 1.0f),
+                factor,
                 obj_number(rope_cfg_src, "low_freq_factor", 1.0f),
                 obj_number(rope_cfg_src, "high_freq_factor", 4.0f),
-                obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(raw_max_pos)),
+                original,
                 obj_number(rope_cfg_src, "beta_fast", 32.0f),
                 obj_number(rope_cfg_src, "beta_slow", 1.0f),
                 out.cfg.dense.partial_rotary_factor);
+            if (rtype == "yarn") {
+                const auto it = rope_cfg_src->find("attention_factor");
+                if (it != rope_cfg_src->end() && !it->second.is_null()) {
+                    yarn_amplitude = obj_number(rope_cfg_src, "attention_factor", 1.0f);
+                } else if (factor > 1.0) {
+                    // Transformers _compute_yarn_parameters scales both sin and cos.
+                    const double m = obj_number(rope_cfg_src, "mscale", 0.0f);
+                    const double all = obj_number(rope_cfg_src, "mscale_all_dim", 0.0f);
+                    const double gain = 0.1 * std::log(factor);
+                    yarn_amplitude = m && all ? (1.0 + m * gain) / (1.0 + all * gain) : 1.0 + gain;
+                }
+                if (!(yarn_amplitude > 0.0) || !std::isfinite(yarn_amplitude))
+                    throw std::runtime_error("Invalid Safetensors YaRN attention factor");
+            }
         }
     }
 
@@ -1583,6 +1602,15 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const int layer_nkv = layer_is_swa ? swa_nkv : nkv;
         const int layer_hd = layer_is_swa ? swa_hd : hd;
         const int layer_vhd = layer_is_swa ? swa_vhd : full_vhd;
+        if (!L.no_rope && yarn_amplitude != 1.0) {
+            // Full RoPE scales Q and K uniformly, so fold both factors into QK scores.
+            if (rot_dim_st != layer_hd || (layer_is_swa && swa_rope_parameters))
+                throw std::runtime_error("YaRN attention scaling requires uniform full-head RoPE");
+            const double scale = query_pre_attn_scale > 0 ? query_pre_attn_scale : 1.0 / std::sqrt(layer_hd);
+            L.attention_scale = static_cast<float>(scale * yarn_amplitude * yarn_amplitude);
+            if (!(L.attention_scale > 0.0f) || !std::isfinite(L.attention_scale))
+                throw std::runtime_error("Invalid Safetensors YaRN attention scale");
+        }
         if (layer_nq != nq) L.query_heads = layer_nq;
         if (layer_nkv != nkv) L.kv_heads = layer_nkv;
         if (layer_hd != hd) L.head_dim = layer_hd;

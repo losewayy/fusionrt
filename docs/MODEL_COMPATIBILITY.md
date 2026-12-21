@@ -153,6 +153,8 @@ The `qwen3_5_rope`, `qwen3_5_moe_rope` and `qwen3_next_rope` Safetensors cases s
 
 For the original weights in `tiny` cases, the verifier runs the Transformers model on CPU with FP64 parameters and eager expert dispatch. It requires FP64 output logits before conversion to float32 for comparison. A failed forward or a different output dtype fails the reference check. Individual model operations may still use lower precision internally. The separate reference for dequantized weights uses FP32.
 
+The three Safetensors Llama YaRN cases check default amplitude, explicit `attention_factor` and the `mscale` / `mscale_all_dim` ratio over 96 tokens with an original context of 64. For uniform full-head RoPE the loader folds both amplitudes into the attention score scale. It rejects non-unit scaling on partial heads or distinct sliding-window RoPE parameters. These checks cover standard GQA with the default correction range rounding. GGUF and MLA use separate paths.
+
 The suite checks step logits against the reference using cosine similarity and KL divergence. It also checks the final prefill and prefix-reuse rows against the final step row using cosine similarity. A single token has no prefix split, so the report shows `kv=n/a` and writes `kv_cos: null` in JSON. Top-1 agreement is reported separately. A passing case can still differ in top-1 or in individual float32 values.
 
 The verifier rejects non-finite logits, missing required cosine scores, and mismatches between the requested run, JSON metadata and binary dimensions. It checks each reported step argmax against the corresponding binary row. When a case explicitly selects a Graph setting or KV dtype, the CLI must report that setting. The Graph flag records the configured mode and cannot prove that every step replayed a captured graph. Only explicitly requested and confirmed Q8_0 or NVFP4 KV runs use the low-bit KV tolerances.
@@ -163,10 +165,10 @@ The default scale is `tiny`. Use `--scale all` to mix scales. An empty selection
 
 | Scale | Named cases | Runs |
 |---|---:|---:|
-| `tiny` | 47 | 174 |
+| `tiny` | 50 | 183 |
 | `realdim` | 5 | 17 |
 | `real_layout` | 6 | 12 |
-| **All** | **58** | **203** |
+| **All** | **61** | **212** |
 
 After a successful full run, check coverage and list any top-1 disagreements in PowerShell.
 

@@ -85,6 +85,13 @@ void CudaSessionManager::identify_kv_model() {
     const auto sidecar = config.has_ple() ? file(config.ngram_table_path) : std::filesystem::path{};
     model_disk_identity_ = KvDiskCache::fingerprint_with_sidecar(
         file(paths.front()), sidecar, std::span(paths).subspan(1));
+    if (!model_disk_identity_) return;
+    // Identical checkpoint files can have archives from before YaRN amplitude
+    // was applied. Keep the old identity for models without scaled RoPE scores.
+    for (const auto& layer : weights_.dense_layers()) {
+        if (layer.rope_factors.data && layer.attention_scale > 0.0f)
+            model_disk_identity_ = KvDiskCache::mix(model_disk_identity_, std::bit_cast<uint32_t>(layer.attention_scale));
+    }
 }
 
 void CudaSessionManager::identify_kv_synthetic(uint64_t seed) {

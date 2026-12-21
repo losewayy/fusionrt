@@ -756,7 +756,8 @@ def _save_st_case(out_dir: Path, model: torch.nn.Module, extra_cfg: dict[str, An
     return out_dir
 
 
-def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: str = "F32") -> dict[str, Any]:
+def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: str = "F32",
+                yarn: dict[str, float] | None = None) -> dict[str, Any]:
     if realdim:
         H, L, nq, nkv, hd, inter, V = 1024, 2, 8, 2, 128, 2048, 256
     else:
@@ -771,6 +772,8 @@ def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: 
             "high_freq_factor": 4.0,
             "original_max_position_embeddings": 128,
         }
+    if yarn is not None:
+        rope_params.update(rope_type="yarn", factor=4.0, original_max_position_embeddings=64, **yarn)
     cfg = tf.LlamaConfig(
         vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
         num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
@@ -811,7 +814,9 @@ def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: 
         tensors.append(("rope_freqs.weight", factors, "F32"))
     return {
         "model": model, "arch": "llama", "gguf_meta": meta, "gguf_tensors": tensors,
-        "tokens": [1, 5, 12, 3, 27, 8], "weight_dtype": weight_dtype,
+        # Cross the original 64-position context for YaRN.
+        "tokens": list(range(64)) + list(range(32)) if yarn is not None else [1, 5, 12, 3, 27, 8],
+        "weight_dtype": weight_dtype,
     }
 
 
@@ -2162,6 +2167,11 @@ def make_cases() -> list[CaseSpec]:
     return [
         # --- Tiny full-architecture cases ---
         CaseSpec("llama", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, False), std_backends),
+        CaseSpec("llama_yarn", "tiny", ["st"], "F32", lambda: build_llama(yarn={}), std_backends),
+        CaseSpec("llama_yarn_explicit", "tiny", ["st"], "F32",
+                 lambda: build_llama(yarn={"attention_factor": 1.5}), std_backends),
+        CaseSpec("llama_yarn_ratio", "tiny", ["st"], "F32",
+                 lambda: build_llama(yarn={"mscale": 2.0, "mscale_all_dim": 0.5}), std_backends),
         CaseSpec("llama3_rope", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, True), std_backends),
         *[CaseSpec(f"{arch}_window", "tiny", ["st"], "F32",
                    lambda arch=arch: build_qwen_window(arch), std_backends)
