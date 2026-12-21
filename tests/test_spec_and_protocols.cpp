@@ -1061,6 +1061,13 @@ void test_stage7b_cuda_vision() {
         if (!std::equal(partial.begin(), partial.end(), whole.begin() + plan.text) ||
             whole.back()[0] != plan.text + plan.media + image_rope_offset(split.spans))
             throw std::runtime_error("Image sweep changed rotary positions");
+        // Resume after an image, then process text and another image in
+        // separate sweeps. Cached patches contribute to RoPE only once.
+        const ImagePrefillSuffix history(spans, 7);
+        const auto next = image_rope_positions(7, 5, history.spans, history.rope_offset);
+        if (!std::equal(next.begin(), next.end(), positions.begin() + 7) ||
+            12 + history.rope_offset + image_rope_offset(history.spans) != positions[12][0])
+            throw std::runtime_error("Cached image offset changed the next image or text tail");
 
         constexpr int dim = 8, rows = 2, first = 5;
         HostTensor pos({rows, 4}, DType::I32);

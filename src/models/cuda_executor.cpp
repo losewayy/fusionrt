@@ -629,7 +629,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // eager row limit alone can fit the input while the live tensors overflow.
     if (layered && !ordered_layers.empty() &&
         (count > capacity || (ranked_prompt_ready(weights_) && !sizing_workspace_)) && !capture_mtp_hidden_ &&
-        !layer_trace && !op_trace && !rope_offset && !replay &&
+        !layer_trace && !op_trace && !replay &&
         (inputs_embeds.empty() || (image_window && !gemma_images && image_end == end))) {
         // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
         // execute in a single cold-expert sweep instead of streaming cold weights once per 4K chunk.
@@ -650,7 +650,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const size_t ple_w = weights_.has_per_layer_embeddings()
                 ? static_cast<size_t>(weights_.per_layer_embedding_width())
                 : static_cast<size_t>(weights_.layered_ple_width());
-            const bool use_bf16_res_hc = weights_.config().qwen4exp.enabled() && !qwen4_prefill::active &&
+            // Preserve the FP32 residuals of the offset-aware window path.
+            const bool use_bf16_res_hc = !rope_offset && weights_.config().qwen4exp.enabled() && !qwen4_prefill::active &&
                 !layer_trace && use_fused && !capture_mtp_hidden_ && ctx.info().sm_major >= 8 &&
                 target_rows >= kMoePrefillLayerTileRows;
             const size_t res_hc_elem_bytes = use_bf16_res_hc ? sizeof(uint16_t) : sizeof(float);
@@ -1082,7 +1083,9 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
     // the same layer-major sweep as text-only prompts, then rebase every image
     // onto the suffix. This also keeps the reusable system checkpoint exact.
     std::optional<ImagePrefillSuffix> media;
-    if (!inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace && use_fused &&
+    // Each pass inherits the offset from cached images and advances it only
+    // for images consumed here. The KV cursor always advances by physical rows.
+    if (!inputs_embeds.empty() && !layer_trace && !op_trace && use_fused &&
         !capture_mtp_hidden_ && !ctx.moe_route_trace && !weights_.moe_pools().empty() &&
         CudaTrunkPolicy::from(weights_.config()).is_layered()) {
         const int anchor = save_prefix_checkpoints && prefix_anchor_tokens > start_pos
