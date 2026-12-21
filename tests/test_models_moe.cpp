@@ -1,5 +1,6 @@
 #include "test_temp_directory.h"
 #include "test_support.h"
+#include "test_sam_draft_support.h"
 #include "fusionrt/weight_codec.h"
 #include "test_moe_residency.h"
 #include "test_cuda_static_moe_heat.h"
@@ -435,6 +436,24 @@ void test_cuda_frontier(CudaContext& ctx) {
                   << st1.spec_accepted << '/' << st1.spec_proposed << '\n';
     }
 
+    {
+        // The first MTP round establishes a baseline. The next suffix matches
+        // the corpus with enough room for a full SAM window but no thought room.
+        const std::vector<int32_t> prefix{1, 3, 2, 4, 5, 6};
+        const auto baseline = model.generate_cuda(ctx, prefix, 16);
+        auto limited = mtp;
+        limited.draft_tokens = 1;
+        limited.open_thought = true;
+        limited.thinking_budget = 3;
+        const auto generated = std::span(baseline).subspan(prefix.size());
+        limited.think_close_id = 0;
+        while (std::find(generated.begin(), generated.begin() + 4, limited.think_close_id) != generated.begin() + 4)
+            ++limited.think_close_id;
+        limited.spec_corpus = sam_fixture(prefix, generated);
+        const auto output = model.generate_cuda(ctx, prefix, 16, true, true, nullptr, false, 0, -1, limited);
+        if (output.at(prefix.size() + limited.thinking_budget) != limited.think_close_id)
+            throw std::runtime_error("Hybrid SAM bypassed the native MTP thinking budget");
+    }
     const auto bare_score = model.eval_ppl_cuda(ctx, normal);
     const auto mtp_score = model.eval_ppl_cuda(ctx, normal, true, true, true, 3, 0.0f);
     const auto one_score = model.eval_ppl_cuda(ctx, std::span{normal}.first(2));

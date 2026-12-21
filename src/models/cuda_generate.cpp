@@ -584,10 +584,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         while (running && !cancelled()) {
             const int remaining = max_new_tokens - gen_count;
             const int start = pos;
-            int limit = std::min({remaining - 1, batch_limit - 1, (draft || native_mtp || provider) ? draft_cap :
-                                  sam ? options.spec_ngram : 0});
+            // Reserve the bonus row before choosing a drafter. A hybrid SAM
+            // window may exceed the neural draft depth, but never a forced close.
+            int proposal_room = std::min(remaining, batch_limit) - 1;
             if (in_thought && options.thinking_budget > 0)
-                limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
+                proposal_room = std::min(proposal_room, std::max(0, options.thinking_budget - thinking_tokens - 1));
+            const int sam_max = std::min(proposal_room, SamDraftGate::max_draft);
+            int limit = std::min(proposal_room, (draft || native_mtp || provider) ? draft_cap :
+                                                sam ? options.spec_ngram : 0);
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
@@ -671,9 +675,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     if (!draft_graph || draft_graph_warm) depth_controller.observe_draft(step_ms);
                     else draft_graph_warm = true;
                 }
-            } else if (native_mtp && (limit > 0 || (hybrid_sam && std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft}) >= 4 && speculative_verifications > 0))) {
+            } else if (native_mtp && (limit > 0 || (hybrid_sam && sam_max >= 4 && speculative_verifications > 0))) {
                 if (hybrid_sam) proposal_start = std::chrono::steady_clock::now();
-                const int sam_max = std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft});
                 if (hybrid_sam && sam_max >= 4 && (!auto_mtp_depth || speculative_verifications > 0)) {
                     const int sam_w = hybrid_sam->propose(tokens, sam_max, input, options.cancel,
                                                           nullptr, kHybridSamMinMatch, sam_max);
