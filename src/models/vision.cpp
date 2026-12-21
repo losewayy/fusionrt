@@ -841,7 +841,8 @@ const VisionInfo& VisionEncoder::info() const { return weights_->info; }
 bool VisionEncoder::is_streamed() const { return weights_->streamed; }
 
 VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int max_tokens,
-                                      size_t generation_reserve_bytes, CachedVisionImage* cache) const {
+                                      size_t generation_reserve_bytes, CachedVisionImage* cache,
+                                      bool cache_verified) const {
     const auto runtime = ctx.lock_runtime();
     const auto device = ctx.activate();
     const auto& w = *weights_;
@@ -906,7 +907,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     if (feature_bytes > std::numeric_limits<size_t>::max() / outputs)
         throw std::overflow_error("DeepStack embedding size overflow");
     const auto output_bytes = feature_bytes * outputs;
-    const bool reuse = cache && cache->matches(*this, image);
+    const bool reuse = cache && (cache_verified ? cache->matches_encoder(*this) : cache->matches(*this, image));
     require_vision_memory(ctx, fit_offload::add(output_bytes, reuse ? 0 : plan.extra_bytes), generation_reserve_bytes,
                           "Image embeddings and vision workspace", true);
     output.storage->init(output_bytes);
@@ -1183,7 +1184,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
 #endif
         elastic_host::reclaim_after_inference_phase();
     }
-    if (cache) cache->remember(ctx, *this, image, output);
+    if (cache) output.content_hash = cache->remember(ctx, *this, image, output);
     return output;
 }
 
@@ -1201,12 +1202,14 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
                                    std::span<const size_t> offsets, int context, size_t generation_reserve_bytes,
-                                   std::span<CachedVisionImage> cache, FusionModel* owner) {
+                                   std::span<CachedVisionImage> cache, FusionModel* owner,
+                                   std::span<const uint8_t> cache_verified) {
     VisionPrompt prompt;
     auto embed = [&](size_t i, int pos, int image_context) {
+        const bool verified = i < cache_verified.size() && cache_verified[i] != 0;
         const auto encode = [&] {
             return encoder.encode(ctx, *images[i], image_context, generation_reserve_bytes,
-                                  i < cache.size() ? &cache[i] : nullptr);
+                                  i < cache.size() ? &cache[i] : nullptr, verified);
         };
         try {
             prompt.images.push_back(encode());
@@ -1220,7 +1223,8 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
         const auto& info = encoder.info();
         const bool bidirectional = gemma4_projector(info.projector) && info.output_size != 1536 && info.output_size != 2560;
         prompt.inputs_embeds.push_back({pos, image.rows, bidirectional, {},
-                                       image.grid_width, image.grid_height, image.deepstack});
+                                       image.grid_width, image.grid_height, image.deepstack,
+                                       image.content_hash});
         return static_cast<size_t>(image.rows.shape[0]);
     };
     prompt.tokens = vision_prompt_tokens(encoder.info(), tokenizer, text, images, offsets, context, embed);

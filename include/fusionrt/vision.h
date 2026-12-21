@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
 #include "fusionrt/gguf.h"
 #include "fusionrt/image.h"
 #include "fusionrt/models.h"
@@ -26,6 +29,13 @@ std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeToken
 
 bool has_embedded_safetensors_vision(const std::string& path);
 
+inline constexpr uint64_t kVisionFeatureHashSeed = UINT64_C(14695981039346656037);
+
+inline uint64_t mix_vision_feature_bytes(uint64_t hash, std::span<const uint8_t> bytes) noexcept {
+    for (const auto byte : bytes) hash = (hash ^ byte) * UINT64_C(1099511628211);
+    return hash;
+}
+
 #ifdef FUSIONRT_ENABLE_CUDA
 class SafetensorsCheckpoint;
 class CachedVisionImage;
@@ -36,6 +46,7 @@ struct VisionEmbedding {
     int grid_width = 0, grid_height = 0;
     std::vector<Tensor> deepstack;
     bool reused = false;
+    std::optional<uint64_t> content_hash{};
 };
 
 class VisionEncoder {
@@ -67,7 +78,8 @@ public:
                                                           int text_hidden_size);
     ~VisionEncoder();
     VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens,
-                           size_t generation_reserve_bytes = 0, CachedVisionImage* cache = nullptr) const;
+                           size_t generation_reserve_bytes = 0, CachedVisionImage* cache = nullptr,
+                           bool cache_verified = false) const;
     const VisionInfo& info() const;
     bool is_streamed() const;
 
@@ -90,7 +102,8 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
                                    std::span<const size_t> offsets, int context, size_t generation_reserve_bytes = 0,
-                                   std::span<CachedVisionImage> cache = {}, FusionModel* owner = nullptr);
+                                   std::span<CachedVisionImage> cache = {}, FusionModel* owner = nullptr,
+                                   std::span<const uint8_t> cache_verified = {});
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

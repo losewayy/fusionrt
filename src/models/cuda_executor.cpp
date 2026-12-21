@@ -19,6 +19,7 @@
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
 #include "fusionrt/sampler.h"
+#include "fusionrt/vision.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
@@ -375,18 +376,66 @@ std::vector<CudaPrefixImage> CudaExecutor::prefix_images(CudaContext& ctx,
                                                        std::span<const InputEmbedding> spans) const {
     std::vector<CudaPrefixImage> keys;
     keys.reserve(spans.size());
-    for (const auto& span : spans) {
+    struct PendingRange {
+        size_t key_index = 0;
+        size_t first_host = 0;
+        size_t host_count = 0;
+    };
+    std::vector<PendingRange> pending_ranges;
+    std::vector<HostTensor> hosts;
+    std::vector<std::pair<const void*, size_t>> sources;
+    auto prepare = [&](const Tensor& t) {
+        const auto bytes = t.contiguous_bytes();
+        if (t.backend != Backend::CUDA || (bytes && !t.data))
+            throw std::invalid_argument("Invalid CUDA download source");
+        const auto dims = t.dimensions();
+        HostTensor ht = HostTensor::create({dims.begin(), dims.end()}, t.dtype);
+        ht.desc.name = t.name;
+        hosts.push_back(std::move(ht));
+        sources.emplace_back(t.ptr(), bytes);
+    };
+    for (size_t s = 0; s < spans.size(); ++s) {
+        const auto& span = spans[s];
         // Hash projected content, not placeholder IDs or CUDA addresses. DeepStack
         // inputs affect the trunk independently of the initial image rows.
-        uint64_t hash = UINT64_C(14695981039346656037);
-        const auto mix = [&](const Tensor& t) {
-            const auto host = ctx.download(t);
-            for (const auto byte : host.bytes()) hash = (hash ^ byte) * UINT64_C(1099511628211);
-        };
-        mix(span.rows);
-        for (const auto& t : span.deepstack) mix(t);
+        uint64_t hash = kVisionFeatureHashSeed;
+        if (span.content_hash.has_value()) {
+            hash = *span.content_hash;
+        } else {
+            const size_t first = hosts.size();
+            prepare(span.rows);
+            for (const auto& t : span.deepstack) prepare(t);
+            pending_ranges.push_back({s, first, hosts.size() - first});
+        }
         keys.push_back({span.start, span.start + static_cast<int>(span.rows.shape[0]),
                         span.grid_width, span.grid_height, span.bidirectional, hash});
+    }
+    if (!pending_ranges.empty()) {
+        const auto device = ctx.activate();
+        bool pending_sync = false;
+        struct SyncGuard {
+            CudaContext& ctx;
+            bool& pending;
+            ~SyncGuard() {
+                if (pending) (void)cudaStreamSynchronize(ctx.stream());
+            }
+        } guard{ctx, pending_sync};
+        for (size_t i = 0; i < hosts.size(); ++i) {
+            if (!sources[i].second) continue;
+            pending_sync = true;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hosts[i].storage.data(), sources[i].first,
+                                                sources[i].second, cudaMemcpyDeviceToHost, ctx.stream()));
+        }
+        if (pending_sync) {
+            ctx.synchronize();
+            pending_sync = false;
+        }
+        for (const auto& range : pending_ranges) {
+            uint64_t hash = kVisionFeatureHashSeed;
+            for (size_t i = 0; i < range.host_count; ++i)
+                hash = mix_vision_feature_bytes(hash, hosts[range.first_host + i].bytes());
+            keys[range.key_index].content = hash;
+        }
     }
     return keys;
 }

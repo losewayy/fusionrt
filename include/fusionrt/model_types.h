@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -332,6 +333,7 @@ struct InputEmbedding {
     HostTensor host_rows{};
     int grid_width = 0, grid_height = 0;
     std::span<const Tensor> deepstack{};
+    std::optional<uint64_t> content_hash{};
 };
 
 struct PrefixRestoreStats {

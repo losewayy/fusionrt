@@ -72,7 +72,7 @@ struct ImagePrefillSuffix {
                 rope_offset += image_rope_delta(image);
             } else {
                 spans.push_back({image.start - prefix, image.rows, image.bidirectional, {},
-                                 image.grid_width, image.grid_height, image.deepstack});
+                                 image.grid_width, image.grid_height, image.deepstack, image.content_hash});
             }
         }
     }

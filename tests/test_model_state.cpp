@@ -5,6 +5,8 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_session.h"
 #include "../src/models/cuda_weights.h"
+#include "../src/models/multimodal_positions.h"
+#include "../src/models/vision_cache.h"
 #include "../src/core/batch_sampling.h"
 #include "../src/core/unified_cost_planner.h"
 #include "../src/cuda/sequence/qsa_attention.h"
@@ -224,8 +226,206 @@ double reload_profile_limit(CudaContext& ctx, FusionModel& model, size_t planned
 }  // namespace
 #endif
 
+namespace {
+
+void test_vision_feature_hash_cpu() {
+    auto fnv_ref = [](std::initializer_list<std::span<const uint8_t>> parts) {
+        uint64_t h = UINT64_C(14695981039346656037);
+        for (const auto part : parts)
+            for (const auto b : part) h = (h ^ b) * UINT64_C(1099511628211);
+        return h;
+    };
+    const auto check = [](bool ok, const char* msg) {
+        if (!ok) throw std::runtime_error(msg);
+    };
+    check(kVisionFeatureHashSeed == UINT64_C(14695981039346656037), "Vision hash seed mismatch");
+    const std::vector<uint8_t> empty;
+    const std::vector<uint8_t> rows{0, 1, 2, 3, 255, 128, 64, 32};
+    const std::vector<uint8_t> rows_alt{0, 1, 2, 3, 254, 128, 64, 32};
+    const std::vector<uint8_t> ds0{10, 20, 30, 40};
+    const std::vector<uint8_t> ds1{99, 88, 77, 66, 55};
+
+    check(mix_vision_feature_bytes(kVisionFeatureHashSeed, empty) == fnv_ref({empty}), "Empty hash mismatch");
+    const uint64_t single = mix_vision_feature_bytes(kVisionFeatureHashSeed, rows);
+    const uint64_t single_alt = mix_vision_feature_bytes(kVisionFeatureHashSeed, rows_alt);
+    check(single == fnv_ref({rows}), "Single buffer hash mismatch");
+    check(single != single_alt, "Same-size different-content buffers collided");
+
+    uint64_t multi = mix_vision_feature_bytes(kVisionFeatureHashSeed, rows);
+    multi = mix_vision_feature_bytes(multi, ds0);
+    multi = mix_vision_feature_bytes(multi, ds1);
+    check(multi == fnv_ref({rows, ds0, ds1}), "Multi-DeepStack hash mismatch");
+
+    uint64_t chunked = kVisionFeatureHashSeed;
+    const std::span<const uint8_t> rows_span(rows);
+    chunked = mix_vision_feature_bytes(chunked, rows_span.first(3));
+    chunked = mix_vision_feature_bytes(chunked, rows_span.subspan(3));
+    check(chunked == single, "Chunked FNV-1a hash diverged");
+
+    Tensor dummy_rows = Tensor::make_contiguous({4, 2}, DType::F32, Backend::CPU, nullptr);
+    const InputEmbedding with_hash{10, dummy_rows, true, {}, 2, 2, {}, multi};
+    const InputEmbedding without_hash{18, dummy_rows, false, {}, 2, 2, {}, std::nullopt};
+    const std::array<InputEmbedding, 2> spans{with_hash, without_hash};
+    const ImagePrefillSuffix suffix(spans, 4);
+    check(suffix.spans.size() == 2 && suffix.spans[0].start == 6 && suffix.spans[0].content_hash == multi &&
+              suffix.spans[1].start == 14 && !suffix.spans[1].content_hash.has_value(),
+          "ImagePrefillSuffix failed to preserve content_hash");
+}
+
+#ifdef FUSIONRT_ENABLE_CUDA
+void test_vision_feature_hash_cuda(CudaContext& ctx) {
+    const auto check = [](bool ok, const char* msg) {
+        if (!ok) throw std::runtime_error(msg);
+    };
+    std::mt19937_64 rng(9041);
+    auto hash_hosts = [](std::span<const HostTensor* const> hosts) {
+        uint64_t h = kVisionFeatureHashSeed;
+        for (const auto* host : hosts) h = mix_vision_feature_bytes(h, host->bytes());
+        return h;
+    };
+    HybridModelConfig exec_cfg;
+    CudaModelWeights exec_weights(exec_cfg);
+    CudaSessionManager exec_sessions(exec_weights, [] {});
+    CudaExecutor executor(exec_weights, exec_sessions);
+
+    auto weight_scope = ctx.weight_arena().scoped_rewind();
+    auto scratch_scope = ctx.scratch_arena().scoped_rewind();
+    const auto h_rows_a = rand_f32({4, 16}, rng, 0.25f);
+    const auto h_rows_b = rand_f32({4, 16}, rng, 0.25f);
+    const auto h_ds0 = rand_f32({4, 16}, rng, 0.2f);
+    const auto h_ds1 = rand_f32({4, 16}, rng, 0.2f);
+    const auto d_rows_a = ctx.upload(h_rows_a, false);
+    const auto d_rows_b = ctx.upload(h_rows_b, false);
+    const auto d_ds0 = ctx.upload(h_ds0, false);
+    const auto d_ds1 = ctx.upload(h_ds1, false);
+    const std::array<Tensor, 2> d_ds_pair{d_ds0, d_ds1};
+
+    const HostTensor* single_a[]{&h_rows_a};
+    const HostTensor* single_b[]{&h_rows_b};
+    const HostTensor* multi_a[]{&h_rows_a, &h_ds0, &h_ds1};
+    const uint64_t ref_single_a = hash_hosts(single_a);
+    const uint64_t ref_single_b = hash_hosts(single_b);
+    const uint64_t ref_multi_a = hash_hosts(multi_a);
+    check(ref_single_a != ref_single_b, "Synthetic image tensors produced identical hash");
+    check(ref_single_a != ref_multi_a, "DeepStack tensors must affect prefix content hash");
+
+    // 1. Fallback path (manual InputEmbedding without content_hash): single, multi-DeepStack, same-size diff, mixed batch.
+    const std::array<InputEmbedding, 4> manual_spans{{
+        {0, d_rows_a, false, {}, 2, 2, {}, std::nullopt},
+        {4, d_rows_b, false, {}, 2, 2, {}, std::nullopt},
+        {8, d_rows_a, false, {}, 2, 2, d_ds_pair, std::nullopt},
+        {12, d_rows_a, false, {}, 2, 2, d_ds_pair, ref_multi_a},
+    }};
+    const auto keys = executor.prefix_images(ctx, manual_spans);
+    check(keys.size() == 4 && keys[0].content == ref_single_a && keys[1].content == ref_single_b &&
+              keys[2].content == ref_multi_a && keys[3].content == ref_multi_a,
+          "prefix_images fallback hash diverged from mix_vision_feature_bytes");
+
+    // 2. Full remember -> restore -> align_vision_cache -> prefix_images pipeline with real VisionEncoder + DeepStack.
+    constexpr int gx = 4, gy = 4, p = 2, h = 16, intermediate = 32, mid = 32, max_tokens = 512;
+    struct Fixture {
+        std::string path = "vision-hash-" + std::to_string(std::random_device{}()) + ".gguf";
+        ~Fixture() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } fixture;
+    const std::map<std::string, GgufMetaValue> meta{
+        {"general.architecture", std::string("clip")}, {"clip.vision.projector_type", std::string("qwen3vl_merger")},
+        {"clip.vision.patch_size", uint32_t{p}}, {"clip.vision.spatial_merge_size", uint32_t{2}},
+        {"clip.vision.embedding_length", uint32_t{h}}, {"clip.vision.attention.head_count", uint32_t{1}},
+        {"clip.vision.block_count", uint32_t{1}}
+    };
+    const auto ones = make_ones_f32({h});
+    const std::vector<std::pair<std::string, HostTensor>> tensors{
+        {"v.patch_embd.weight", rand_f32({h, 3, p, p}, rng)}, {"v.patch_embd.weight.1", rand_f32({h, 3, p, p}, rng)},
+        {"v.position_embd.weight", rand_f32({4, h}, rng)}, {"v.pre_ln.weight", ones}, {"v.post_ln.weight", ones},
+        {"v.blk.0.ln1.weight", ones}, {"v.blk.0.ln2.weight", ones},
+        {"v.blk.0.attn_qkv.weight", rand_f32({3 * h, h}, rng, 0.04f)}, {"v.blk.0.attn_qkv.bias", rand_f32({3 * h}, rng)},
+        {"v.blk.0.attn_out.weight", rand_f32({h, h}, rng, 0.07f)},
+        {"v.blk.0.ffn_up.weight", rand_f32({intermediate, h}, rng, 0.08f)},
+        {"v.blk.0.ffn_gate.weight", rand_f32({intermediate, h}, rng, 0.08f)},
+        {"v.blk.0.ffn_down.weight", rand_f32({h, intermediate}, rng, 0.03f)},
+        {"v.blk.0.ffn_post_norm.weight", ones}, {"v.deepstack.0.norm.weight", make_ones_f32({4 * h})},
+        {"v.deepstack.0.fc1.weight", rand_f32({mid, 4 * h}, rng, 0.04f)},
+        {"v.deepstack.0.fc2.weight", rand_f32({h, mid}, rng, 0.04f)},
+        {"mm.0.weight", rand_f32({mid, 4 * h}, rng, 0.04f)}, {"mm.2.weight", rand_f32({h, mid}, rng, 0.04f)}
+    };
+    std::string error;
+    check(GgufFile::write_v3(fixture.path, meta, tensors, &error), error.c_str());
+    const auto plan = VisionEncoder::plan_weights(fixture.path);
+    VisionEncoder encoder(ctx, plan, h);
+
+    Image img_a{gx * p, gy * p, std::vector<uint8_t>(gx * gy * p * p * 3)};
+    for (auto& byte : img_a.rgb) byte = static_cast<uint8_t>(rng());
+    Image img_b = img_a;
+    img_b.rgb.front() ^= 1;
+
+    auto make_span = [](int start, const VisionEmbedding& emb, bool use_hash) {
+        return InputEmbedding{start, emb.rows, false, {}, emb.grid_width, emb.grid_height, emb.deepstack,
+                              use_hash ? emb.content_hash : std::nullopt};
+    };
+    auto prefix_hash = [&](const VisionEmbedding& emb, bool use_hash) {
+        const std::array<InputEmbedding, 1> sp{make_span(0, emb, use_hash)};
+        return executor.prefix_images(ctx, sp).front().content;
+    };
+
+    std::vector<CachedVisionImage> cache(1);
+    const auto emb_a_miss = encoder.encode(ctx, img_a, max_tokens, 0, &cache[0], false);
+    const uint64_t hash_a_ref = prefix_hash(emb_a_miss, false);
+    check(emb_a_miss.deepstack.size() == 1 && !emb_a_miss.reused, "Expected fresh encode with 1 DeepStack layer");
+    if (emb_a_miss.content_hash.has_value()) {
+        check(*emb_a_miss.content_hash == hash_a_ref && prefix_hash(emb_a_miss, true) == hash_a_ref,
+              "remember() content_hash diverged from fallback D2H hash");
+
+        // Exact pixel change (same dimensions) must never match cache or collide in prefix hash.
+        CachedVisionImage probe_b;
+        const auto emb_b_miss = encoder.encode(ctx, img_b, max_tokens, 0, &probe_b, false);
+        const uint64_t hash_b_ref = prefix_hash(emb_b_miss, false);
+        check(hash_b_ref != hash_a_ref && !cache[0].matches(encoder, img_b),
+              "Changed pixel image collided with cached image");
+        if (emb_b_miss.content_hash.has_value())
+            check(*emb_b_miss.content_hash == hash_b_ref, "Image B content_hash mismatch");
+
+        // Duplicate [A, A] from single cached slot [A].
+        const Image* dup_imgs[]{&img_a, &img_a};
+        const auto dup_mask = align_vision_cache(cache, encoder, dup_imgs);
+        check(cache.size() == 2 && dup_mask.size() == 2 && dup_mask[0] == 1 && dup_mask[1] == 1,
+              "Duplicate [A, A] alignment failed to clone cached slot");
+        const auto dup0 = encoder.encode(ctx, img_a, max_tokens, 0, &cache[0], dup_mask[0] != 0);
+        const auto dup1 = encoder.encode(ctx, img_a, max_tokens, 0, &cache[1], dup_mask[1] != 0);
+        check(dup0.reused && dup1.reused && dup0.content_hash == hash_a_ref && dup1.content_hash == hash_a_ref &&
+                  prefix_hash(dup0, true) == hash_a_ref && prefix_hash(dup1, true) == hash_a_ref,
+              "Duplicate [A, A] restore lost cached content_hash");
+
+        // Populate [A, B], then reorder to [B, A].
+        const auto fresh_b = encoder.encode(ctx, img_b, max_tokens, 0, &cache[1], false);
+        check(!fresh_b.reused && fresh_b.content_hash == hash_b_ref, "Expected fresh encode for slot B");
+        const Image* swapped_imgs[]{&img_b, &img_a};
+        const auto swap_mask = align_vision_cache(cache, encoder, swapped_imgs);
+        check(swap_mask == std::vector<uint8_t>({1, 1}), "Reordered [B, A] alignment missed cache");
+        const auto got_b = encoder.encode(ctx, img_b, max_tokens, 0, &cache[0], swap_mask[0] != 0);
+        const auto got_a = encoder.encode(ctx, img_a, max_tokens, 0, &cache[1], swap_mask[1] != 0);
+        const int b_rows = static_cast<int>(got_b.rows.shape[0]);
+        const std::array<InputEmbedding, 2> ba_spans{make_span(0, got_b, true), make_span(b_rows, got_a, true)};
+        const auto ba_keys = executor.prefix_images(ctx, ba_spans);
+        check(got_b.reused && got_a.reused && ba_keys[0].content == hash_b_ref && ba_keys[1].content == hash_a_ref,
+              "Reordered [B, A] restore returned wrong content hashes");
+
+        // [A, A'] from [A]: must never alias same-dimension different-pixel A' onto A.
+        std::vector<CachedVisionImage> single_cache(1);
+        single_cache[0] = std::move(cache[1]);
+        const Image* pair_diff[]{&img_a, &img_b};
+        const auto diff_mask = align_vision_cache(single_cache, encoder, pair_diff);
+        check(diff_mask == std::vector<uint8_t>({1, 0}) && !single_cache[1].matches(encoder, img_b),
+              "Same-size different-pixel image aliased inside align_vision_cache");
+    }
+    std::cout << "  [PASS] Vision feature content_hash parity, restore, [A, A] duplicate & [B, A] reorder\n";
+}
+#endif
+
+}  // namespace
+
 void test_wave3() {
     std::cout << "Testing sampling, UTF-8, device profile, GGUF biases and prefix reuse...\n";
+    test_vision_feature_hash_cpu();
     auto check = [](bool passed, const char* error) {
         if (!passed) throw std::runtime_error(error);
     };
@@ -339,6 +539,7 @@ void test_wave3() {
 
 #ifdef FUSIONRT_ENABLE_CUDA
     CudaContext ctx(0, 64, 64);
+    test_vision_feature_hash_cuda(ctx);
     {
         auto verify_topk = [&](const std::vector<float>& host_logits, int k) {
             const int n = static_cast<int>(host_logits.size());
