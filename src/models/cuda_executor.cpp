@@ -279,21 +279,7 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
                                                               int row_limit, size_t resident_bytes) const {
     const auto& d = weights_.config().dense;
     const auto& g = weights_.config().gdn;
-    const int q = d.num_attention_heads * d.head_dim;
-    const int kv = d.num_key_value_heads * d.head_dim;
-    int64_t dense_extra = std::max<int64_t>(3LL * d.intermediate_size, 4LL * q + 2LL * kv);
-    if (d.mla.latent_rank > 0) {
-        const int64_t heads = d.num_attention_heads;
-        dense_extra = std::max<int64_t>(dense_extra, q + d.mla.latent_width() + 2LL * d.mla.query_rank +
-            heads * (d.mla.latent_width() + d.mla.latent_rank + d.mla.value_dim));
-    }
-    if (weights_.config().model_architecture == "gemma4") {
-        for (const auto& layer : weights_.dense_layers()) {
-            const auto& a = layer.cfg;
-            dense_extra = std::max({dense_extra, int64_t{3} * a.intermediate_size,
-                (int64_t{4} * a.num_attention_heads + int64_t{2} * a.num_key_value_heads) * a.head_dim});
-        }
-    }
+    const size_t dense_extra = cuda_dense_prefill_floats_per_row(d, weights_.dense_layers());
     const auto& arena = ctx.scratch_arena();
     const size_t space = arena.capacity() - arena.used();
     if (resident_bytes > space) return {1, 0};

@@ -259,6 +259,22 @@ static void test_mxfp4_activation_scale() {
 }
 
 void test_universal_weight_codecs() {
+#ifdef FUSIONRT_ENABLE_CUDA
+    {
+        CudaDenseGQALayer layer{};
+        auto& cfg = layer.cfg;
+        cfg.intermediate_size = 19968;
+        cfg.num_attention_heads = 32;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 128;
+        const auto bytes = [&] { return cuda_dense_prefill_floats_per_row(cfg, {&layer, 1}) * sizeof(float); };
+        layer.down_proj.dtype = DType::F16;
+        const auto plain = bytes();
+        layer.down_proj.dtype = DType::NVFP4_SCALED;
+        if (plain != 3 * 19968 * sizeof(float) || bytes() - plain != 19968 / 32 * sizeof(BlockQ8_1))
+            throw std::runtime_error("Dense prefill must budget the packed down-projection input");
+    }
+#endif
     test_mxfp4_activation_scale();
     test_integer_basis();
     struct FixtureFile {

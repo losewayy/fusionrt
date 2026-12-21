@@ -14,6 +14,8 @@ class CudaPrefillProgress;
 // the end of the graph. Unproven boundaries keep the usual token-major path.
 std::vector<CudaIRSegment> plan_cuda_layer_prefill(CudaIRWorkspace&);
 
+size_t cuda_dense_prefill_floats_per_row(const DenseGQAConfig& d, std::span<const CudaDenseGQALayer> layers);
+
 size_t cuda_layer_prefill_scratch_bytes(const CudaModelWeights&, int logical_rows, int tile_rows,
                                         size_t grouped_floor);
 
