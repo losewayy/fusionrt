@@ -462,6 +462,8 @@ float dequantize_iq2_s(uint b, uint i) {
 }
 
 float dequantize_weight_codec(int dtype, uint b, uint i) {
+    if (dtype == DTYPE_F8_E4M3_SCALED)
+        return codec_mul(fp8_value(read_u8(b + i), true), uintBitsToFloat(read_u32(b + 128u)));
     if (dtype == DTYPE_F8_E4M3 || dtype == DTYPE_F8_E5M2) return fp8_value(read_u8(b), dtype == DTYPE_F8_E4M3);
     const WeightSample v = weight_sample_codec(dtype, b, i);
     if (dtype == DTYPE_MXFP4) return dequantize_mxfp4(v);

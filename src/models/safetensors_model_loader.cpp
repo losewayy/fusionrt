@@ -84,9 +84,20 @@ HostTensor pack_safetensors_nvfp4(const SafetensorsCheckpoint& checkpoint, const
 // layout selects it; expert scheduling never depends on the architecture name.
 bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std::string& prefix,
                             int64_t experts, int64_t hidden, int64_t intermediate, LoadedLayerRaw& layer,
-                            CpuWorkers* workers) {
+                            CpuWorkers* workers, ExpertMapping mapping) {
+    const auto* first = checkpoint.find_tensor(prefix + "0.gate_proj.weight");
+    const bool channel = mapping == ExpertMapping::All && first && first->dtype == DType::F8_E4M3 &&
+        hidden % dtype_block_size(DType::F8_E4M3_SCALED) == 0 &&
+        intermediate % dtype_block_size(DType::F8_E4M3_SCALED) == 0;
     const auto packed_entry = [&](const std::string& name) {
         const auto* entry = checkpoint.find_tensor(name);
+        if (channel) {
+            const auto* s = checkpoint.find_tensor(name + "_scale");
+            if (entry && entry->dtype == DType::F8_E4M3 && s && s->dtype == DType::F32 &&
+                !checkpoint.find_tensor(name + "_scale_inv") && s->shape.size() == 2 && s->shape[1] == 1)
+                return entry;
+            return static_cast<const SafetensorsEntry*>(nullptr);
+        }
         if (!entry) entry = checkpoint.find_tensor(name + "_packed");
         if (!entry || (entry->dtype != DType::U8 && entry->dtype != DType::I8))
             return static_cast<const SafetensorsEntry*>(nullptr);
@@ -107,6 +118,7 @@ bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std:
     std::array<float*, 3> scales{};
     for (size_t p = 0; p < planes.size(); ++p) {
         planes[p].resize(static_cast<size_t>(experts));
+        if (channel) continue;
         *projection_scales[p] = HostTensor({experts}, DType::F32);
         scales[p] = projection_scales[p]->data<float>();
     }
@@ -117,6 +129,11 @@ bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std:
             const auto p = static_cast<size_t>(i / experts);
             const auto e = static_cast<size_t>(i % experts);
             const auto name = prefix + std::to_string(e) + "." + projections[p];
+            if (channel) {
+                planes[p][e] = map_channel_fp8(checkpoint, name, p == 2 ? hidden : intermediate,
+                                             p == 2 ? intermediate : hidden);
+                continue;
+            }
             const auto triplet = safetensors_nvfp4_triplet(checkpoint, name,
                 entries[e][p]->name, p == 2 ? hidden : intermediate,
                 p == 2 ? intermediate : hidden);
@@ -147,7 +164,8 @@ bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std:
 }  // namespace
 
 bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out,
-                                std::string* err, bool map_experts, CpuWorkers* workers) try {
+                                std::string* err, ExpertMapping mapping, CpuWorkers* workers) try {
+    const bool map_experts = mapping != ExpertMapping::None;
     SafetensorsCheckpoint sf;
     if (!sf.load(path, err)) return false;
 
@@ -880,7 +898,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 L.experts_gate_up = req(ep + "gate_up_proj", {experts, 2 * expert_width, H});
                 L.experts_down = req(ep + "down_proj", {experts, H, expert_width});
             } else {
-                const auto* first_gate = sf.find_tensor(ep + "0.gate_proj.weight");
+                const auto* first_gate = find_weight_entry(ep + "0.gate_proj.weight");
                 if (!first_gate || first_gate->shape.size() != 2 || first_gate->shape[1] > INT64_MAX / 2)
                     throw std::runtime_error("Missing Qwen4 routed experts: " + p);
                 const bool packed_gate = first_gate->dtype == DType::U8 || first_gate->dtype == DType::I8;
@@ -896,9 +914,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
                 }
 
-                expert_batch.load(map_experts && packed_gate && layer_idx >= 0,
+                expert_batch.load(map_experts && (packed_gate || first_gate->dtype == DType::F8_E4M3) &&
+                                      layer_idx >= 0,
                     [&, ep, experts, expert_width, dst = &L](CpuWorkers* team) {
-                        return map_experts && map_safetensors_experts(sf, ep, experts, H, expert_width, *dst, team);
+                        return map_experts && map_safetensors_experts(sf, ep, experts, H, expert_width, *dst, team, mapping);
                     },
                     [&, ep, experts, expert_width, dst = &L] {
                         dst->experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
@@ -2026,7 +2045,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             } else if (packed_gate) {
                 L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
                 L.experts_down = req(packed_down_name, {E, H, inter_e});
-            } else if (mixtral_names || !map_experts || !map_safetensors_experts(sf, moe_pfx + "experts.", E, H, inter_e, L, workers)) {
+            } else if (mixtral_names || !map_experts || !map_safetensors_experts(sf, moe_pfx + "experts.", E, H, inter_e, L, workers, mapping)) {
                 std::vector<HostTensor> gates, ups, downs;
                 for (int e = 0; e < E; ++e) {
                     const auto ep = moe_pfx + "experts." + std::to_string(e) + ".";

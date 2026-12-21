@@ -599,7 +599,7 @@ struct TempMappedFile {
 
 template <DType Format>
 void test_encode_nvfp4_blocks(const uint8_t* packed, const uint8_t* scales, float global,
-                              uint8_t* output, size_t first, size_t count) noexcept {
+                              uint8_t* output, size_t first, size_t count, size_t) noexcept {
     constexpr size_t stride = fusionrt::dtype_type_size(Format);
     for (size_t b = first; b < first + count; ++b, output += stride) {
         std::memcpy(output, scales + b * 4, 4);

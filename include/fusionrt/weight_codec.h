@@ -348,7 +348,10 @@ struct WeightCodec {
     }
 
     static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
-        if constexpr (kFloatOnly) return codec_detail::fp8_value<Format>(*b);
+        if constexpr (Format == DType::F8_E4M3_SCALED) {
+            return codec_detail::fp8_value<DType::F8_E4M3>(b[i]) *
+                   codec_detail::float_bits(codec_detail::le32(b + kBlockSize));
+        } else if constexpr (kFloatOnly) return codec_detail::fp8_value<Format>(*b);
         else return group_params(b, i).scale * static_cast<float>(quant(b, i));
     }
 
@@ -415,7 +418,7 @@ struct WeightCodec {
     }
 
 #ifdef __CUDACC__
-    static constexpr int kWarpBlockLanes = kFloatOnly ? 1 : Format == DType::PTQ1_0 ? 8 : 32;
+    static constexpr int kWarpBlockLanes = kBlockSize == 1 ? 1 : Format == DType::PTQ1_0 ? 8 : 32;
 
     // Each lane unpacks the weights that share a packed byte or sub-block scale.
     // The caller reduces across the warp after accumulating the row's blocks.

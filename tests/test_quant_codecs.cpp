@@ -40,6 +40,7 @@ constexpr CodecFixture codec_fixtures[] = {
     {DType::Q8_K, 256, 292, 0, 0xfeae4179561d16a5ull},
     {DType::NVFP4, 64, 36, 0, 0xa1948f7340707325ull},
     {DType::NVFP4_SCALED, 64, 40, 0, 0xf8acedd2fcbe7325ull},
+    {DType::F8_E4M3_SCALED, 128, 132, 128, 0x5d5cea8e2a6c325ull},
     {DType::F8_E4M3, 1, 1, 0, 0x1ffc6db36a2f6465ull},
     {DType::F8_E5M2, 1, 1, 0, 0x743a6f0c34df6465ull},
 };
@@ -314,7 +315,7 @@ void test_universal_weight_codecs() {
                 }
             }
         });
-        if (f.type != DType::F8_E5M2 && f.type != DType::NVFP4_SCALED)
+        if (f.type != DType::F8_E5M2 && f.type != DType::NVFP4_SCALED && f.type != DType::F8_E4M3_SCALED)
             weights.emplace_back(dtype_name(f.type), bits);
 
         const int H = f.elements * 2, I = f.elements;
@@ -1195,7 +1196,7 @@ void test_cuda_codec_model(CudaContext& ctx) {
     } file;
     const std::vector<int32_t> ids{1, 9, 2};
     for (const auto& f : codec_fixtures) {
-        if (f.type == DType::F8_E5M2 || f.type == DType::NVFP4_SCALED) continue;
+        if (f.type == DType::F8_E5M2 || f.type == DType::NVFP4_SCALED || f.type == DType::F8_E4M3_SCALED) continue;
         const int H = std::max(64, f.elements * 2);
         constexpr int V = 37;
         const bool folded = f.type == DType::PTQ1_0;

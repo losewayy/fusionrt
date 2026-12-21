@@ -866,7 +866,7 @@ bool VulkanModelWeights::load_safetensors_vulkan(VkContext& ctx, const std::stri
     HybridModelConfig meta;
     if (model_io::inspect_model_config(path, max_seq_override, meta) && meta.model_architecture == "qwen4exp")
         throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true)) return false;
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, model_io::ExpertMapping::Nvfp4)) return false;
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     upload(ctx, raw, hooks, DType::F16);

@@ -173,6 +173,12 @@ inline void test_nvfp4_safetensors_loader() {
     add_raw("table.shard_0.weight_scale", "F8_E4M3", raw[1].shape,
             block_scales.bytes().data(), block_scales.bytes().size());
     add_raw("table.weight_scale_2", "F32", "[1]", global_scale.bytes().data(), global_scale.bytes().size());
+    std::vector<uint8_t> channels(2 * 256, 0x38); // E4M3 +1
+    channels.back() = 0xc0; // -2
+    const float multipliers[]{0.75f, 1.000001f};
+    add_raw("channels.weight", "F8_E4M3", "[2,256]", channels.data(), channels.size());
+    add_raw("channels.weight_scale", "F32", "[2,1]",
+            reinterpret_cast<const uint8_t*>(multipliers), sizeof(multipliers));
     const uint8_t i64_meta[16] = {};
     const uint8_t u32_meta[12] = {};
     const uint8_t f64_meta[8] = {};
@@ -229,6 +235,24 @@ inline void test_nvfp4_safetensors_loader() {
               checkpoint.find_tensor("meta.f64") == nullptr,
           "I64/U32/F64 bookkeeping tensors must parse without crashing and stay out of the weight map");
 
+    {
+        const auto matrix = map_channel_fp8(checkpoint, "channels.weight", 2, 256);
+        const auto src = matrix.source();
+        using Codec = WeightCodec<DType::F8_E4M3_SCALED>;
+        const size_t row = row_nbytes(matrix.desc.dtype, 256);
+        check(src.file_backed && src.block_bytes == row && src.size() == 2 * row, "FP8 mapped row geometry");
+        std::vector<uint8_t> full(src.size()), part(row);
+        src.pack(full.data(), 0, full.size());
+        src.pack(part.data(), row, row);
+        check(std::memcmp(part.data(), full.data() + row, row) == 0, "FP8 transfer sliced by row");
+        check(Codec::value(full.data(), 0) == multipliers[0] &&
+              Codec::value(part.data(), 0) == multipliers[1] &&
+              Codec::value(part.data() + row / 2, 127) == -2 * multipliers[1], "FP8 exact FP32 channel scales");
+        bool rejected = false;
+        try { (void)map_channel_fp8(checkpoint, "channels.weight", 2, 128); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "FP8 mismatched source shape");
+    }
     const auto triplets = find_nvfp4_triplets(checkpoint);
     check(triplets.size() == 3, "expected ordinary, packed and sharded NVFP4 triplets");
     const auto& triplet = triplets[0];

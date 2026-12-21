@@ -113,6 +113,8 @@ HostTensor decode_nvfp4_triplet_to_f32(const SafetensorsCheckpoint& checkpoint,
 // Uses the same codec as eager packing, without allocating the packed matrix.
 // A projection bank can keep the global scale in metadata instead of every block.
 enum class Nvfp4ScaleStorage { InBlocks, PerProjection };
+MappedQuantizedMatrix map_channel_fp8(const SafetensorsCheckpoint&, const std::string& weight,
+                                      int64_t rows, int64_t cols);
 MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint&, const Nvfp4Triplet&,
                                       Nvfp4ScaleStorage = Nvfp4ScaleStorage::InBlocks);
 

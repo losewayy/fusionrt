@@ -210,7 +210,7 @@ namespace {
 
 template<DType Format>
 void encode_nvfp4_blocks(const uint8_t* packed, const uint8_t* scales, float global,
-                         uint8_t* output, size_t first, size_t count) noexcept {
+                         uint8_t* output, size_t first, size_t count, size_t) noexcept {
     constexpr size_t stride = dtype_type_size(Format);
     for (size_t b = first; b < first + count; ++b, output += stride) {
         std::memcpy(output, scales + b * 4, 4);
@@ -229,6 +229,43 @@ void encode_nvfp4_blocks(const uint8_t* packed, const uint8_t* scales, float glo
 }
 
 }  // namespace
+
+MappedQuantizedMatrix map_channel_fp8(const SafetensorsCheckpoint& checkpoint, const std::string& weight,
+                                      int64_t rows, int64_t cols) {
+    constexpr auto type = DType::F8_E4M3_SCALED;
+    const auto* w = checkpoint.find_tensor(weight);
+    const auto* s = checkpoint.find_tensor(weight + "_scale");
+    if (!w || !s || w->dtype != DType::F8_E4M3 || s->dtype != DType::F32 ||
+        rows <= 0 || cols <= 0 || cols % dtype_block_size(type) ||
+        w->shape != std::vector<int64_t>{rows, cols} || s->shape != std::vector<int64_t>{rows, 1})
+        throw std::runtime_error("Invalid FP8 channel geometry: " + weight);
+    auto values = checkpoint.view_tensor(weight);
+    auto scales = checkpoint.view_tensor(s->name);
+    for (int64_t r = 0; r < rows; ++r) {
+        float scale;
+        std::memcpy(&scale, scales.bytes().data() + r * sizeof(float), sizeof(float));
+        if (!std::isfinite(scale) || scale <= 0)
+            throw std::runtime_error("Invalid FP8 channel scale: " + weight);
+    }
+    auto desc = Tensor::make_contiguous({rows, cols}, type, Backend::CPU);
+    auto encode = [](const uint8_t* v, const uint8_t* s, float, uint8_t* dst,
+                     size_t first, size_t count, size_t stride) noexcept {
+        // One 128-byte weight payload (four codes per warp lane) plus a
+        // lossless copy of the channel multiplier per independently read block.
+        constexpr size_t codes = dtype_block_size(DType::F8_E4M3_SCALED);
+        constexpr size_t bytes = dtype_type_size(DType::F8_E4M3_SCALED);
+        static_assert(bytes == codes + sizeof(float));
+        const size_t blocks = stride / bytes;
+        v += first * blocks * codes;
+        for (size_t r = first; r < first + count; ++r)
+            for (size_t b = 0; b < blocks; ++b, dst += bytes, v += codes) {
+                std::memcpy(dst, v, codes);
+                std::memcpy(dst + codes, s + r * sizeof(float), sizeof(float));
+            }
+    };
+    return {std::move(desc), std::move(values), std::move(scales), 1.f, encode,
+            MappedWeightLayout::ChannelFp8};
+}
 
 MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint& checkpoint,
                                       const Nvfp4Triplet& triplet, Nvfp4ScaleStorage scale_storage) {

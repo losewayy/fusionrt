@@ -272,7 +272,7 @@ public:
                     scratch.scales_buf, scratch);
                 if (!scales) return false;
             }
-            src.encode(vals, scales, src.global, dst, 0, blocks);
+            src.encode(vals, scales, src.global, dst, 0, blocks, src.block_bytes);
             return true;
         }
         const uint8_t* vals = read_view({src.values + offset, length}, scratch.values_buf, scratch);

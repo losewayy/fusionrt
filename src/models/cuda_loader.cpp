@@ -1496,7 +1496,7 @@ static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, D
 }
 
 static void encode_bf16_q4_0(const uint8_t* values, const uint8_t*, float, uint8_t* output,
-                             size_t first, size_t count) noexcept {
+                             size_t first, size_t count, size_t) noexcept {
     constexpr size_t elements = dtype_block_size(DType::Q4_0);
     constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
     std::array<uint16_t, elements> bf16;
@@ -1511,7 +1511,7 @@ static void encode_bf16_q4_0(const uint8_t* values, const uint8_t*, float, uint8
 }
 
 static void encode_bf16_q2_0(const uint8_t* values, const uint8_t*, float, uint8_t* output,
-                             size_t first, size_t count) noexcept {
+                             size_t first, size_t count, size_t) noexcept {
     constexpr size_t elements = dtype_block_size(DType::Q2_0);
     constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
     constexpr size_t block_bytes = dtype_type_size(DType::Q2_0);
@@ -1525,7 +1525,7 @@ static void encode_bf16_q2_0(const uint8_t* values, const uint8_t*, float, uint8
 }
 
 static void encode_bf16_q8_a(const uint8_t* values, const uint8_t*, float, uint8_t* output,
-                             size_t first, size_t count) noexcept {
+                             size_t first, size_t count, size_t) noexcept {
     constexpr size_t elements = dtype_block_size(DType::Q8_A);
     constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
     std::array<uint16_t, elements> bf16;
@@ -2029,7 +2029,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
 #ifdef _WIN32
     io_detail::MappedReads reads;
 #endif
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true, &ctx.cpu_workers())) return false;
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, model_io::ExpertMapping::All, &ctx.cpu_workers())) return false;
     if (!mtp_sidecar_path_.empty() && !attach_gguf_mtp_sidecar(mtp_sidecar_path_, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";

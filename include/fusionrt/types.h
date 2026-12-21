@@ -34,9 +34,16 @@ namespace fusionrt {
     X(F8_E4M3, 43,   1,   1)
 
 // Safetensors and runtime only; GGML has not assigned an E5M2 type ID.
-#define FUSIONRT_EXTRA_WEIGHT_CODECS(X) \
+#define FUSIONRT_PRE_K4V4_WEIGHT_CODECS(X) \
     X(F8_E5M2, -1, 1,   1) \
     X(NVFP4_SCALED, -1, 64, 40)
+
+#define FUSIONRT_POST_TQ3_WEIGHT_CODECS(X) \
+    X(F8_E4M3_SCALED, -1, 128, 132)
+
+#define FUSIONRT_EXTRA_WEIGHT_CODECS(X) \
+    FUSIONRT_PRE_K4V4_WEIGHT_CODECS(X) \
+    FUSIONRT_POST_TQ3_WEIGHT_CODECS(X)
 
 #define FUSIONRT_WEIGHT_CODEC_FORMATS(X) \
     FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
@@ -80,14 +87,18 @@ enum class DType : uint8_t {
     FUSIONRT_INITIAL_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
     K8V4,      // KV policy: Q8_0 keys and Q4_0 values.
     FUSIONRT_ADDED_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
-    FUSIONRT_EXTRA_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
+    FUSIONRT_PRE_K4V4_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
     K4V4,      // KV policy: Q4_0 keys and values.
     I8,
-#undef FUSIONRT_CODEC_ENUM
     Q5_KA,     // CUDA: 256 Q5_K weights with aligned K32 quants
     TQ3,       // CUDA KV policy: 3-bit Hadamard-rotated Lloyd-Max (14 B / 32 elems = 3.5 bpw)
+    FUSIONRT_POST_TQ3_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
+#undef FUSIONRT_CODEC_ENUM
 };
 
+static_assert(static_cast<unsigned>(DType::K4V4) == 39);
+static_assert(static_cast<unsigned>(DType::TQ3) == 42);
+static_assert(static_cast<unsigned>(DType::F8_E4M3_SCALED) == 43);
 static_assert(static_cast<unsigned>(DType::PTQ1_0) == 29);
 static_assert(static_cast<unsigned>(DType::K8V4) == 30);
 static_assert(static_cast<unsigned>(DType::IQ2_S) == 31);
@@ -226,7 +237,7 @@ struct alignas(16) BlockQ6_A {
 static_assert(sizeof(BlockQ6_A) == 224);
 
 inline constexpr bool dtype_is_fp8(DType dt) {
-    return dt == DType::F8_E4M3 || dt == DType::F8_E5M2;
+    return dt == DType::F8_E4M3 || dt == DType::F8_E5M2 || dt == DType::F8_E4M3_SCALED;
 }
 
 inline constexpr bool is_weight_codec_dtype(DType dt) {

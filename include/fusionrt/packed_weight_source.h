@@ -10,7 +10,7 @@ namespace fusionrt {
 // destination owned by the caller; raw sources keep the direct memcpy path.
 struct PackedWeightSource {
     using Encode = void (*)(const uint8_t* values, const uint8_t* scales, float global,
-                            uint8_t* dst, size_t first_block, size_t blocks) noexcept;
+                            uint8_t* dst, size_t first_block, size_t blocks, size_t block_bytes) noexcept;
 
     PackedWeightSource() = default;
     PackedWeightSource(std::span<const uint8_t> raw, bool file_backed = false)
@@ -27,7 +27,7 @@ struct PackedWeightSource {
 
     // Callers split transfers on block boundaries and retain the source owner.
     void pack(uint8_t* dst, size_t offset, size_t length) const noexcept {
-        if (encode) encode(values, scales, global, dst, offset / block_bytes, length / block_bytes);
+        if (encode) encode(values, scales, global, dst, offset / block_bytes, length / block_bytes, block_bytes);
         else std::memcpy(dst, values + offset, length);
     }
 
@@ -42,7 +42,7 @@ struct PackedWeightSource {
     bool file_backed = false;
 };
 
-enum class MappedWeightLayout : uint8_t { Other, ModelOptNvfp4 };
+enum class MappedWeightLayout : uint8_t { Other, ModelOptNvfp4, ChannelFp8 };
 
 // Metadata describes the runtime layout, not a contiguous host allocation.
 // Keep the original mappings alive independently of the checkpoint index.
@@ -56,8 +56,12 @@ struct MappedQuantizedMatrix {
 
     PackedWeightSource source() const {
         const bool scales_ok = block_scales.bytes().empty() || block_scales.is_file_backed();
+        // Per-channel sources must transfer complete rows so both backing
+        // files can be sliced at a constant stride, including direct I/O.
+        const size_t unit = layout == MappedWeightLayout::ChannelFp8
+            ? desc.nbytes() / desc.shape[0] : dtype_type_size(desc.dtype);
         return {values.bytes().data(), block_scales.bytes().data(), desc.nbytes(),
-                dtype_type_size(desc.dtype), global, encode,
+                unit, global, encode,
                 values.bytes().size(), block_scales.bytes().size(),
                 values.is_file_backed() && scales_ok};
     }

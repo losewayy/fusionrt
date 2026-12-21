@@ -43,7 +43,7 @@ inline void stream_blocks(const uint8_t* values, __m256i scales, __m256i previou
 
 template<DType Format>
 void encode_nvfp4_blocks_avx2(const uint8_t* packed, const uint8_t* scales, float global,
-                              uint8_t* output, size_t first, size_t count) noexcept {
+                              uint8_t* output, size_t first, size_t count, size_t) noexcept {
     constexpr size_t stride = dtype_type_size(Format);
     if constexpr (Format == DType::NVFP4) {
         static_assert(stride == 36);

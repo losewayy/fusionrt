@@ -24,6 +24,12 @@ inline bool set_extended_codec_scales(DType dtype, uint8_t* b, uint16_t h, size_
                 std::memcpy(b + 36, &d, sizeof(d));
             }
             return true;
+        case DType::F8_E4M3_SCALED: {
+            for (int i = 0; i < 128; ++i) b[i] &= 0x9f;
+            const float d = static_cast<float>(seed % 4 + 1) / 8;
+            std::memcpy(b + 128, &d, sizeof(d));
+            return true;
+        }
         case DType::F8_E4M3:
         case DType::F8_E5M2:
             b[0] = static_cast<uint8_t>((b[0] & 128) | (b[0] % 32));

@@ -404,6 +404,9 @@ if(FUSIONRT_ENABLE_VULKAN)
             if(CODEC_ENUM EQUAL 30)
                 # K8V4 is a KV storage policy, not a weight format.
                 set(CODEC_ENUM 31)
+            elseif(CODEC_ENUM EQUAL 39)
+                # Preserve K4V4, I8, Q5_KA and TQ3 IDs shared with types.h.
+                set(CODEC_ENUM 43)
             endif()
             string(APPEND CODEC_CONSTANTS "const int DTYPE_${NAME} = ${CODEC_ENUM};\n")
             if(NAME STREQUAL "PTQ1_0")
@@ -414,7 +417,7 @@ if(FUSIONRT_ENABLE_VULKAN)
             math(EXPR CODEC_ENUM "${CODEC_ENUM} + 1")
         endif()
     endforeach()
-    string(APPEND CODEC_CONSTANTS "const int DTYPE_K8V4 = 30;\nconst int DTYPE_K4V4 = ${CODEC_ENUM};\n")
+    string(APPEND CODEC_CONSTANTS "const int DTYPE_K8V4 = 30;\nconst int DTYPE_K4V4 = 39;\n")
     file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/weight_codec_formats.glsl" CONTENT
         "${CODEC_CONSTANTS}#define FUSIONRT_CODEC_LAYOUT_CASES ${CODEC_CASES}\n" @ONLY)
 
