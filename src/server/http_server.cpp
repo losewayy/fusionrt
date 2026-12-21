@@ -408,7 +408,9 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     if (backend.begin) {
         auto step = backend.begin(prompt, limit, completion.stats, std::move(opts));
         for (auto progress = step(); progress != GenerationProgress::done; progress = step()) {
-            co_yield InferenceYield{progress, backend.decode_round ? step.ready_batch_item() : nullptr};
+            auto* row = backend.decode_round ? step.ready_batch_item() : nullptr;
+            co_yield InferenceYield{progress, row};
+            if (row && row->fused_error) std::rethrow_exception(row->fused_error);
             // Another slot may have faulted while this turn was suspended.
             if (faulted.load(std::memory_order_acquire)) throw LatchedDeviceFault();
         }
@@ -734,6 +736,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             telemetry.set_lifecycle(snapshot.at("lifecycle").as_string());
     };
     refresh_health();
+    const auto initial_kv_dtype = snapshot.at("kv_dtype").as_string();
 
     const auto parse_body = [](Request& req) {
         JsonValue parsed = [&] {
@@ -890,9 +893,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         turn->finish("failed");
     };
     const auto refresh_health_safely = [&] {
+        if (fatal_gpu_fault.load(std::memory_order_acquire)) return;
         try {
             refresh_health();
         } catch (const std::exception& e) {
+            latch_device_fault(e);
             std::clog << "HTTP health refresh: " << e.what() << '\n';
         } catch (...) {
             std::clog << "HTTP health refresh: unknown exception\n";
@@ -901,10 +906,12 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     const auto guard_idle_hook = [&](const char* name, std::function<bool()> hook, bool fallback = false)
         -> std::function<bool()> {
         if (!hook) return {};
-        return [name, hook = std::move(hook), fallback, &refresh_health_safely] {
+        return [&, name, hook = std::move(hook), fallback] {
+            if (fatal_gpu_fault.load(std::memory_order_acquire)) return fallback;
             try {
                 return hook();
             } catch (const std::exception& e) {
+                latch_device_fault(e);
                 std::clog << "HTTP idle " << name << ": " << e.what() << '\n';
             } catch (...) {
                 std::clog << "HTTP idle " << name << ": unknown exception\n";
@@ -924,10 +931,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         idle_hooks.is_sleeping = guard_idle_hook("sleep state", [&] {
             return backend.lifecycle_state() == ServeLifecycleState::Sleeping;
         }, true);
-        idle_hooks.is_unloaded = guard_idle_hook("unload state", [&] {
-            return backend.lifecycle_state() == ServeLifecycleState::Unloaded;
-        }, true);
     }
+    // A latched fault disables idle deadlines even without a lifecycle probe.
+    idle_hooks.is_unloaded = guard_idle_hook("unload state", [&] {
+        return backend.lifecycle_state && backend.lifecycle_state() == ServeLifecycleState::Unloaded;
+    }, true);
     InferenceQueue queue(std::max<size_t>(64, static_cast<size_t>(std::max(1, backend.slots)) * 4));
     std::promise<void> ready;
     auto startup = ready.get_future();
@@ -942,7 +950,24 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         // The queue dispatches fused rows before resuming their individual turns.
         DecodeRound decode;
         if (backend.decode_round) decode = [&](auto rows) {
-            if (!fatal_gpu_fault.load(std::memory_order_acquire)) backend.decode_round(rows);
+            if (fatal_gpu_fault.load(std::memory_order_acquire)) return;
+            try {
+                backend.decode_round(rows);
+            } catch (...) {
+                const auto error = std::current_exception();
+                for (auto* row : rows) row->fused_error = error;
+            }
+            // Cancellation can retire a row without resuming its coroutine.
+            for (auto* row : rows) {
+                if (!row->fused_error) continue;
+                try {
+                    std::rethrow_exception(row->fused_error);
+                } catch (const std::exception& e) {
+                    latch_device_fault(e);
+                } catch (...) {
+                    row->fused_error = std::make_exception_ptr(std::runtime_error("Unknown fused decode error"));
+                }
+            }
         };
         queue.run(stop, static_cast<size_t>(backend.slots), refresh_health_safely, decode, idle_hooks);
     });
@@ -1045,7 +1070,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     };
     std::vector<Connection> connections;
     std::cout << "fusionrt listening on " << host << ':' << port << " max_seq=" << cfg.dense.max_seq_len
-              << " backend=" << backend.backend_name << " kv_type=" << snapshot.at("kv_dtype").as_string() << '\n'
+              << " backend=" << backend.backend_name << " kv_type=" << initial_kv_dtype << '\n'
               << agent::format_behavior_banner(behavior) << '\n' << std::flush;
     if (behavior.contains("template_warning")) {
         std::clog << "WARNING: " << behavior.at("template_warning").as_string() << '\n' << std::flush;

@@ -48,7 +48,6 @@ struct ServeTurn : GenerationBatchItem {
     bool in_thought = false;
     int thinking_tokens = 0;
     std::optional<int32_t> fused_token;
-    std::exception_ptr fused_error;
 
     bool should_force_think_close() const {
         return in_thought && options.thinking_budget > 0 && thinking_tokens >= options.thinking_budget;

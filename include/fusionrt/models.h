@@ -3,6 +3,7 @@
 #include "fusionrt/model_types.h"
 #include "fusionrt/sampler.h"
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -75,7 +76,11 @@ struct GenerationOptions {
 // Waiting means no KV lease has been acquired yet.
 enum class GenerationProgress { more, waiting, done };
 // Opaque, non-owning ticket valid while the corresponding step is suspended.
-struct GenerationBatchItem { virtual ~GenerationBatchItem() = default; };
+struct GenerationBatchItem {
+    virtual ~GenerationBatchItem() = default;
+    // The dispatcher must see failures even if cancellation prevents the next step.
+    std::exception_ptr fused_error;
+};
 
 struct GenerationStep {
     explicit GenerationStep(std::function<GenerationProgress()> advance,

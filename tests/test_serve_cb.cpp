@@ -38,7 +38,7 @@ struct Script {
 class Fixture {
 public:
     Fixture(int slots, std::map<std::string, Script> scripts, bool legacy = false, bool fused = false,
-            std::function<void(ServeBackend&)> configure = {})
+            std::function<void(ServeBackend&)> configure = {}, ServeIdlePolicy idle = {})
         : scripts_(std::move(scripts)) {
         tokenizer_.init_byte_fallback();
         cfg_.dense.max_seq_len = 1024; // Byte tokenizer includes the full tool template.
@@ -130,10 +130,10 @@ public:
         if (configure) configure(backend_);
         auto ready = listening_.get_future();
         outcome_ = exit_.get_future();
-        server_ = std::jthread([this](std::stop_token stop) {
+        server_ = std::jthread([this, idle](std::stop_token stop) {
             try {
                 serve_backend_http(backend_, cfg_, tokenizer_, "mock", "127.0.0.1", 0, {}, {}, stop,
-                                   [&](int port) { listening_.set_value(port); });
+                                   [&](int port) { listening_.set_value(port); }, idle);
                 exit_.set_value();
             } catch (...) { exit_.set_exception(std::current_exception()); }
         });
@@ -375,6 +375,58 @@ void test_stream_device_fault() {
         fixture.absent("prepare:pending");
         fixture.finish(1);
     }
+}
+
+void test_idle_device_fault() {
+    std::atomic_int attempts{0};
+    Fixture fixture(1, {{"pending", {"ok"}}}, false, false, [&](ServeBackend& backend) {
+        backend.sleep_idle = [&]() -> bool {
+            ++attempts;
+            throw std::runtime_error("CUDA error: an illegal memory access was encountered");
+        };
+    }, ServeIdlePolicy{0.01, 0});
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!attempts && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+    check(attempts > 0, "Idle action did not run");
+    auto next = fixture.send_request(text_route, text_body("pending", false));
+    check(read(next).starts_with("HTTP/1.1 503"), "Idle fault did not stop admission");
+    auto health = fixture.send_request("/health", {});
+    check(read(health).find("fatal_gpu_error") != std::string::npos, "Idle fault was not latched");
+    fixture.absent("prepare:pending");
+    fixture.finish(0);
+}
+
+void test_fused_device_fault() {
+    Fixture fixture(2, {{"ONE", {"ab", true}}, {"TWO", {"cd"}}}, false, true, [](ServeBackend& backend) {
+        backend.decode_round = [](auto rows) {
+            // No step needs to consume this row for the worker to detect a fatal error.
+            rows.back()->fused_error = std::make_exception_ptr(
+                std::runtime_error("CUDA error: an illegal memory access was encountered"));
+        };
+    });
+    auto peer = fixture.send_request(text_route, text_body("ONE", false));
+    fixture.await("start:ONE");
+    auto failed = fixture.send_request(text_route, text_body("TWO", false));
+    const auto body = read(failed);
+    fixture.release("ONE");
+    check(read(peer).starts_with("HTTP/1.1 503"), "Peer advanced after fused device fault");
+    check(body.find("illegal memory access") != std::string::npos, "Missing fused error detail");
+    fixture.finish(2);
+}
+
+void test_recoverable_fused_error() {
+    Fixture fixture(2, {{"ONE", {"ab", true}}, {"TWO", {"cd"}}, {"NEXT", {"ok"}}},
+                    false, true, [](ServeBackend& backend) {
+        backend.decode_round = [](auto) { throw std::runtime_error("Mock batch failure"); };
+    });
+    auto a = fixture.send_request(text_route, text_body("ONE", false));
+    fixture.await("start:ONE");
+    auto b = fixture.send_request(text_route, text_body("TWO", false));
+    check(read(a).find("Mock batch failure") != std::string::npos &&
+          read(b).find("Mock batch failure") != std::string::npos, "Lost batch failure");
+    auto next = fixture.send_request(text_route, text_body("NEXT", false));
+    check(read(next).starts_with("HTTP/1.1 200"), "Recoverable error poisoned the worker");
+    fixture.finish(2);
 }
 
 void test_active_device_fault() {
@@ -1100,6 +1152,9 @@ int main() {
         test_telemetry();
         test_stream_device_fault();
         test_active_device_fault();
+        test_idle_device_fault();
+        test_fused_device_fault();
+        test_recoverable_fused_error();
         test_stall_watchdog();
         test_single_tool_request();
         test_required_tool_stop();
