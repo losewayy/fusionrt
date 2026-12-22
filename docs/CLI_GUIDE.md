@@ -460,6 +460,8 @@ python scripts/replay_agent.py --port 8080 --vision --rows 128
 
 排查 Qwen4 的预填数值差异时，可在启动前设 `FUSIONRT_CANONICAL_PREFILL=1`。此模式在共享专家窗口中禁用随驻留和耗时变化的 CPU 分担，可能增加短提示的预填延迟。它使用独立的磁盘缓存版本，旧版该模式的快照需重新生成。比较恢复与重算时仍要保持相同的分段位置，不同长度的计算块可能走不同的内核。
 
+用 `python scripts/compare_logits.py --window-reserves A B -- --model MODEL --prompt TEXT --profile PROFILE` 对照两档显存预留。A、B 是不同的非负 MiB 数，TEXT 需足够长以触发共享专家窗口。工具串行运行两次 CUDA `eval-logits --mode prefill`，保留自动分层与相同的 CPU 分担设置，报告实际规划的专家数、各池计划分担比例和实际 CPU 路由数。若未进入共享窗口、初始常驻总数相同或窗口调用次数不同，对照无效。退出码 0 表示最后一行分数逐位一致，1 表示有差异，2 表示对照无效或执行失败。分数不同本身不能判定答案对错。
+
 ### Vulkan Q4_K INT8 预填充对照
 
 `FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` 为符合条件的 Vulkan 文本模型 Q4_K 线性层启用 KHR INT8 候选。设备需支持 16×16×32 的 INT8×INT8→INT32 合作矩阵和 subgroup32 算术。候选覆盖每批 16–512 行、输出宽度至少 32、K 为 256 的倍数的连续矩阵。激活工作区上限为 32 MiB，每个 K32 激活块打包一次，供全部输出 tile 复用。其他形状沿用原有调度。

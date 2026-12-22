@@ -17,12 +17,16 @@ from scripts import compare_logits
 
 class PlacementTest(unittest.TestCase):
     def run_pair(self, slots="2,1", share=" hybrid_cpu_share=0.5", window="2", value=0.0, fixed=False,
-                 reference=(2, 0, 0), candidate=(2, 1, 3), repeat=False, reported_top1=0, step=False):
+                 reference=(2, 0, 0), candidate=(2, 1, 3), repeat=False, reported_top1=0, step=False,
+                 reserves=None):
         calls = []
 
         def evaluate(cmd, env, **kwargs):
             self.assertEqual("--moe-gpu-experts" in cmd, fixed)
             second = bool(calls)
+            if reserves:
+                self.assertEqual(cmd.count("--vram-reserve-mib"), 1)
+                self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], str(reserves[int(second)]))
             calls.append(env.get("FUSIONRT_PREFILL_CPU_SHARE"))
             layout = "explicit" if fixed else "route_heat"
             counts = "2,2" if fixed else slots if second else "2,1"
@@ -46,14 +50,32 @@ class PlacementTest(unittest.TestCase):
         flags = ["--experts", "2", "2", "--mode", "prefill"] if fixed else ["--prefill-cpu-share"]
         if repeat:
             flags = ["--repeat-auto"] if step else ["--repeat-auto", "--mode", "prefill"]
+        if reserves:
+            flags = ["--window-reserves", *map(str, reserves)]
         out = io.StringIO()
         with (patch("sys.argv", ["compare_logits", *flags, "--", "--model", "test", "--token-ids", "1,0"]),
               patch.dict(os.environ, FUSIONRT_PREFILL_CPU_SHARE="0.25"),
               patch("subprocess.run", evaluate), redirect_stdout(out), redirect_stderr(io.StringIO())):
             rc = compare_logits.main()
             self.assertEqual(os.environ["FUSIONRT_PREFILL_CPU_SHARE"], "0.25")
-        self.assertEqual(calls, ["0.25"] * 2 if fixed or repeat else ["0", None])
+        self.assertEqual(calls, ["0.25"] * 2 if fixed or repeat or reserves else ["0", None])
         return rc, json.loads(out.getvalue())
+
+    def test_window_reserves_keep_policy_and_check_actual_work(self):
+        rc, result = self.run_pair(reserves=(0, 848), slots="1,1", window="3",
+                                   share=" hybrid_cpu_share=0.25 hybrid_cpu_share=0.75", value=0.125)
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["resident"], [3, 2])
+        self.assertEqual(result["reserve_mib"], [0, 848])
+        self.assertEqual(result["planned_cpu_shares"], [[], [0.25, 0.75]])
+        self.assertEqual(result["shared_prefill"][1]["cpu_routes"], 3)
+        self.assertEqual(self.run_pair(reserves=(1, 0), slots="2,2", share="", candidate=(2, 0, 0))[0], 0)
+        for changes in (dict(slots="1,2"), dict(window=""), dict(candidate=None),
+                        dict(candidate=(4, 1, 2)), dict(share=""),
+                        dict(share=" hybrid_cpu_share=nan hybrid_cpu_share=0.5")):
+            with self.subTest(**changes), self.assertRaises(SystemExit) as failure:
+                self.run_pair(reserves=(0, 848), **dict({"slots": "1,1"}, **changes))
+            self.assertEqual(failure.exception.code, 2)
 
     def test_repeat_auto_preserves_environment_and_checks_layer_counts(self):
         rc, result = self.run_pair(repeat=True)
