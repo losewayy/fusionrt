@@ -61,7 +61,8 @@ inline std::vector<size_t> distribute_weighted_bytes(size_t total_target, std::s
 // target_kv_bytes above the shared KV floor (or a 64 MiB emergency reclaim on
 // allocation failure), accounting for slots already yielded across every pool.
 inline size_t aggregate_elastic_reclaim_need(std::span<const ElasticPoolState> pools,
-                                             size_t target_kv_bytes, bool allocation_failed) {
+                                             size_t target_kv_bytes, bool allocation_failed,
+                                             size_t extra_state_bytes = 0) {
     if (pools.empty()) return 0;
     size_t kv_floor = pools.front().kv_floor_bytes;
     size_t total_yielded = 0;
@@ -72,8 +73,16 @@ inline size_t aggregate_elastic_reclaim_need(std::span<const ElasticPoolState> p
         }
     }
     const size_t kv_over = target_kv_bytes > kv_floor ? (target_kv_bytes - kv_floor) : 0;
-    if (!allocation_failed && kv_over <= total_yielded) return 0;
-    size_t need = kv_over > total_yielded ? (kv_over - total_yielded) : 0;
+    // The fixed KV floor covers KV alone. Dynamically mapped side state
+    // shares the same returned pages, even when KV itself fits the floor.
+    const size_t required = kv_over + extra_state_bytes;
+    size_t need = required - std::min(required, total_yielded);
+    if (extra_state_bytes && !allocation_failed) {
+        size_t available = 0;
+        for (const auto& p : pools) available += p.shrinkable_bytes;
+        // Only the extra physical commitment may use pressure-only backing.
+        need = std::min(need, available + extra_state_bytes);
+    }
     if (allocation_failed) need = std::max(need, size_t{64} << 20);
     return need;
 }

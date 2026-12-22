@@ -273,7 +273,8 @@ private:
     bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix, bool allow_eviction = true);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
-    std::function<void(size_t, bool)> kv_reclaimer(CudaContext&);
+    size_t extra_qsa_bytes(int active_cells) const;
+    std::function<void(size_t, bool)> kv_reclaimer(CudaContext&, int qsa_cells = 0);
 
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};

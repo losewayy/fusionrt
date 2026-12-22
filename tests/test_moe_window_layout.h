@@ -162,6 +162,15 @@ inline void check_moe_window_layout() {
         if (detail::aggregate_elastic_reclaim_need(shrunk, target_kv, false) != 0)
             throw std::runtime_error("Shrunk multi-pool elastic state still requests extra reclaim");
 
+        // One release cannot independently pay for both KV and its index.
+        constexpr size_t mib = size_t{1} << 20;
+        const std::array<detail::ElasticPoolState, 1> charged{{{400, 100, 100, mib, floor, 0}}};
+        if (detail::aggregate_elastic_reclaim_need(charged, target_kv, false, 20 * mib) != 20 * mib ||
+            detail::aggregate_elastic_reclaim_need(charged, target_kv - 20 * mib, false, 20 * mib) != 0 ||
+            detail::aggregate_elastic_reclaim_need(charged, target_kv + mib, false, 20 * mib) != 20 * mib ||
+            detail::aggregate_elastic_reclaim_need(initial, floor, false, 20 * mib) != 20 * mib)
+            throw std::runtime_error("Elastic side-state commitment charged incorrectly");
+
         // When KV shrinks back to 124 MiB (100 MiB above floor), pools regrow ~200 MiB total (holding 1x 100 MiB).
         const auto regrow = detail::plan_elastic_regrow(shrunk, size_t{124} << 20, size_t{512} << 20);
         const size_t held = (regrow.pool_kv_reserved[0] - floor) + (regrow.pool_kv_reserved[1] - floor) +

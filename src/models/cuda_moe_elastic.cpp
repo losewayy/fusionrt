@@ -348,21 +348,22 @@ bool yield_across_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools, s
 }  // namespace
 
 bool CudaMoePool::reclaim_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-                                        size_t target_kv_bytes, bool allocation_failed) {
+                                        size_t target_kv_bytes, bool allocation_failed, size_t extra_state_bytes) {
     std::vector<CudaMoePool*> active;
     active.reserve(pools.size());
     for (auto* pool : pools) {
         if (pool && pool->has_elastic_vmm()) active.push_back(pool);
     }
     if (active.empty()) return false;
-    if (active.size() == 1) {
+    if (active.size() == 1 && !extra_state_bytes) {
         const int old_slots = active.front()->l1_slots;
         active.front()->reclaim_elastic_vram(ctx, target_kv_bytes, allocation_failed);
         return active.front()->l1_slots != old_slots;
     }
     const auto states = snapshot_elastic_pools(active, allocation_failed);
-    const size_t total_need = detail::aggregate_elastic_reclaim_need(states, target_kv_bytes, allocation_failed);
-    return yield_across_pools(ctx, active, total_need, allocation_failed);
+    const size_t total_need = detail::aggregate_elastic_reclaim_need(states, target_kv_bytes, allocation_failed,
+                                                                   extra_state_bytes);
+    return yield_across_pools(ctx, active, total_need, allocation_failed || extra_state_bytes != 0);
 }
 
 bool CudaMoePool::yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools, size_t bytes) {

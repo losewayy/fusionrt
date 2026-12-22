@@ -162,7 +162,7 @@ struct CudaMoePool {
     size_t yield_elastic_vram(CudaContext& ctx, size_t bytes);
     size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes);
     static bool reclaim_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-                                      size_t target_kv_bytes, bool allocation_failed);
+                                      size_t target_kv_bytes, bool allocation_failed, size_t extra_state_bytes);
     static bool yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools, size_t bytes);
     static bool regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
                                      size_t kv_reserved_bytes, size_t grow_bytes);
