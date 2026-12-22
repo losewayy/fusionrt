@@ -314,7 +314,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     CudaModelWeights::ScopedForeground fg_guard(weights_.get());
     auto tp0 = std::chrono::high_resolution_clock::now();
     int prefilled = prompt_len;
-    OpTrace* prefill_trace = options.op_trace ? &prefill_profile : nullptr;
+    // Layered trunks emit decode events only. Passing an unused IR observer
+    // into prefill disables ranked prompt execution and changes the KV state.
+    OpTrace* prefill_trace = options.op_trace && !CudaTrunkPolicy::from(cfg_).is_layered()
+        ? &prefill_profile : nullptr;
     std::vector<float> logits;
     int draft_pos = 0, draft_cached = 0, draft_prefilled = 0, draft_cutoff = 0;
     double draft_prefill_ms = 0.0;

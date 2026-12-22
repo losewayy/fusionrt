@@ -54,10 +54,22 @@ def profile_number_matches(applied, expected):
             and math.isclose(applied, expected, rel_tol=5e-9))
 
 
+def check_layered_trace_ids(reference, observed):
+    def ids(output):
+        match = re.search(r"^output_ids:((?: -?\d+)+)$", output, flags=re.MULTILINE)
+        if not match:
+            raise RuntimeError("Missing token IDs in layered trace replay")
+        return match[1].split()
+
+    if ids(reference) != ids(observed):
+        raise RuntimeError("Layered decode tracing changed token IDs during seeded eager replay")
+
+
 def check_engine(engine, baseline, model, profile, report_dir):
-    args = ["run", "--backend", "cuda", "--model", model, "--profile", profile, "--no-mmproj",
-            "--prompt", "Explain why pinned memory helps asynchronous copies in one sentence.",
-            "--steps", "48", "--max-seq", "1024", "--temp", "0", "--ignore-eos", "--warmup", "4"]
+    common = ["run", "--backend", "cuda", "--model", model, "--profile", profile, "--no-mmproj",
+              "--prompt", "Explain why pinned memory helps asynchronous copies in one sentence.",
+              "--steps", "48", "--max-seq", "1024", "--ignore-eos"]
+    args = common + ["--temp", "0", "--warmup", "4"]
     decode = {"baseline": [], "candidate": []}
     ids = set()
     for repeat in range(3):
@@ -82,8 +94,13 @@ def check_engine(engine, baseline, model, profile, report_dir):
     if len(ids) != 1 or ratio < 0.90:
         raise RuntimeError(f"Model token parity or decode throughput failed, candidate/baseline ratio {ratio:.3f}")
     trace = report_dir / "engine-ops.json"
-    run(engine, *args, "--profile-ops", trace)
+    # Use the same eager path on both sides. Sampling exposes changes to
+    # prompt state which need not move the top logit.
+    replay = common + ["--no-graph", "--seed", "259", "--temp", "1", "--top-p", "0.95", "--top-k", "20"]
+    observed = run(engine, *replay, "--profile-ops", trace, capture=True)
     result = json.loads(trace.read_text(encoding="utf-8"))
+    if any(op.get("execution") == "layered_decode_stage" for op in result["ops"]):
+        check_layered_trace_ids(run(engine, *replay, capture=True), observed)
     applied = result.get("applied_device_profile", {})
     expected = json.loads(profile.read_text(encoding="utf-8-sig"))
     uuid = cuda_uuid(expected.get("device_uuid"))
