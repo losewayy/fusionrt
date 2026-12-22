@@ -175,10 +175,13 @@ __global__ void k_float_expert_tiles(const float* x, const uint8_t* bank, float*
                                       const MoeExpertTile* tasks, const int* total, const int32_t* order,
                                       int n, int k, int divisor, int input_stride, int output_stride,
                                       const int32_t* locations, const uint8_t* window,
-                                      size_t expert_stride = 0) {
+                                      size_t expert_stride = 0, int n_offset = 0, int panel_n = 0) {
     if (blockIdx.y >= *total) return;
     const auto tile = tasks[blockIdx.y];
-    const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int out_n = panel_n ? panel_n : n;
+    const int local_col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (local_col >= out_n) return;
+    const int col = n_offset + local_col;
     if (col >= n) return;
     const int lane = threadIdx.x % 32;
     int slot = locations ? locations[tile.slot] : tile.slot;
@@ -305,7 +308,7 @@ __global__ void k_float_expert_tiles(const float* x, const uint8_t* bank, float*
     for (int r = 0; r < kMoeTileRows; ++r) {
         if (rows[r] < 0) continue;
         const float sum = warp_reduce_sum(sums[r]);
-        if (lane == 0) output[int64_t{order[tile.first + r]} * output_stride + col] =
+        if (lane == 0) output[int64_t{order[tile.first + r]} * output_stride + local_col] =
             PlanarChannelFp8 ? (sum * planar_scale) : sum;
     }
 }
@@ -326,6 +329,52 @@ __device__ __forceinline__ __nv_bfloat162 fp8x2_to_bf162(uint16_t packed) {
 #endif
 }
 
+template<int kBn, int kBk, int kStride>
+__device__ __forceinline__ void load_planar_fp8_tile_bf16(
+        __nv_bfloat16 (&sB)[kBn][kStride], const uint8_t* w_expert, bool w_aligned16,
+        int n_base, int n_end, int k, int k_pos, int tid, int block_threads,
+        __nv_bfloat162 zero_bf162) {
+    if (w_aligned16) {
+        for (int i = tid; i < kBn * (kBk / 16); i += block_threads) {
+            const int r = i / (kBk / 16);
+            const int c = (i % (kBk / 16)) * 16;
+            const int col = n_base + r;
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
+            if (col < n_end) {
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+                    w_expert + int64_t{col} * k + k_pos + c));
+                dst[0] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.x));
+                dst[1] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.x >> 16));
+                dst[2] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.y));
+                dst[3] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.y >> 16));
+                dst[4] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.z));
+                dst[5] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.z >> 16));
+                dst[6] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.w));
+                dst[7] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(v.w >> 16));
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) dst[t] = zero_bf162;
+            }
+        }
+    } else {
+        for (int i = tid; i < kBn * (kBk / 4); i += block_threads) {
+            const int r = i / (kBk / 4);
+            const int c = (i % (kBk / 4)) * 4;
+            const int col = n_base + r;
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
+            if (col < n_end) {
+                const uint32_t packed = codec_detail::le32(
+                    w_expert + int64_t{col} * k + k_pos + c);
+                dst[0] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(packed));
+                dst[1] = fp8x2_to_bf162<DType::F8_E4M3>(static_cast<uint16_t>(packed >> 16));
+            } else {
+                dst[0] = zero_bf162;
+                dst[1] = zero_bf162;
+            }
+        }
+    }
+}
+
 // BF16 Tensor Core (m16n8k16) grouped FP8 projection.
 // Each finite FP8 value (E4M3/E5M2) converts losslessly to BF16. For
 // block-scaled F8_E4M3_SCALED the per-128 block scale is NEVER pre-multiplied
@@ -338,7 +387,7 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
                                            const int32_t* order, int n, int k, int divisor,
                                            int input_stride, int output_stride,
                                            const int32_t* locations, const uint8_t* window,
-                                           size_t expert_stride = 0) {
+                                           size_t expert_stride = 0, int n_offset = 0, int panel_n = 0) {
     static_assert(BM == 32 || BM == 64);
     static_assert(Codec::kFloatOnly);
     static_assert(Codec::kFormat == DType::F8_E4M3_SCALED ? Codec::kBlockSize == 128 : Codec::kBlockSize == 1);
@@ -361,7 +410,9 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
 
     const int tid = threadIdx.x;
     const MoeExpertTile tile = tasks[blockIdx.y];
-    const int n_base = static_cast<int>(blockIdx.x) * kBn;
+    const int out_n = panel_n ? panel_n : n;
+    const int n_end = min(n, n_offset + out_n);
+    const int n_base = n_offset + static_cast<int>(blockIdx.x) * kBn;
     if (tid < BM) {
         if (tid < tile.count) {
             const int route = order[tile.first + tid];
@@ -387,7 +438,7 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
         if (tid < kBn) {
             const int col = n_base + tid;
             const float* w_scales = reinterpret_cast<const float*>(w_expert + int64_t{n} * k);
-            sm_b_scale[tid] = (col < n) ? __ldg(w_scales + col) : 0.0f;
+            sm_b_scale[tid] = (col < n_end) ? __ldg(w_scales + col) : 0.0f;
         }
     } else {
         (void)expert_stride;
@@ -433,7 +484,7 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
             const int blk_idx = k_outer / 128;
             if (tid < kBn) {
                 const int col = n_base + tid;
-                if (col < n) {
+                if (col < n_end) {
                     const uint8_t* blk = bank + ((int64_t{slot} * n + col) * num_blocks + blk_idx)
                                               * Codec::kBlockBytes;
                     sm_b_scale[tid] = codec_detail::float_bits(codec_detail::le32(blk + 128));
@@ -449,7 +500,7 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
                     const int c = (i % (kBk / 4)) * 4;
                     const int col = n_base + r;
                     auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
-                    if (col < n) {
+                    if (col < n_end) {
                         const uint8_t* bp = bank + ((int64_t{slot} * n + col) * num_blocks + blk_idx)
                                                  * Codec::kBlockBytes + k_step + c;
                         const uint32_t packed = codec_detail::le32(bp);
@@ -493,52 +544,15 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
         for (int k_pos = 0; k_pos < k; k_pos += kBk) {
             load_a(k_pos);
             if constexpr (PlanarChannelFp8) {
-                if (w_aligned16) {
-                    for (int i = tid; i < kBn * (kBk / 16); i += blockDim.x) {
-                        const int r = i / (kBk / 16);
-                        const int c = (i % (kBk / 16)) * 16;
-                        const int col = n_base + r;
-                        auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
-                        if (col < n) {
-                            const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-                                w_expert + int64_t{col} * k + k_pos + c));
-                            dst[0] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.x));
-                            dst[1] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.x >> 16));
-                            dst[2] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.y));
-                            dst[3] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.y >> 16));
-                            dst[4] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.z));
-                            dst[5] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.z >> 16));
-                            dst[6] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.w));
-                            dst[7] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(v.w >> 16));
-                        } else {
-                            #pragma unroll
-                            for (int t = 0; t < 8; ++t) dst[t] = zero_bf162;
-                        }
-                    }
-                } else {
-                    for (int i = tid; i < kBn * (kBk / 4); i += blockDim.x) {
-                        const int r = i / (kBk / 4);
-                        const int c = (i % (kBk / 4)) * 4;
-                        const int col = n_base + r;
-                        auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
-                        if (col < n) {
-                            const uint32_t packed = codec_detail::le32(
-                                w_expert + int64_t{col} * k + k_pos + c);
-                            dst[0] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(packed));
-                            dst[1] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(packed >> 16));
-                        } else {
-                            dst[0] = zero_bf162;
-                            dst[1] = zero_bf162;
-                        }
-                    }
-                }
+                load_planar_fp8_tile_bf16<kBn, kBk, kStride>(
+                    sB, w_expert, w_aligned16, n_base, n_end, k, k_pos, tid, blockDim.x, zero_bf162);
             } else {
                 for (int i = tid; i < kBn * (kBk / 4); i += blockDim.x) {
                     const int r = i / (kBk / 4);
                     const int c = (i % (kBk / 4)) * 4;
                     const int col = n_base + r;
                     auto* dst = reinterpret_cast<__nv_bfloat162*>(&sB[r][c]);
-                    if (col < n) {
+                    if (col < n_end) {
                         const uint8_t* bp = bank + (int64_t{slot} * n + col) * k + k_pos + c;
                         const uint32_t packed = codec_detail::le32(bp);
                         dst[0] = fp8x2_to_bf162<kFp8Fmt>(static_cast<uint16_t>(packed));
@@ -582,19 +596,335 @@ __global__ void k_fp8_expert_tiles_bf16_tc(const float* x, const uint8_t* bank, 
             const float s1 = PlanarChannelFp8 ? sm_b_scale[wn + j * 8 + c0 + 1] : 1.0f;
             if (out_r0 >= 0) {
                 float* op0 = output + int64_t{out_r0} * output_stride;
-                if (col0 < n) op0[col0] = PlanarChannelFp8 ? (acc_outer[j].x * s0) : acc_outer[j].x;
-                if (col1 < n) op0[col1] = PlanarChannelFp8 ? (acc_outer[j].y * s1) : acc_outer[j].y;
+                if (col0 < n_end) op0[col0 - n_offset] = PlanarChannelFp8 ? (acc_outer[j].x * s0) : acc_outer[j].x;
+                if (col1 < n_end) op0[col1 - n_offset] = PlanarChannelFp8 ? (acc_outer[j].y * s1) : acc_outer[j].y;
             }
             if (out_r1 >= 0) {
                 float* op1 = output + int64_t{out_r1} * output_stride;
-                if (col0 < n) op1[col0] = PlanarChannelFp8 ? (acc_outer[j].z * s0) : acc_outer[j].z;
-                if (col1 < n) op1[col1] = PlanarChannelFp8 ? (acc_outer[j].w * s1) : acc_outer[j].w;
+                if (col0 < n_end) op1[col0 - n_offset] = PlanarChannelFp8 ? (acc_outer[j].z * s0) : acc_outer[j].z;
+                if (col1 < n_end) op1[col1 - n_offset] = PlanarChannelFp8 ? (acc_outer[j].w * s1) : acc_outer[j].w;
             }
         }
     }
 #else
     (void)x; (void)bank; (void)output; (void)tasks; (void)total; (void)order;
     (void)n; (void)k; (void)divisor; (void)input_stride; (void)output_stride;
+    (void)locations; (void)window; (void)expert_stride; (void)n_offset; (void)panel_n;
+#endif
+}
+
+// Fused planar ChannelFp8 Gate + Up + SwiGLU/GeGLU BF16 Tensor Core kernel.
+// Uses full-width BK=64 (100% thread utilization on 256-thread uint4 weight
+// loads), shares sA and ldmatrix A fragments across gate and up, and writes
+// BF16 activations directly to act_out with zero intermediate FP32 gate_up
+// buffer, zero memset, and zero separate activation launch.
+template<int BM, bool Gelu>
+__global__ void k_fp8_planar_gate_up_act_bf16_tc(const float* x, const uint8_t* gate_bank,
+                                                 const uint8_t* up_bank, __nv_bfloat16* act_out,
+                                                 const MoeExpertTile* tasks, const int* total,
+                                                 const int32_t* order, int inter, int hidden,
+                                                 int divisor, const int32_t* locations,
+                                                 const uint8_t* gate_window,
+                                                 const uint8_t* up_window,
+                                                 size_t gate_stride, size_t up_stride) {
+    static_assert(BM == 32 || BM == 64);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (blockIdx.y >= *total) return;
+    constexpr int kBn = 64;
+    constexpr int kBk = 64;
+    constexpr int kStride = 72;
+    constexpr int kWarpsN = 2;
+
+    __shared__ alignas(16) __nv_bfloat16 sA[BM][kStride];
+    __shared__ alignas(16) __nv_bfloat16 sBg[kBn][kStride];
+    __shared__ alignas(16) __nv_bfloat16 sBu[kBn][kStride];
+    __shared__ float sm_sg[kBn];
+    __shared__ float sm_su[kBn];
+    __shared__ int in_rows[BM];
+    __shared__ int out_rows[BM];
+
+    const int tid = threadIdx.x;
+    const MoeExpertTile tile = tasks[blockIdx.y];
+    const int n_base = static_cast<int>(blockIdx.x) * kBn;
+
+    if (tid < BM) {
+        if (tid < tile.count) {
+            const int route = order[tile.first + tid];
+            in_rows[tid] = route / divisor;
+            out_rows[tid] = route;
+        } else {
+            in_rows[tid] = -1;
+            out_rows[tid] = -1;
+        }
+    }
+
+    int slot = locations ? locations[tile.slot] : tile.slot;
+    const uint8_t* g_bank = gate_bank;
+    const uint8_t* u_bank = up_bank;
+    if (slot < 0) {
+        g_bank = gate_window;
+        u_bank = up_window;
+        slot = ~slot;
+    }
+
+    const size_t g_stride = gate_stride ? gate_stride
+        : channel_fp8_planar_bytes(static_cast<size_t>(inter), static_cast<size_t>(hidden));
+    const size_t u_stride = up_stride ? up_stride
+        : channel_fp8_planar_bytes(static_cast<size_t>(inter), static_cast<size_t>(hidden));
+    const uint8_t* wg_expert = g_bank + static_cast<size_t>(slot) * g_stride;
+    const uint8_t* wu_expert = u_bank + static_cast<size_t>(slot) * u_stride;
+    const bool wg_aligned16 = (reinterpret_cast<uintptr_t>(wg_expert) & 15u) == 0u;
+    const bool wu_aligned16 = (reinterpret_cast<uintptr_t>(wu_expert) & 15u) == 0u;
+
+    if (tid < kBn) {
+        const int col = n_base + tid;
+        const float* wg_scales = reinterpret_cast<const float*>(wg_expert + int64_t{inter} * hidden);
+        const float* wu_scales = reinterpret_cast<const float*>(wu_expert + int64_t{inter} * hidden);
+        sm_sg[tid] = (col < inter) ? __ldg(wg_scales + col) : 0.0f;
+        sm_su[tid] = (col < inter) ? __ldg(wu_scales + col) : 0.0f;
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warp_m = warp / kWarpsN;
+    const int warp_n = warp % kWarpsN;
+    const int wm = warp_m * 16;
+    const int wn = warp_n * 32;
+    const int arow = lane & 15;
+    const int acol = (lane >> 4) << 3;
+    const int brow = (lane & 7) + ((lane & 16) >> 1);
+    const int bcol = lane & 8;
+    const bool warp_active = wm < tile.count;
+    const __nv_bfloat162 zero_bf162 = __float22bfloat162_rn(make_float2(0.0f, 0.0f));
+
+    float4 acc_g[4]{};
+    float4 acc_u[4]{};
+    for (int k_pos = 0; k_pos < hidden; k_pos += kBk) {
+        for (int i = tid; i < BM * (kBk / 4); i += blockDim.x) {
+            const int r = i / (kBk / 4);
+            const int c = (i % (kBk / 4)) * 4;
+            const int src_row = in_rows[r];
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(&sA[r][c]);
+            if (src_row >= 0) {
+                const float* xp = x + int64_t{src_row} * hidden + k_pos + c;
+                const float4 v = (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u
+                    ? __ldg(reinterpret_cast<const float4*>(xp))
+                    : make_float4(__ldg(xp), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+                dst[0] = __float22bfloat162_rn(make_float2(v.x, v.y));
+                dst[1] = __float22bfloat162_rn(make_float2(v.z, v.w));
+            } else {
+                dst[0] = zero_bf162;
+                dst[1] = zero_bf162;
+            }
+        }
+        load_planar_fp8_tile_bf16<kBn, kBk, kStride>(
+            sBg, wg_expert, wg_aligned16, n_base, inter, hidden, k_pos, tid, blockDim.x, zero_bf162);
+        load_planar_fp8_tile_bf16<kBn, kBk, kStride>(
+            sBu, wu_expert, wu_aligned16, n_base, inter, hidden, k_pos, tid, blockDim.x, zero_bf162);
+        __syncthreads();
+        if (warp_active) {
+            #pragma unroll
+            for (int kk = 0; kk < kBk; kk += 16) {
+                const uint4 a = attention_load_x4<false>(&sA[wm + arow][kk + acol]);
+                const uint4 bg0 = attention_load_x4<false>(&sBg[wn + brow][kk + bcol]);
+                const uint4 bg1 = attention_load_x4<false>(&sBg[wn + 16 + brow][kk + bcol]);
+                attention_mma<true>(acc_g[0], a, make_uint2(bg0.x, bg0.y));
+                attention_mma<true>(acc_g[1], a, make_uint2(bg0.z, bg0.w));
+                attention_mma<true>(acc_g[2], a, make_uint2(bg1.x, bg1.y));
+                attention_mma<true>(acc_g[3], a, make_uint2(bg1.z, bg1.w));
+                const uint4 bu0 = attention_load_x4<false>(&sBu[wn + brow][kk + bcol]);
+                const uint4 bu1 = attention_load_x4<false>(&sBu[wn + 16 + brow][kk + bcol]);
+                attention_mma<true>(acc_u[0], a, make_uint2(bu0.x, bu0.y));
+                attention_mma<true>(acc_u[1], a, make_uint2(bu0.z, bu0.w));
+                attention_mma<true>(acc_u[2], a, make_uint2(bu1.x, bu1.y));
+                attention_mma<true>(acc_u[3], a, make_uint2(bu1.z, bu1.w));
+            }
+        }
+        if (k_pos + kBk < hidden) __syncthreads();
+    }
+
+    if (warp_active) {
+        const int r0 = lane >> 2;
+        const int r1 = r0 + 8;
+        const int c0 = (lane & 3) * 2;
+        const int m0 = wm + r0;
+        const int m1 = wm + r1;
+        const int out_r0 = m0 < tile.count ? out_rows[m0] : -1;
+        const int out_r1 = m1 < tile.count ? out_rows[m1] : -1;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int lc0 = wn + j * 8 + c0;
+            const int col0 = n_base + lc0;
+            const int col1 = col0 + 1;
+            const float sg0 = sm_sg[lc0];
+            const float sg1 = sm_sg[lc0 + 1];
+            const float su0 = sm_su[lc0];
+            const float su1 = sm_su[lc0 + 1];
+            if (out_r0 >= 0) {
+                __nv_bfloat16* op0 = act_out + int64_t{out_r0} * inter;
+                if (col1 < inter) {
+                    const float v0 = gated_activation<Gelu>(acc_g[j].x * sg0, acc_u[j].x * su0);
+                    const float v1 = gated_activation<Gelu>(acc_g[j].y * sg1, acc_u[j].y * su1);
+                    *reinterpret_cast<__nv_bfloat162*>(op0 + col0) =
+                        __float22bfloat162_rn(make_float2(v0, v1));
+                } else if (col0 < inter) {
+                    op0[col0] = __float2bfloat16_rn(
+                        gated_activation<Gelu>(acc_g[j].x * sg0, acc_u[j].x * su0));
+                }
+            }
+            if (out_r1 >= 0) {
+                __nv_bfloat16* op1 = act_out + int64_t{out_r1} * inter;
+                if (col1 < inter) {
+                    const float v0 = gated_activation<Gelu>(acc_g[j].z * sg0, acc_u[j].z * su0);
+                    const float v1 = gated_activation<Gelu>(acc_g[j].w * sg1, acc_u[j].w * su1);
+                    *reinterpret_cast<__nv_bfloat162*>(op1 + col0) =
+                        __float22bfloat162_rn(make_float2(v0, v1));
+                } else if (col0 < inter) {
+                    op1[col0] = __float2bfloat16_rn(
+                        gated_activation<Gelu>(acc_g[j].z * sg0, acc_u[j].z * su0));
+                }
+            }
+        }
+    }
+#else
+    (void)x; (void)gate_bank; (void)up_bank; (void)act_out; (void)tasks; (void)total;
+    (void)order; (void)inter; (void)hidden; (void)divisor; (void)locations;
+    (void)gate_window; (void)up_window; (void)gate_stride; (void)up_stride;
+#endif
+}
+
+// Striped planar ChannelFp8 down projection reading BF16 activations directly
+// with uint4 loads and full-width BK=64 weight tiles (100% thread utilization).
+template<int BM>
+__global__ void k_fp8_planar_down_bf16_tc(const __nv_bfloat16* x_bf16, const uint8_t* bank,
+                                          float* output, const MoeExpertTile* tasks,
+                                          const int* total, const int32_t* order,
+                                          int hidden, int inter, int n_offset, int panel_n,
+                                          const int32_t* locations, const uint8_t* window,
+                                          size_t expert_stride) {
+    static_assert(BM == 32 || BM == 64);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (blockIdx.y >= *total) return;
+    constexpr int kBn = 64;
+    constexpr int kBk = 64;
+    constexpr int kStride = 72;
+    constexpr int kWarpsN = 2;
+
+    __shared__ alignas(16) __nv_bfloat16 sA[BM][kStride];
+    __shared__ alignas(16) __nv_bfloat16 sB[kBn][kStride];
+    __shared__ float sm_b_scale[kBn];
+    __shared__ int rows[BM];
+
+    const int tid = threadIdx.x;
+    const MoeExpertTile tile = tasks[blockIdx.y];
+    const int n_base = n_offset + static_cast<int>(blockIdx.x) * kBn;
+    const int n_end = min(hidden, n_offset + panel_n);
+
+    if (tid < BM) {
+        rows[tid] = tid < tile.count ? order[tile.first + tid] : -1;
+    }
+
+    int slot = locations ? locations[tile.slot] : tile.slot;
+    if (slot < 0) { bank = window; slot = ~slot; }
+
+    const size_t stride_bytes = expert_stride ? expert_stride
+        : channel_fp8_planar_bytes(static_cast<size_t>(hidden), static_cast<size_t>(inter));
+    const uint8_t* w_expert = bank + static_cast<size_t>(slot) * stride_bytes;
+    const bool w_aligned16 = (reinterpret_cast<uintptr_t>(w_expert) & 15u) == 0u;
+    if (tid < kBn) {
+        const int col = n_base + tid;
+        const float* w_scales = reinterpret_cast<const float*>(w_expert + int64_t{hidden} * inter);
+        sm_b_scale[tid] = (col < n_end) ? __ldg(w_scales + col) : 0.0f;
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warp_m = warp / kWarpsN;
+    const int warp_n = warp % kWarpsN;
+    const int wm = warp_m * 16;
+    const int wn = warp_n * 32;
+    const int arow = lane & 15;
+    const int acol = (lane >> 4) << 3;
+    const int brow = (lane & 7) + ((lane & 16) >> 1);
+    const int bcol = lane & 8;
+    const bool warp_active = wm < tile.count;
+    const __nv_bfloat162 zero_bf162 = __float22bfloat162_rn(make_float2(0.0f, 0.0f));
+    const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+
+    float4 acc_outer[4]{};
+    for (int k_pos = 0; k_pos < inter; k_pos += kBk) {
+        for (int i = tid; i < BM * (kBk / 8); i += blockDim.x) {
+            const int r = i / (kBk / 8);
+            const int c = (i % (kBk / 8)) * 8;
+            const int src_row = rows[r];
+            auto* dst = reinterpret_cast<uint4*>(&sA[r][c]);
+            if (src_row >= 0) {
+                *dst = __ldg(reinterpret_cast<const uint4*>(
+                    x_bf16 + int64_t{src_row} * inter + k_pos + c));
+            } else {
+                *dst = zero_u4;
+            }
+        }
+        load_planar_fp8_tile_bf16<kBn, kBk, kStride>(
+            sB, w_expert, w_aligned16, n_base, n_end, inter, k_pos, tid, blockDim.x, zero_bf162);
+        __syncthreads();
+        if (warp_active) {
+            #pragma unroll
+            for (int kk = 0; kk < kBk; kk += 16) {
+                const uint4 a = attention_load_x4<false>(&sA[wm + arow][kk + acol]);
+                const uint4 b0 = attention_load_x4<false>(&sB[wn + brow][kk + bcol]);
+                const uint4 b1 = attention_load_x4<false>(&sB[wn + 16 + brow][kk + bcol]);
+                attention_mma<true>(acc_outer[0], a, make_uint2(b0.x, b0.y));
+                attention_mma<true>(acc_outer[1], a, make_uint2(b0.z, b0.w));
+                attention_mma<true>(acc_outer[2], a, make_uint2(b1.x, b1.y));
+                attention_mma<true>(acc_outer[3], a, make_uint2(b1.z, b1.w));
+            }
+        }
+        if (k_pos + kBk < inter) __syncthreads();
+    }
+
+    if (warp_active) {
+        const int r0 = lane >> 2;
+        const int r1 = r0 + 8;
+        const int c0 = (lane & 3) * 2;
+        const int m0 = wm + r0;
+        const int m1 = wm + r1;
+        const int out_r0 = m0 < tile.count ? rows[m0] : -1;
+        const int out_r1 = m1 < tile.count ? rows[m1] : -1;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int lc0 = wn + j * 8 + c0;
+            const int col0 = n_base + lc0;
+            const int col1 = col0 + 1;
+            const float s0 = sm_b_scale[lc0];
+            const float s1 = sm_b_scale[lc0 + 1];
+            if (out_r0 >= 0) {
+                float* op0 = output + int64_t{out_r0} * panel_n;
+                if (col1 < n_end && ((panel_n & 1) == 0)) {
+                    *reinterpret_cast<float2*>(op0 + (col0 - n_offset)) =
+                        make_float2(acc_outer[j].x * s0, acc_outer[j].y * s1);
+                } else {
+                    if (col0 < n_end) op0[col0 - n_offset] = acc_outer[j].x * s0;
+                    if (col1 < n_end) op0[col1 - n_offset] = acc_outer[j].y * s1;
+                }
+            }
+            if (out_r1 >= 0) {
+                float* op1 = output + int64_t{out_r1} * panel_n;
+                if (col1 < n_end && ((panel_n & 1) == 0)) {
+                    *reinterpret_cast<float2*>(op1 + (col0 - n_offset)) =
+                        make_float2(acc_outer[j].z * s0, acc_outer[j].w * s1);
+                } else {
+                    if (col0 < n_end) op1[col0 - n_offset] = acc_outer[j].z * s0;
+                    if (col1 < n_end) op1[col1 - n_offset] = acc_outer[j].w * s1;
+                }
+            }
+        }
+    }
+#else
+    (void)x_bf16; (void)bank; (void)output; (void)tasks; (void)total; (void)order;
+    (void)hidden; (void)inter; (void)n_offset; (void)panel_n;
     (void)locations; (void)window; (void)expert_stride;
 #endif
 }
@@ -641,6 +971,8 @@ auto grouped_workspace(int rows, int hidden, int inter, int routes, int slots, i
     };
 }
 
+constexpr int kFloatDownPanel = 256;
+
 auto grouped_float_workspace(int hidden, int inter, int routes, int slots, int capacity) {
     return std::array<Tensor, 7>{
         Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
@@ -649,8 +981,31 @@ auto grouped_float_workspace(int hidden, int inter, int routes, int slots, int c
         Tensor::make_contiguous({capacity, static_cast<int64_t>(sizeof(MoeExpertTile) / sizeof(int))}, DType::I32, Backend::CUDA),
         Tensor::make_contiguous({1}, DType::I32, Backend::CUDA),
         Tensor::make_contiguous({routes, 2LL * inter}, DType::F32, Backend::CUDA),
-        Tensor::make_contiguous({routes, hidden}, DType::F32, Backend::CUDA),
+        Tensor::make_contiguous({routes, std::min(hidden, kFloatDownPanel)}, DType::F32, Backend::CUDA),
     };
+}
+
+auto grouped_planar_fp8_workspace(int hidden, int inter, int routes, int slots, int capacity) {
+    return std::array<Tensor, 7>{
+        Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({routes}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({capacity, static_cast<int64_t>(sizeof(MoeExpertTile) / sizeof(int))}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({1}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({routes, inter}, DType::BF16, Backend::CUDA),
+        Tensor::make_contiguous({routes, std::min(hidden, kFloatDownPanel)}, DType::F32, Backend::CUDA),
+    };
+}
+
+bool supports_fused_planar_fp8(const Tensor& gate, const Tensor& up, const Tensor& down,
+                               int hidden, int inter, bool planar_fp8, int tile_rows) {
+    return planar_fp8 && up.data &&
+        gate.dtype == DType::F8_E4M3_SCALED &&
+        up.dtype == DType::F8_E4M3_SCALED &&
+        down.dtype == DType::F8_E4M3_SCALED &&
+        fp8_tc_supported() &&
+        (tile_rows == 64 || tile_rows == 32) &&
+        (hidden % 128) == 0 && (inter % 128) == 0;
 }
 
 int tile_capacity(int routes, int slots, int tile_rows = kMoeTileRows) {
@@ -682,11 +1037,13 @@ bool grouped_dimensions(int rows, int hidden, int inter, int top_k) {
 }
 
 bool grouped_mmq_fits(size_t offset, size_t bytes, int rows, int hidden, int inter, int top_k, int slots,
-                      bool fp = false, int tile_rows = kMoeTileRows) {
+                      bool fp = false, int tile_rows = kMoeTileRows, bool fused_planar_fp8 = false) {
     if (!grouped_dimensions(rows, hidden, inter, top_k) || slots <= 0) return false;
     const int routes = rows * top_k;
     const int capacity = tile_capacity(routes, slots, tile_rows);
     if (int64_t{capacity} * ((std::max<int64_t>(hidden, 2LL * inter) - 1) / 64 + 1) > INT_MAX) return false;
+    if (fused_planar_fp8)
+        return workspace_end(offset, bytes, grouped_planar_fp8_workspace(hidden, inter, routes, slots, capacity)).has_value();
     if (fp) return workspace_end(offset, bytes, grouped_float_workspace(hidden, inter, routes, slots, capacity)).has_value();
     return workspace_end(offset, bytes, grouped_workspace(rows, hidden, inter, routes, slots, capacity)).has_value();
 }
@@ -939,13 +1296,76 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
     const int tile_rows = (fp && fp8_tc_supported())
         ? fp8_grouped_tile_rows(rows, routes, slots)
         : kMoeTileRows;
-    if (!grouped_mmq_fits(arena.used(), arena.capacity(), rows, hidden, inter, top_k, slots, fp, tile_rows)) return false;
+    const bool fused_planar_fp8 = supports_fused_planar_fp8(
+        gate, up, down, hidden, inter, planar_fp8, tile_rows);
+    if (!grouped_mmq_fits(arena.used(), arena.capacity(), rows, hidden, inter, top_k, slots, fp,
+                          tile_rows, fused_planar_fp8))
+        return false;
     // Number of nonempty tiles is at most one tail per slot plus full tiles.
     const int capacity = tile_capacity(routes, slots, tile_rows);
     auto rewind = arena.scoped_rewind();
     const int blocks = (routes + 255) / 256;
     const auto* locations = window ? window->locations : nullptr;
     if (fp) {
+        if (fused_planar_fp8) {
+            auto work = grouped_planar_fp8_workspace(hidden, inter, routes, slots, capacity);
+            for (auto& t : work) t.data = arena.alloc(t.nbytes());
+            auto& [counts, offsets, order, tiles, total, activated, projected] = work;
+            auto* tasks = tiles.ptr<MoeExpertTile>();
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(counts.ptr(), 0, counts.nbytes(), stream));
+            k_bin_moe_routes<false><<<blocks, 256, 0, stream>>>(
+                ids, expert_to_slot, counts.ptr<int>(), nullptr, nullptr, routes, experts, first_slot, slots);
+            if (tile_rows == 64)
+                k_plan_moe_tiles<64><<<1, plan_warps * 32, 0, stream>>>(
+                    counts.ptr<int>(), offsets.ptr<int>(), tasks, total.ptr<int>(), slots);
+            else
+                k_plan_moe_tiles<32><<<1, plan_warps * 32, 0, stream>>>(
+                    counts.ptr<int>(), offsets.ptr<int>(), tasks, total.ptr<int>(), slots);
+            k_bin_moe_routes<true><<<blocks, 256, 0, stream>>>(
+                ids, expert_to_slot, counts.ptr<int>(), offsets.ptr<int>(), order.ptr<int32_t>(),
+                routes, experts, first_slot, slots);
+            const auto* indices = order.ptr<int32_t>();
+            const auto* sizes = total.ptr<int>();
+            auto* act = static_cast<__nv_bfloat16*>(activated.ptr());
+            const dim3 gu_grid((inter + 63) / 64, capacity);
+            const auto launch_gu = [&]<int BM, bool Gelu>() {
+                k_fp8_planar_gate_up_act_bf16_tc<BM, Gelu><<<gu_grid, (BM / 16) * 64, 0, stream>>>(
+                    x, gate.ptr<uint8_t>(), up.ptr<uint8_t>(), act, tasks, sizes, indices,
+                    inter, hidden, top_k, locations,
+                    window ? static_cast<const uint8_t*>(window->gate) : nullptr,
+                    window ? static_cast<const uint8_t*>(window->up) : nullptr,
+                    gate_stride, up_stride);
+            };
+            if (tile_rows == 64) {
+                if (geglu) launch_gu.template operator()<64, true>();
+                else launch_gu.template operator()<64, false>();
+            } else {
+                if (geglu) launch_gu.template operator()<32, true>();
+                else launch_gu.template operator()<32, false>();
+            }
+            const int panel = std::min(hidden, kFloatDownPanel);
+            for (int n_off = 0; n_off < hidden; n_off += panel) {
+                const int width = std::min(panel, hidden - n_off);
+                const dim3 down_grid((width + 63) / 64, capacity);
+                if (tile_rows == 64)
+                    k_fp8_planar_down_bf16_tc<64><<<down_grid, 256, 0, stream>>>(
+                        act, down.ptr<uint8_t>(), projected.ptr<float>(), tasks, sizes, indices,
+                        hidden, inter, n_off, width, locations,
+                        window ? static_cast<const uint8_t*>(window->down) : nullptr,
+                        down_stride);
+                else
+                    k_fp8_planar_down_bf16_tc<32><<<down_grid, 128, 0, stream>>>(
+                        act, down.ptr<uint8_t>(), projected.ptr<float>(), tasks, sizes, indices,
+                        hidden, inter, n_off, width, locations,
+                        window ? static_cast<const uint8_t*>(window->down) : nullptr,
+                        down_stride);
+                k_sum_moe_routes<<<(rows * width + 255) / 256, 256, 0, stream>>>(
+                    projected.ptr<float>(), route_weights, ids, expert_to_slot, output,
+                    rows, hidden, top_k, experts, first_slot, slots, n_off, width, false);
+            }
+            FUSIONRT_CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
         auto work = grouped_float_workspace(hidden, inter, routes, slots, capacity);
         for (auto& t : work) t.data = arena.alloc(t.nbytes());
         auto& [counts, offsets, order, tiles, total, gate_up, projected] = work;
@@ -970,50 +1390,54 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
         // Inactive routes must not read stale gate/up data in the activation kernel.
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(gu, 0, gate_up.nbytes(), stream));
         const auto project = [&](const Tensor& w, const void* bank, size_t expert_stride, const float* input, int divisor,
-                                 int input_stride, float* out, int stride) {
+                                 int input_stride, float* out, int stride, int n_offset = 0, int panel_n = 0) {
             visit_weight_codec(w.dtype, [&]<class Codec>() {
                 if constexpr (Codec::kFloatOnly) {
                     const int n = static_cast<int>(w.shape[1]);
                     const int k = static_cast<int>(w.shape[2]);
+                    const int out_n = panel_n ? panel_n : n;
                     if (planar_fp8) {
                         if constexpr (Codec::kFormat == DType::F8_E4M3_SCALED) {
                             if (tile_rows == 64) {
-                                const dim3 grid((n + 63) / 64, capacity);
+                                const dim3 grid((out_n + 63) / 64, capacity);
                                 k_fp8_expert_tiles_bf16_tc<Codec, 64, true><<<grid, 256, 0, stream>>>(
                                     input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
                                     divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
-                                    expert_stride);
+                                    expert_stride, n_offset, panel_n);
                             } else if (tile_rows == 32) {
-                                const dim3 grid((n + 63) / 64, capacity);
+                                const dim3 grid((out_n + 63) / 64, capacity);
                                 k_fp8_expert_tiles_bf16_tc<Codec, 32, true><<<grid, 128, 0, stream>>>(
                                     input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
                                     divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
-                                    expert_stride);
+                                    expert_stride, n_offset, panel_n);
                             } else {
                                 constexpr int warps = 4;
-                                const dim3 grid(1 + (n - 1) / warps, capacity);
+                                const dim3 grid(1 + (out_n - 1) / warps, capacity);
                                 k_float_expert_tiles<Codec, true><<<grid, warps * 32, 0, stream>>>(
                                     input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
                                     divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
-                                    expert_stride);
+                                    expert_stride, n_offset, panel_n);
                             }
                         }
                     } else if (tile_rows == 64) {
-                        const dim3 grid((n + 63) / 64, capacity);
+                        const dim3 grid((out_n + 63) / 64, capacity);
                         k_fp8_expert_tiles_bf16_tc<Codec, 64><<<grid, 256, 0, stream>>>(
                             input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
-                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank));
+                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
+                            0, n_offset, panel_n);
                     } else if (tile_rows == 32) {
-                        const dim3 grid((n + 63) / 64, capacity);
+                        const dim3 grid((out_n + 63) / 64, capacity);
                         k_fp8_expert_tiles_bf16_tc<Codec, 32><<<grid, 128, 0, stream>>>(
                             input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
-                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank));
+                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
+                            0, n_offset, panel_n);
                     } else {
                         constexpr int warps = 4;
-                        const dim3 grid(1 + (n - 1) / warps, capacity);
+                        const dim3 grid(1 + (out_n - 1) / warps, capacity);
                         k_float_expert_tiles<Codec><<<grid, warps * 32, 0, stream>>>(
                             input, w.ptr<uint8_t>(), out, tasks, sizes, indices, n, k,
-                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank));
+                            divisor, input_stride, stride, locations, static_cast<const uint8_t*>(bank),
+                            0, n_offset, panel_n);
                     }
                 }
             });
@@ -1021,10 +1445,16 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
         project(gate, window ? window->gate : nullptr, gate_stride, x, top_k, hidden, gu, 2 * inter);
         if (up.data) project(up, window ? window->up : nullptr, up_stride, x, top_k, hidden, gu + inter, 2 * inter);
         k_float_gate<<<dim3(1 + (inter - 1) / 256, routes), 256, 0, stream>>>(gu, inter, geglu);
-        project(down, window ? window->down : nullptr, down_stride, gu, 1, 2 * inter, projected.ptr<float>(), hidden);
+        const int panel = std::min(hidden, kFloatDownPanel);
+        for (int n_off = 0; n_off < hidden; n_off += panel) {
+            const int width = std::min(panel, hidden - n_off);
+            project(down, window ? window->down : nullptr, down_stride, gu, 1, 2 * inter,
+                    projected.ptr<float>(), width, n_off, width);
+            k_sum_moe_routes<<<(rows * width + 255) / 256, 256, 0, stream>>>(
+                projected.ptr<float>(), route_weights, ids, expert_to_slot, output,
+                rows, hidden, top_k, experts, first_slot, slots, n_off, width, false);
+        }
         FUSIONRT_CUDA_CHECK(cudaGetLastError());
-        k_sum_moe_routes<<<(rows * hidden + 255) / 256, 256, 0, stream>>>(projected.ptr<float>(), route_weights,
-            ids, expert_to_slot, output, rows, hidden, top_k, experts, first_slot, slots, 0, hidden, false);
         return true;
     }
     auto work = grouped_workspace(rows, hidden, inter, routes, slots, capacity);

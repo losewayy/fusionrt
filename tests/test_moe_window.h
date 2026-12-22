@@ -522,6 +522,211 @@ static void test_grouped_float_experts_tc(CudaContext& ctx, int minimum, DType t
         throw std::runtime_error("Full-layer streaming FP8 TC differs bitwise from Grouped");
 }
 
+static void test_planar_channel_fp8_fused_grouped(CudaContext& ctx, int rows, int hidden, int inter,
+                                                  int E, int K, bool geglu, size_t extra_stride_pad = 0) {
+    constexpr DType type = DType::F8_E4M3_SCALED;
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+    const int routes = rows * K;
+    const int tile_rows = cuda_ops::fp8_grouped_tile_rows(rows, routes, E);
+    const int capacity = static_cast<int>(std::min<int64_t>(routes, int64_t{routes / tile_rows} + E));
+
+    auto make_interleaved = [&](int n, int k, uint32_t seed) {
+        HostTensor t({E, n, k}, type);
+        const int blocks_per_row = k / 128;
+        for (int e = 0; e < E; ++e) {
+            for (int r = 0; r < n; ++r) {
+                seed = seed * 1664525u + 1013904223u;
+                const float scale = (1 + (seed % 13)) / 17.0f;
+                for (int b = 0; b < blocks_per_row; ++b) {
+                    uint8_t* blk = t.storage.data() +
+                        ((static_cast<size_t>(e) * n + r) * blocks_per_row + b) * 132;
+                    for (int i = 0; i < 128; ++i) {
+                        seed = seed * 1664525u + 1013904223u;
+                        blk[i] = static_cast<uint8_t>(((seed >> 24) & 0x8f) | 0x20);
+                    }
+                    std::memcpy(blk + 128, &scale, sizeof(scale));
+                }
+            }
+        }
+        return t;
+    };
+
+    auto pack_planar = [&](const HostTensor& interleaved, const std::vector<int>& order, size_t stride) {
+        const int slots = static_cast<int>(order.size());
+        const int n = static_cast<int>(interleaved.desc.shape[1]);
+        const int k = static_cast<int>(interleaved.desc.shape[2]);
+        const int blocks_per_row = k / 128;
+        HostTensor raw({static_cast<int64_t>(static_cast<size_t>(slots) * stride)}, DType::U8);
+        std::fill(raw.storage.begin(), raw.storage.end(), uint8_t{0});
+        for (int s = 0; s < slots; ++s) {
+            const int e = order[s];
+            uint8_t* dst = raw.storage.data() + static_cast<size_t>(s) * stride;
+            auto* scales = reinterpret_cast<float*>(dst + static_cast<size_t>(n) * k);
+            for (int r = 0; r < n; ++r) {
+                for (int b = 0; b < blocks_per_row; ++b) {
+                    const uint8_t* blk = interleaved.storage.data() +
+                        ((static_cast<size_t>(e) * n + r) * blocks_per_row + b) * 132;
+                    std::memcpy(dst + static_cast<size_t>(r) * k + b * 128, blk, 128);
+                    if (b == 0) std::memcpy(scales + r, blk + 128, sizeof(float));
+                }
+            }
+        }
+        return raw;
+    };
+
+    const auto make_desc = [&](int slots, int n, int k, const Tensor& backing) {
+        return Tensor::make_contiguous({slots, n, k}, type, Backend::CUDA, backing.data);
+    };
+
+    const HostTensor h_gate = make_interleaved(inter, hidden, 101);
+    const HostTensor h_up = make_interleaved(inter, hidden, 211);
+    const HostTensor h_down = make_interleaved(hidden, inter, 307);
+
+    const size_t g_stride = cuda_ops::channel_fp8_planar_bytes(inter, hidden) + extra_stride_pad;
+    const size_t u_stride = cuda_ops::channel_fp8_planar_bytes(inter, hidden) + extra_stride_pad;
+    const size_t d_stride = cuda_ops::channel_fp8_planar_bytes(hidden, inter) + extra_stride_pad;
+    const cuda_ops::MoeExpertStrides strides{g_stride, u_stride, d_stride};
+
+    const std::vector<int> full_order{0, 1, 2, 3};
+    const std::vector<int> hot_order{2, 0};
+    const std::vector<int> cold_order{3, 1};
+
+    const auto full_g_buf = ctx.upload(pack_planar(h_gate, full_order, g_stride), false);
+    const auto full_u_buf = ctx.upload(pack_planar(h_up, full_order, u_stride), false);
+    const auto full_d_buf = ctx.upload(pack_planar(h_down, full_order, d_stride), false);
+    const auto hot_g_buf = ctx.upload(pack_planar(h_gate, hot_order, g_stride), false);
+    const auto hot_u_buf = ctx.upload(pack_planar(h_up, hot_order, u_stride), false);
+    const auto hot_d_buf = ctx.upload(pack_planar(h_down, hot_order, d_stride), false);
+    const auto cold_g_buf = ctx.upload(pack_planar(h_gate, cold_order, g_stride), false);
+    const auto cold_u_buf = ctx.upload(pack_planar(h_up, cold_order, u_stride), false);
+    const auto cold_d_buf = ctx.upload(pack_planar(h_down, cold_order, d_stride), false);
+
+    const Tensor full_g = make_desc(E, inter, hidden, full_g_buf);
+    const Tensor full_u = make_desc(E, inter, hidden, full_u_buf);
+    const Tensor full_d = make_desc(E, hidden, inter, full_d_buf);
+    const Tensor hot_g = make_desc(2, inter, hidden, hot_g_buf);
+    const Tensor hot_u = make_desc(2, inter, hidden, hot_u_buf);
+    const Tensor hot_d = make_desc(2, hidden, inter, hot_d_buf);
+
+    const auto oracle_g = ctx.upload(h_gate, false);
+    const auto oracle_u = ctx.upload(h_up, false);
+    const auto oracle_d = ctx.upload(h_down, false);
+
+    HostTensor input({rows, hidden}, DType::F32), ids({rows, K}, DType::I32), weights({rows, K}, DType::F32);
+    const auto values = codec_input(rows, hidden);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    for (int m = 0; m < rows; ++m) {
+        float denom = 0.0f;
+        std::vector<float> raw_w(K);
+        for (int k = 0; k < K; ++k) {
+            const bool drop = (m == rows - 1) || (k == K - 1 && (m % 13 == 0));
+            ids.data<int32_t>()[m * K + k] = drop ? -1 : ((m + k * 3) % E);
+            raw_w[k] = std::exp(0.31f * static_cast<float>((m * 5 + k * 7) % 11) - 1.2f);
+            denom += raw_w[k];
+        }
+        for (int k = 0; k < K; ++k) weights.data<float>()[m * K + k] = raw_w[k] / denom;
+    }
+    HostTensor locations({E}, DType::I32);
+    for (int s = 0; s < E / 2; ++s) {
+        locations.data<int32_t>()[hot_order[s]] = s;
+        locations.data<int32_t>()[cold_order[s]] = ~s;
+    }
+
+    const auto x = ctx.upload(input, false);
+    const auto di = ctx.upload(ids, false);
+    const auto dw = ctx.upload(weights, false);
+    const auto loc = ctx.upload(locations, false);
+    const auto ref = cuda_scratch(ctx, {rows, hidden});
+    const auto out = cuda_scratch(ctx, {rows, hidden});
+    const auto scratch = cuda_scratch(ctx, {routes, inter});
+
+    // Exact FP32 oracle via indexed GEMV (null arena skips Q8 quantization).
+    cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(),
+        oracle_g.ptr(), type, oracle_u.ptr(), type, oracle_d.ptr(), type,
+        dw.ptr<float>(), ref.ptr<float>(), scratch.ptr<float>(),
+        hidden, inter, K, E, ctx.stream(), 0, geglu, nullptr, nullptr, nullptr, rows, nullptr);
+    const auto expected = ctx.download(ref);
+
+    const auto poison = [&]() {
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0xff, out.nbytes(), ctx.stream()));
+    };
+
+    // 1. Direct planar fused ChannelFp8 grouped MoE.
+    poison();
+    if (!cuda_ops::moe_grouped_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
+            full_g, full_u, full_d, out.ptr<float>(), rows, hidden, inter, K, E, geglu,
+            arena, ctx.stream(), 0, {}, MappedWeightLayout::ChannelFp8, strides))
+        throw std::runtime_error("Fused planar ChannelFp8 grouped MoE declined");
+    const auto got = ctx.download(out);
+    const size_t total_elems = static_cast<size_t>(rows) * hidden;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < total_elems; ++i) {
+        const float a = got.data<float>()[i];
+        const float b = expected.data<float>()[i];
+        if (!std::isfinite(a))
+            throw std::runtime_error("Fused planar ChannelFp8 produced non-finite output");
+        dot += static_cast<double>(a) * b;
+        na += static_cast<double>(a) * a;
+        nb += static_cast<double>(b) * b;
+    }
+    for (int c = 0; c < hidden; ++c) {
+        if (got.data<float>()[static_cast<size_t>(rows - 1) * hidden + c] != 0.0f)
+            throw std::runtime_error("Fused planar ChannelFp8 inactive row was not zeroed");
+    }
+    const double rel = codec_rel_l2({got.data<float>(), total_elems}, {expected.data<float>(), total_elems});
+    const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+    if (!(rel < 5e-3 && cos_sim > 0.9999))
+        throw std::runtime_error("Fused planar ChannelFp8 accuracy mismatch: rel=" +
+            std::to_string(rel) + " cos=" + std::to_string(cos_sim));
+
+    // 2. Mixed resident + cold streamed bank with permuted expert locations.
+    const cuda_ops::MoeWindowBank bank{
+        loc.ptr<int32_t>(), cold_g_buf.data, cold_u_buf.data, cold_d_buf.data,
+        MappedWeightLayout::ChannelFp8, g_stride, u_stride, d_stride};
+    poison();
+    if (!cuda_ops::moe_grouped_window_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
+            hot_g, hot_u, hot_d, bank, out.ptr<float>(), rows, hidden, inter, K, E, geglu,
+            arena, ctx.stream()))
+        throw std::runtime_error("Fused planar ChannelFp8 windowed MoE declined");
+    const auto windowed = ctx.download(out);
+    if (!std::ranges::equal(got.bytes(), windowed.bytes()))
+        throw std::runtime_error("Fused planar ChannelFp8 windowed output differs bitwise from direct");
+
+    // 3. Compact striped workspace preflight and tight-arena BF16 execution proof.
+    const auto aligned_total = [](std::initializer_list<size_t> sizes) {
+        size_t off = 0;
+        for (size_t s : sizes) off = detail::checked_align_up(off, size_t{256}) + s;
+        return off;
+    };
+    const size_t tile_bytes = static_cast<size_t>(capacity) * 3 * sizeof(int32_t);
+    const size_t down_bytes = static_cast<size_t>(routes) * std::min(hidden, 256) * sizeof(float);
+    const size_t compact_float_bytes = aligned_total({
+        static_cast<size_t>(E) * sizeof(int32_t), static_cast<size_t>(E) * sizeof(int32_t),
+        static_cast<size_t>(routes) * sizeof(int32_t), tile_bytes, sizeof(int32_t),
+        static_cast<size_t>(routes) * 2 * inter * sizeof(float), down_bytes});
+    const size_t compact_planar_bytes = aligned_total({
+        static_cast<size_t>(E) * sizeof(int32_t), static_cast<size_t>(E) * sizeof(int32_t),
+        static_cast<size_t>(routes) * sizeof(int32_t), tile_bytes, sizeof(int32_t),
+        static_cast<size_t>(routes) * inter * sizeof(uint16_t), down_bytes});
+    if (!(compact_planar_bytes < compact_float_bytes))
+        throw std::runtime_error("Expected compact planar FP8 workspace to be smaller than striped float workspace");
+    if (!cuda_ops::moe_grouped_window_fits(hot_g, hot_u, hot_d, rows, hidden, inter, K, E, {}, compact_float_bytes) ||
+        cuda_ops::moe_grouped_window_fits(hot_g, hot_u, hot_d, rows, hidden, inter, K, E, {}, compact_float_bytes - 1))
+        throw std::runtime_error("moe_grouped_window_fits did not match striped panel=256 workspace budget");
+
+    CudaArena tight;
+    tight.init(compact_planar_bytes);
+    poison();
+    if (!cuda_ops::moe_grouped_mmq_f32(x.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
+            full_g, full_u, full_d, out.ptr<float>(), rows, hidden, inter, K, E, geglu,
+            tight, ctx.stream(), 0, {}, MappedWeightLayout::ChannelFp8, strides))
+        throw std::runtime_error("Fused planar ChannelFp8 declined tight compact BF16 arena");
+    const auto tight_got = ctx.download(out);
+    if (!std::ranges::equal(got.bytes(), tight_got.bytes()))
+        throw std::runtime_error("Fused planar ChannelFp8 tight-arena output differs bitwise");
+}
+
 static void test_moe_decode_down_parallel_multirow(CudaContext& ctx) {
     constexpr int max_rows = 8, H = 256, I = 128, E = 4, K = 4;
     constexpr DType type = DType::F8_E4M3_SCALED;
@@ -621,6 +826,12 @@ void test_cuda_moe_window(CudaContext& ctx) {
         for (bool split : {false, true}) test_grouped_float_experts_tc(ctx, minimum, type, split, 35, 4, 3);
     test_grouped_float_experts_tc(ctx, minimum, DType::F8_E4M3_SCALED, true, 1024, 4, 2);
     std::cout << "  [PASS] FP8 grouped BF16 TC (BM=32/64), signed window and full-layer bitwise parity\n";
+    test_planar_channel_fp8_fused_grouped(ctx, 128, 512, 256, 4, 2, false);
+    test_planar_channel_fp8_fused_grouped(ctx, 128, 512, 256, 4, 2, true);
+    test_planar_channel_fp8_fused_grouped(ctx, 128, 384, 256, 4, 2, false, 4);
+    test_planar_channel_fp8_fused_grouped(ctx, 1024, 512, 256, 4, 2, false);
+    test_planar_channel_fp8_fused_grouped(ctx, 1024, 512, 256, 4, 2, true);
+    std::cout << "  [PASS] Fused planar ChannelFp8 Gate+Up+Act (BM=32/64, SwiGLU/GeGLU, striped down panel=256, tight BF16 arena)\n";
     test_moe_decode_down_parallel_multirow(ctx);
     const auto& f = *std::ranges::find(codec_fixtures, DType::Q3_K, &CodecFixture::type);
     constexpr int H = 256, I = 256, E = 8, K = 2;

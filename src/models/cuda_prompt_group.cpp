@@ -70,10 +70,16 @@ int moe_detail::expert_projection_rows(CudaContext& ctx, const CudaSparseMoELaye
         layer.pool_layer_index < 0 || !pool->prefill_covers_layer(layer.pool_layer_index) ||
         pool->prefill_restore_failed || cfg.gpu_resident_experts <= 0 || cfg.hidden_size != 2048 ||
         cfg.intermediate_size != 512 || cfg.top_k != 8 || cfg.num_experts != 256 ||
-        layer.router_scale.data || layer.borrowed_gate_up_w.data ||
-        layer.gpu_gate_up_w.dtype != DType::NVFP4 || layer.gpu_down_w.dtype != DType::NVFP4 ||
-        (layer.gpu_up_w.data && layer.gpu_up_w.dtype != DType::NVFP4) ||
-        !cuda_ops::native_fp4_moe(layer.gpu_gate_up_w.dtype)) return tile;
+        layer.router_scale.data || layer.borrowed_gate_up_w.data) return tile;
+    const bool native_nvfp4 = layer.gpu_gate_up_w.dtype == DType::NVFP4 &&
+        layer.gpu_down_w.dtype == DType::NVFP4 &&
+        (!layer.gpu_up_w.data || layer.gpu_up_w.dtype == DType::NVFP4) &&
+        cuda_ops::native_fp4_moe(layer.gpu_gate_up_w.dtype);
+    const bool planar_fp8 = layer.gpu_gate_up_w.dtype == DType::F8_E4M3_SCALED &&
+        layer.gpu_up_w.data && layer.gpu_up_w.dtype == DType::F8_E4M3_SCALED &&
+        layer.gpu_down_w.dtype == DType::F8_E4M3_SCALED &&
+        layer.expert_store && layer.expert_store->mapped_layout() == MappedWeightLayout::ChannelFp8;
+    if (!native_nvfp4 && !planar_fp8) return tile;
     const auto& arena = ctx.scratch_arena();
     const size_t room = arena.capacity() - arena.used();
     // Normalized input, projection, route ids/weights, logits and alignment.

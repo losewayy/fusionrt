@@ -13,7 +13,7 @@ namespace fusionrt {
 // The CUDA event protects CPU writes across both chunks and requests.
 class PinnedPleHost {
 public:
-    static constexpr size_t kBytes = 2u * 1024 * 1024;
+    static constexpr size_t kBytes = 8u * 1024 * 1024;
 
     PinnedPleHost() {
         FUSIONRT_CUDA_CHECK(cuda_host_alloc(reinterpret_cast<void**>(&data_), kBytes, cudaHostAllocDefault));

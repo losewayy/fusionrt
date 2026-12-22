@@ -4,6 +4,8 @@
 #include "fusionrt/weight_codec.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -35,6 +37,54 @@ inline void write_u16_le(uint8_t* dst, uint16_t value) { std::memcpy(dst, &value
 
 constexpr size_t kQuantBlockBytes = 18;  // fp16 scale + 16 packed nibble bytes
 constexpr int kQuantBlockElems = 32;
+
+constexpr std::array<float, 16> kNvfp4Fp4Lut = []() constexpr {
+    std::array<float, 16> table{};
+    for (int i = 0; i < 16; ++i) table[static_cast<size_t>(i)] = static_cast<float>(codec_detail::kvalues_fp4[i]);
+    return table;
+}();
+
+constexpr float nvfp4_scale_lut_entry(uint8_t encoded) {
+    // Exact match to codec_detail::nvfp4_scale in weight_codec.h.
+    if (encoded == 127u) return 0.f;
+    const unsigned u = encoded & 127u;
+    const unsigned exp = u >> 3;
+    const unsigned mant = u & 7u;
+    return exp ? std::bit_cast<float>(((exp + 119u) << 23) | (mant << 20))
+               : static_cast<float>(mant) * (1.f / 1024.f);
+}
+
+constexpr std::array<float, 256> kNvfp4ScaleLut = []() constexpr {
+    std::array<float, 256> table{};
+    for (int i = 0; i < 256; ++i) table[static_cast<size_t>(i)] = nvfp4_scale_lut_entry(static_cast<uint8_t>(i));
+    return table;
+}();
+
+template <bool HasScale>
+inline void decode_nvfp4_row(const uint8_t* src, float* dst, int cols, float out_scale) {
+    constexpr int block = static_cast<int>(dtype_block_size(DType::NVFP4));
+    constexpr size_t block_bytes = dtype_type_size(DType::NVFP4);
+    static_assert(block == 64 && block_bytes == 36);
+    for (int i = 0; i < cols; i += block) {
+        for (int g = 0; g < 4; ++g) {
+            const float s = kNvfp4ScaleLut[src[g]];
+            const uint8_t* const p = src + 4 + g * 8;
+            float* const out = dst + i + g * 16;
+            for (int l = 0; l < 8; ++l) {
+                const uint8_t packed = p[l];
+                float lo = s * kNvfp4Fp4Lut[packed & 0x0Fu];
+                float hi = s * kNvfp4Fp4Lut[packed >> 4];
+                if constexpr (HasScale) {
+                    lo *= out_scale;
+                    hi *= out_scale;
+                }
+                out[l] = lo;
+                out[8 + l] = hi;
+            }
+        }
+        src += block_bytes;
+    }
+}
 
 // QLoRA / NInfer NF4 codebook (16 levels, roughly normal quantiles).
 constexpr float kNf4Codebook[16] = {
@@ -172,10 +222,7 @@ void decode_ngram_row(NgramRowFormat format, const uint8_t* src, float* dst, int
         case NgramRowFormat::NVFP4: {
             constexpr int block = static_cast<int>(dtype_block_size(DType::NVFP4));
             if (cols % block) throw std::invalid_argument("Invalid NVFP4 row width");
-            for (int i = 0; i < cols; i += block) {
-                for (int j = 0; j < block; ++j) dst[i + j] = WeightCodec<DType::NVFP4>::value(src, j);
-                src += dtype_type_size(DType::NVFP4);
-            }
+            decode_nvfp4_row<false>(src, dst, cols, 1.0f);
             return;
         }
         case NgramRowFormat::FP8_E4M3:
@@ -425,6 +472,22 @@ void Qwen4PleTable::lookup_tokens(std::span<const int32_t> tokens, std::span<con
             values[code] = value;
         }
         for (size_t i = 0; i < row_scratch_.size(); ++i) out_f32[i] = values[row_scratch_[i]];
+        return;
+    }
+    if (config_.format == NgramRowFormat::NVFP4) {
+        constexpr int block = static_cast<int>(dtype_block_size(DType::NVFP4));
+        if (head_dim % block) throw std::invalid_argument("Invalid NVFP4 row width");
+        if (scale != 1.0f) {
+            for (size_t r = 0; r < row_ids_.size(); ++r) {
+                decode_nvfp4_row<true>(row_scratch_.data() + r * stride,
+                                       out_f32 + r * static_cast<size_t>(head_dim), head_dim, scale);
+            }
+        } else {
+            for (size_t r = 0; r < row_ids_.size(); ++r) {
+                decode_nvfp4_row<false>(row_scratch_.data() + r * stride,
+                                        out_f32 + r * static_cast<size_t>(head_dim), head_dim, 1.0f);
+            }
+        }
         return;
     }
     for (size_t r = 0; r < row_ids_.size(); ++r) {

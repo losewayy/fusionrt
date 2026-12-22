@@ -3,7 +3,9 @@
 #include "../src/core/ngram_table.h"
 #include "../src/io/ssd_pager.h"
 #include "fusionrt/device_profile.h"
+#include "fusionrt/packed_weight_source.h"
 #include "fusionrt/types.h"
+#include "fusionrt/weight_codec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -244,6 +246,199 @@ inline void run_ple_fp8_test() {
     }
 }
 
+inline void encode_test_nvfp4_blocks(const uint8_t* values, const uint8_t* scales, float /*global*/,
+                                     uint8_t* dst, size_t first_block, size_t blocks,
+                                     size_t block_bytes) noexcept {
+    constexpr size_t kDataBytes = 32;
+    constexpr size_t kScaleBytes = 4;
+    for (size_t i = 0; i < blocks; ++i) {
+        const size_t b = first_block + i;
+        uint8_t* const out = dst + i * block_bytes;
+        std::memcpy(out, scales + b * kScaleBytes, kScaleBytes);
+        std::memcpy(out + kScaleBytes, values + b * kDataBytes, kDataBytes);
+    }
+}
+
+inline void run_ple_nvfp4_packed_test() {
+    std::cout << "  [tier3] PLE NVFP4 LUT bit-exact decode + packed_rows pager fast path\n";
+    // 64 rows x 64 cols = 64 NVFP4 blocks = 256 16-elem groups: covers every
+    // E4M3 scale byte [0..255] (including 127 and 128..255) paired with every
+    // FP4 nibble code [0..15] (low nibbles 0..7, high nibbles 8..15).
+    constexpr int kRows = 64;
+    constexpr int kCols = 64;
+    constexpr size_t kBlockBytes = dtype_type_size(DType::NVFP4);
+    constexpr size_t kValBytesPerRow = 32;
+    constexpr size_t kSclBytesPerRow = 4;
+    static_assert(kBlockBytes == kValBytesPerRow + kSclBytesPerRow);
+
+    auto make_packed = [&](int rows) {
+        auto mat = std::make_shared<MappedQuantizedMatrix>();
+        mat->desc = Tensor::make_contiguous({rows, kCols}, DType::NVFP4, Backend::CPU);
+        mat->values = HostTensor::create({rows, kCols / 2}, DType::U8);
+        mat->block_scales = HostTensor::create({rows, kCols / 16}, DType::U8);
+        mat->encode = encode_test_nvfp4_blocks;
+        return mat;
+    };
+
+    auto packed = make_packed(kRows);
+    for (int r = 0; r < kRows; ++r) {
+        for (size_t g = 0; g < kSclBytesPerRow; ++g) {
+            packed->block_scales.storage[static_cast<size_t>(r) * kSclBytesPerRow + g] =
+                static_cast<uint8_t>(r * 4 + static_cast<int>(g));
+            uint8_t* const val_row =
+                packed->values.storage.data() + static_cast<size_t>(r) * kValBytesPerRow + g * 8;
+            for (int l = 0; l < 8; ++l) {
+                val_row[l] = static_cast<uint8_t>(l | ((l + 8) << 4));
+            }
+        }
+    }
+
+    // 1. SsdPager fast path with packed_rows + out-of-order + duplicate IDs.
+    {
+        io::SsdPagerConfig pager_cfg;
+        pager_cfg.row_count = kRows;
+        pager_cfg.row_bytes = kBlockBytes;
+        pager_cfg.ram_budget_bytes = kRows * kBlockBytes;
+        pager_cfg.io_threads = 2;
+        io::SsdPagerConfig::FileSegment seg;
+        seg.path = "virtual_nvfp4_packed";
+        seg.row_start = 0;
+        seg.row_count = kRows;
+        seg.packed_rows = packed;
+        pager_cfg.segments.push_back(std::move(seg));
+
+        io::SsdPager pager(pager_cfg);
+        const std::vector<uint64_t> ids{63, 7, 7, 0, 42, 63, 7, 15, 0, 42, 42};
+        const size_t unique_count = 5;  // {0, 7, 15, 42, 63}
+        std::vector<uint8_t> actual(ids.size() * kBlockBytes, 0xCC);
+        pager.fetch_rows(ids, actual.data());
+
+        const auto src = packed->source();
+        std::vector<uint8_t> expected(kBlockBytes);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            src.pack(expected.data(), ids[i] * kBlockBytes, kBlockBytes);
+            check(std::memcmp(actual.data() + i * kBlockBytes, expected.data(), kBlockBytes) == 0,
+                  "SsdPager packed_rows fetch_rows bytes mismatch");
+        }
+        const auto cold = pager.stats();
+        check(cold.cache_hits == 0, "SsdPager packed_rows cold hits mismatch");
+        check(cold.cache_misses == ids.size(), "SsdPager packed_rows cold misses mismatch");
+        check(cold.bytes_read_from_disk == unique_count * kBlockBytes,
+              "SsdPager packed_rows duplicate rows were read more than once");
+        check(cold.cached_rows == unique_count, "SsdPager packed_rows cached_rows mismatch");
+
+        // Second fetch of the exact same IDs must be 100% cache hit.
+        std::vector<uint8_t> warm_actual(ids.size() * kBlockBytes, 0xDD);
+        pager.fetch_rows(ids, warm_actual.data());
+        check(std::memcmp(actual.data(), warm_actual.data(), actual.size()) == 0,
+              "SsdPager packed_rows warm fetch bytes mismatch");
+        const auto warm = pager.stats();
+        check(warm.cache_hits == ids.size(), "SsdPager packed_rows warm hits mismatch");
+        check(warm.cache_misses == cold.cache_misses, "SsdPager packed_rows warm misses changed");
+        check(warm.bytes_read_from_disk == cold.bytes_read_from_disk,
+              "SsdPager packed_rows warm fetch reported extra reads");
+    }
+
+    // 2. Mixed mapped_rows + packed_rows segments with duplicates spanning both.
+    {
+        constexpr int kHalf = kRows / 2;
+        auto mapped_storage = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(kHalf) * kBlockBytes);
+        const auto src = packed->source();
+        src.pack(mapped_storage->data(), 0, mapped_storage->size());
+        std::shared_ptr<const uint8_t> mapped_view(mapped_storage, mapped_storage->data());
+
+        auto upper_packed = make_packed(kHalf);
+        std::memcpy(upper_packed->values.storage.data(),
+                    packed->values.storage.data() + static_cast<size_t>(kHalf) * kValBytesPerRow,
+                    static_cast<size_t>(kHalf) * kValBytesPerRow);
+        std::memcpy(upper_packed->block_scales.storage.data(),
+                    packed->block_scales.storage.data() + static_cast<size_t>(kHalf) * kSclBytesPerRow,
+                    static_cast<size_t>(kHalf) * kSclBytesPerRow);
+
+        io::SsdPagerConfig pager_cfg;
+        pager_cfg.row_count = kRows;
+        pager_cfg.row_bytes = kBlockBytes;
+        pager_cfg.ram_budget_bytes = kRows * kBlockBytes;
+        pager_cfg.io_threads = 2;
+        io::SsdPagerConfig::FileSegment seg0;
+        seg0.path = "virtual_mapped_lo";
+        seg0.row_start = 0;
+        seg0.row_count = kHalf;
+        seg0.mapped_rows = mapped_view;
+        seg0.mapped_size = mapped_storage->size();
+        io::SsdPagerConfig::FileSegment seg1;
+        seg1.path = "virtual_packed_hi";
+        seg1.row_start = kHalf;
+        seg1.row_count = kHalf;
+        seg1.packed_rows = upper_packed;
+        pager_cfg.segments.push_back(std::move(seg0));
+        pager_cfg.segments.push_back(std::move(seg1));
+
+        io::SsdPager pager(pager_cfg);
+        const std::vector<uint64_t> ids{60, 2, 32, 31, 60, 2, 32, 31};
+        std::vector<uint8_t> actual(ids.size() * kBlockBytes, 0xEE);
+        pager.fetch_rows(ids, actual.data());
+        std::vector<uint8_t> expected(kBlockBytes);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            src.pack(expected.data(), ids[i] * kBlockBytes, kBlockBytes);
+            check(std::memcmp(actual.data() + i * kBlockBytes, expected.data(), kBlockBytes) == 0,
+                  "SsdPager mixed mapped+packed fetch_rows bytes mismatch");
+        }
+        const auto st = pager.stats();
+        check(st.bytes_read_from_disk == 4 * kBlockBytes,
+              "SsdPager mixed mapped+packed duplicate count mismatch");
+    }
+
+    // 3. Bit-exact NVFP4 LUT decode across all 256 scale codes x 16 FP4 codes.
+    std::vector<uint8_t> all_blocks(static_cast<size_t>(kRows) * kBlockBytes);
+    packed->source().pack(all_blocks.data(), 0, all_blocks.size());
+    std::vector<float> decoded(static_cast<size_t>(kRows) * kCols);
+    std::vector<float> ref(static_cast<size_t>(kRows) * kCols);
+    for (int r = 0; r < kRows; ++r) {
+        const uint8_t* const block_ptr = all_blocks.data() + static_cast<size_t>(r) * kBlockBytes;
+        decode_ngram_row(NgramRowFormat::NVFP4, block_ptr, decoded.data() + static_cast<size_t>(r) * kCols, kCols);
+        for (int j = 0; j < kCols; ++j) {
+            ref[static_cast<size_t>(r) * kCols + static_cast<size_t>(j)] = WeightCodec<DType::NVFP4>::value(block_ptr, j);
+        }
+    }
+    check(same_bits(decoded, ref), "decode_ngram_row(NVFP4) is not bit-exact with WeightCodec<NVFP4>::value");
+
+    // 4. Bit-exact Qwen4PleTable::lookup_tokens for unit and non-power-of-two scales.
+    std::vector<int32_t> tokens(kRows);
+    for (int r = 0; r < kRows; ++r) tokens[static_cast<size_t>(r)] = r;
+    for (float scale : {1.0f, 0.375f, 0.137f}) {
+        Qwen4PleConfig cfg;
+        cfg.row_count = kRows;
+        cfg.head_dim = kCols;
+        cfg.ngram_size = 2;
+        cfg.heads_per_ngram = 1;
+        cfg.head_vocab_sizes = {kRows};
+        cfg.head_offsets = {0};
+        cfg.layer_multipliers = {1, 0};
+        cfg.format = NgramRowFormat::NVFP4;
+        cfg.scale = scale;
+        cfg.ram_budget_bytes = kRows * kBlockBytes;
+        cfg.io_threads = 1;
+        io::SsdPagerConfig::FileSegment seg;
+        seg.path = "virtual_nvfp4_ple";
+        seg.row_start = 0;
+        seg.row_count = kRows;
+        seg.packed_rows = packed;
+        cfg.segments.push_back(std::move(seg));
+
+        Qwen4PleTable table(cfg);
+        std::vector<float> out(static_cast<size_t>(kRows) * kCols);
+        table.lookup_tokens(tokens, {}, out.data());
+
+        std::vector<float> expected(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            expected[i] = scale != 1.0f ? ref[i] * scale : ref[i];
+        }
+        check(same_bits(out, expected),
+              "Qwen4PleTable::lookup_tokens(NVFP4) is not bit-exact with WeightCodec<NVFP4>::value * scale");
+    }
+}
+
 inline void run_ngram_table_test() {
     std::cout << "  [tier3] n-gram PLE table + hashing\n";
     constexpr int kBuckets = 128;
@@ -479,6 +674,7 @@ inline void test_tier3_ngram() {
     tier3_detail::run_ssd_pager_test();
     tier3_detail::run_ngram_table_test();
     tier3_detail::run_ple_fp8_test();
+    tier3_detail::run_ple_nvfp4_packed_test();
     tier3_detail::run_conv_test();
     tier3_detail::run_sidecar_discovery_test();
     tier3_detail::run_storage_profile_test();
