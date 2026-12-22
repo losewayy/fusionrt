@@ -432,7 +432,9 @@ void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& lay
 }
 
 void CudaSharedExpertPrefill::begin_chunk(bool has_next) {
-    if (hybrid_cpu_share()) return;
+    // Upload ownership is fixed at start(). The hybrid trial can disable
+    // every CPU share mid-chunk without starting a background issuer.
+    if (!issuer_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
         reserved_ = consumed_ + layers_.size() * (has_next ? 2 : 1);
@@ -568,7 +570,7 @@ int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream
             selected.resize(static_cast<size_t>(layer.global_pool->E));
             for (int id : ids) selected.at(static_cast<size_t>(id)) = 1;
         }
-        upload_layer(consumed_, selected);
+        return prepare_selected(layer, stream, selected);
     } else {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] { return failure_ || submitted_ > consumed_; });

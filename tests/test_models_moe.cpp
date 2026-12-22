@@ -16,6 +16,7 @@
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/models/expert_store.h"
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #endif
 
@@ -1766,6 +1767,39 @@ static void test_shared_prefill_finish_and_non_donor_preservation(CudaContext& c
     require(!pool_b->prefill_active && !pool_b->prefill_restore_failed && !pool_b->prefill_warmed,
             "finish_prefill_sync must finalize restore flags");
     pool_b->finish_prefill_sync(ctx);  // idempotent no-op
+
+    // Only A has CPU weights. Equal trial times reject the last hybrid pool
+    // before chunk two; uploads must still run on the calling thread.
+    const char* share = std::getenv("FUSIONRT_PREFILL_CPU_SHARE");
+    if (!share || share[0] != '0') {
+        for (auto& layer : ordered_layers)
+            if (layer.global_pool == pool_a) layer.cpu_down_w = layer.expert_store->plane(2);
+        const auto original = ctx.device_profile();
+        auto profile = original;
+        profile.device = ctx.device_identity();
+        profile.cpu_q4_gemv_gbps = profile.pcie_h2d_gbps = 16;
+        profile.measured_int8_tc_tflops = 1;
+        ctx.set_device_profile(profile);
+        CudaExpertPrefillPhase phase(ctx, pools);
+        const bool entered = phase.enter(8 * kExperts, true, ordered_layers, grouped_ws, true);
+        ctx.set_device_profile(original);
+        auto* shared = pool_a->shared_prefill;
+        require(entered && shared && shared->hybrid_cpu_share(pool_a.get()), "Hybrid trial did not start");
+        const std::array<uint8_t, kExperts> selected{1, 1};
+        for (bool first : {true, false}) {
+            phase.begin_chunk(first);
+            for (auto& layer : ordered_layers) {
+                const bool trial = shared->hybrid_cpu_share(layer.global_pool.get());
+                const int window = trial ? shared->prepare_selected(layer, ctx.stream(), selected)
+                                         : shared->prepare(layer, ctx.stream());
+                if (trial) shared->observe_hybrid_layer(layer.global_pool.get(), layer.pool_layer_index,
+                                                        0, 1, 0.0, 1.0);
+                shared->retire(layer, window, ctx.stream());
+            }
+            require(!shared->hybrid_cpu_share(), "Equal trial times must disable the last hybrid pool");
+        }
+        phase.finish();
+    }
 
     ctx.synchronize();
     pool_a->release_cuda_resources();
