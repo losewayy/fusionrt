@@ -39,6 +39,12 @@ struct CudaSpecGraphEntry {
 struct CudaSpecGraphFallback {
     bool warned = false;
     bool headroom_denied = false;
+    int page = -1;
+    void begin_page(int current) {
+        if (current <= page) return;
+        page = current;
+        headroom_denied = false;
+    }
 };
 
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,

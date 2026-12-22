@@ -59,6 +59,7 @@ public:
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
     std::vector<CudaPrefixImage> prefix_images(CudaContext&, std::span<const InputEmbedding>) const;
     void ensure_kv(CudaContext&, int first_write, int tokens);
+    void prepare_decode_kv(CudaContext&, int first_write, int tokens, int end, bool graph, bool ensure = true);
     bool preview_block(CudaContext&, std::span<const int32_t>, int prefix, bool fused, std::span<float> logits,
                        CudaGraphExec* graph);
     struct PrefillReplay;

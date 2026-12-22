@@ -39,6 +39,7 @@ public:
     bool init(const Config& config);
     void release();
     static bool is_supported(int device = 0);
+    static size_t allocation_granularity(int device);
 
     bool vmm_supported() const { return supported_; }
     bool initialized() const { return base_ptr_ != nullptr; }
@@ -110,6 +111,7 @@ inline void VmmElasticKv::release() {
     status_ = "CUDA backend disabled";
 }
 inline bool VmmElasticKv::is_supported(int) { return false; }
+inline size_t VmmElasticKv::allocation_granularity(int) { return 0; }
 inline int VmmElasticKv::backed_cells() const { return 0; }
 inline size_t VmmElasticKv::backing_for_cells(int) const { return 0; }
 inline size_t VmmElasticKv::device_free_bytes() const { return 0; }

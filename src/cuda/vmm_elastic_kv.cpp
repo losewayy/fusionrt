@@ -79,6 +79,16 @@ bool VmmElasticKv::is_supported(int device_ordinal) {
            vmm != 0;
 }
 
+size_t VmmElasticKv::allocation_granularity(int device_ordinal) {
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    if (cuDeviceGet(&prop.location.id, device_ordinal) != CUDA_SUCCESS) return 0;
+    size_t granularity = 0;
+    return cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS
+        ? granularity : 0;
+}
+
 bool VmmElasticKv::init(const Config& config) {
     teardown();
     config_ = config;
@@ -123,9 +133,8 @@ bool VmmElasticKv::init(const Config& config) {
     prop_.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop_.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop_.location.id = device;
-    size_t granularity = 0;
-    if (cuMemGetAllocationGranularity(&granularity, &prop_, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
-        granularity == 0) {
+    const auto granularity = allocation_granularity(config.device);
+    if (!granularity) {
         status_ = "allocation granularity query failed";
         teardown();
         return false;

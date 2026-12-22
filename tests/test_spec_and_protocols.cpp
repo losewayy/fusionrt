@@ -54,6 +54,11 @@ static void test_dflash2_candidate_conditioning() {
 static void test_adaptive_draft() {
     {
         VerificationGraphAdmission graph;
+        DecodeGraphAdmission eager;
+        eager.denied(3, true);
+        if (eager.allows(3) || !eager.allows(4)) throw std::runtime_error("Transient graph refusal stuck");
+        eager.denied(4, false);
+        if (eager.allows(5)) throw std::runtime_error("Repeated a permanent graph failure");
         int probes = 0;
         bool available = false;
         const auto recovered = [&] { ++probes; return available; };
@@ -1707,7 +1712,15 @@ void test_cuda_graph_kv_headroom(CudaContext& ctx) {
     const auto warnings = logs.str();
     if (attempts != 2 || std::count(warnings.begin(), warnings.end(), '\n') != 2 ||
         warnings.find("intentional WDDM limit") == std::string::npos)
-        throw std::runtime_error("WDDM capture denial must warn and retry at most once per turn");
+        throw std::runtime_error("WDDM capture denial must be shared across widths within the same page");
+    CudaSpecGraphFallback pressure;
+    for (int p : {6, 6, 7, 6, 7}) {
+        pressure.begin_page(p);
+        if (launch_cuda_spec_graph(ctx.stream(), verify, {19, true}, 9, true, body, prepare, &pressure))
+            throw std::runtime_error("Unexpected graph admission under sustained pressure");
+    }
+    if (attempts != 4)
+        throw std::runtime_error("A transient refusal must not permanently poison a verification key");
 
     // A long session spills in logical order. The following short session must
     // not pin its last, large slab, and the archived bytes must still restore.

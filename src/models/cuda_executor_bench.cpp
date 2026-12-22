@@ -24,7 +24,7 @@ struct CudaExecutor::Bench {
     int decode_bucket = -1;
     int prefix_cut = 0;
     bool prefix_captured = false;
-    bool prefix_capture_failed = false;
+    DecodeGraphAdmission prefix_capture;
 #ifdef FUSIONRT_HAS_NVRTC
     bool megakernel = false;
 #endif
@@ -141,7 +141,7 @@ bool CudaExecutor::bench_decode_prefix(CudaContext& ctx, Bench& b, int pos) {
     const bool replayed = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(),
         weights_.fused_ir(), b.ws, work_.hidden, work_.logits, work_.token_ids, work_.position,
         work_.kv_length, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
-        weights_.moe_layers(), sessions_, b.prefix_capture_failed,
+        weights_.moe_layers(), sessions_, b.prefix_capture,
         b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket, b.prefix_cut,
         pos, true, true, false);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,

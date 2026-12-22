@@ -134,8 +134,8 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
             throw;
 #endif
         } catch (const std::exception& e) {
-            entry.failed_key = key;
             if (fallback && dynamic_cast<const CudaGraphHeadroomError*>(&e)) fallback->headroom_denied = true;
+            else entry.failed_key = key;
             if (!fallback || !std::exchange(fallback->warned, true))
                 std::clog << "Speculative CUDA Graph capture failed, using eager: " << e.what() << '\n';
             return false;
@@ -161,14 +161,15 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
         throw std::invalid_argument("Invalid CUDA speculative verification width");
     const auto device = ctx.activate();
+    const int vocab = weights_.config().vocab_size;
+    validate_token_ids(input, pos, vocab);
+    if (capture) capture->fallback.begin_page(pos / kKvPageTokens);
+    prepare_decode_kv(ctx, pos, pos + rows, capture ? capture->kv_end : 0, capture && capture->enabled);
     auto& arena = ctx.scratch_arena();
     auto restore = arena.scoped_rewind();
     auto& staging = ensure_verify_staging(ctx);
     const bool use_pinned = staging.block != nullptr && rows <= VerifyHostStaging::kMaxRows;
-    const int vocab = weights_.config().vocab_size;
-    validate_token_ids(input, pos, vocab);
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
-    ensure_kv(ctx, pos, pos + rows);
     Tensor ids = cuda_scratch(ctx, {rows}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {rows, H});
     Tensor batch_logits = caller_logits ? *caller_logits : allocate_verify_logits(ctx, rows);
@@ -233,7 +234,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 nullptr, capture && capture->enabled, false,
                 verify_graph_pos ? position : nullptr,
                 verify_graph_pos ? (position + 1) : nullptr,
-                capture && (capture->sam_target || draft) ? capture->kv_end : 0,
+                capture && capture->enabled ? std::max(pos + rows, capture->kv_end) : 0,
                 nullptr, capture ? capture->rope_offset : 0, observation ? &*observation : nullptr);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,

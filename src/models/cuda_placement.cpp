@@ -10,6 +10,8 @@
 #include "../core/cpu_moe.h"
 #include "../core/global_expert_arena.h"
 #include "../core/moe_residency.h"
+#include "../core/moe_elastic_budget.h"
+#include "../core/moe_loan.h"
 #include "../core/unified_cost_planner.h"
 #include "fusionrt/cuda_kernels.h"
 
@@ -29,6 +31,38 @@ namespace fusionrt {
 using model_io::LoadedModelRaw;
 
 #include "cuda_placement_arena.inc"
+
+std::vector<CudaMoeBucket> cuda_moe_buckets(const LoadedModelRaw& raw, std::span<const int> placement) {
+    std::vector<CudaMoeBucket> buckets;
+    for (int i = 0; i < raw.cfg.num_layers; ++i) {
+        const auto& lr = raw.layers[static_cast<size_t>(i)];
+        if (lr.router_w.bytes().empty()) continue;
+        const int E = static_cast<int>(lr.router_w.desc.shape[0]);
+        const int res = placement[static_cast<size_t>(i)];
+        if (res <= 0 || res >= E) continue;
+        const bool has_up = lr.expert_store ? lr.expert_store->expert_bytes(1) != 0 : !lr.experts_up.bytes().empty();
+        const CudaMoeBucket::Key k{
+            lr.experts_gate_up.desc.dtype,
+            has_up ? lr.experts_up.desc.dtype : DType::F32,
+            lr.experts_down.desc.dtype,
+            lr.experts_gate_up.desc.shape[1], lr.experts_gate_up.desc.shape[2],
+            has_up ? lr.experts_up.desc.shape[1] : 0, has_up ? lr.experts_up.desc.shape[2] : 0,
+            lr.experts_down.desc.shape[1], lr.experts_down.desc.shape[2],
+            lr.expert_store ? lr.expert_store->expert_bytes(0) : size_t{0},
+            lr.expert_store ? lr.expert_store->expert_bytes(1) : size_t{0},
+            lr.expert_store ? lr.expert_store->expert_bytes(2) : size_t{0},
+            E, !lr.router_scale.bytes().empty()
+        };
+        auto found = std::ranges::find(buckets, k, &CudaMoeBucket::key);
+        if (found == buckets.end()) {
+            buckets.push_back({k, {}, 0, {}});
+            found = buckets.end() - 1;
+        }
+        found->raw_layers.push_back(static_cast<size_t>(i));
+        found->total_slots += res;
+    }
+    return buckets;
+}
 
 namespace {
 
@@ -668,13 +702,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto& dev_profile = ctx.device_profile();
     CudaPlacementCommitment host_commit{};
     size_t elastic_kv_floor_bytes = 0;
-    size_t elastic_kv_share_bytes = 0;
+    detail::ElasticLoan loan;
     int elastic_vmm_min_slots = 0;
     const auto make_report = [&](size_t expert_bytes, int expert_count, int resident_experts) {
         const auto state_bytes = fit_offload::add(kv_bytes, fit_offload::add(budget.graph_bytes, budget.graph_growth_bytes));
         const auto weight_bytes = fit_offload::add(owns_arena ? expert_bytes : 0, native_panel_bytes);
-        const auto shared_overlap = std::min(elastic_kv_share_bytes, weight_bytes);
-        const auto required_bytes = fit_offload::add(overhead, fit_offload::add(state_bytes, weight_bytes - shared_overlap));
+        const auto committed = fit_offload::add(weight_bytes, loan.rounding) - loan.bytes;
+        const auto required_bytes = fit_offload::add(overhead, fit_offload::add(state_bytes, committed));
         return CudaPlacementReport{
             .device_budget_bytes = fit_offload::add(available, attached_device_bytes),
             .required_device_bytes = fit_offload::add(required_bytes, attached_device_bytes),
@@ -703,7 +737,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto pool_budget = [&](CudaPlacementReport& report) {
         if (slots <= 1 || requested_kv_bytes || settings.commitment_tokens || !kv_page_bytes ||
             report.host_streamed_weight_bytes || report.gpu_resident_experts != report.total_experts ||
-            elastic_kv_share_bytes) return kv_bytes;
+            loan.bytes) return kv_bytes;
         auto spare = report.device_budget_bytes - std::min(report.device_budget_bytes, report.required_device_bytes);
         const auto reserve = [&](size_t needed, size_t charged) {
             if (needed > charged) spare -= std::min(spare, needed - charged);
@@ -777,36 +811,52 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
         return res;
     };
-    // Unified 2 MiB VMM elastic sharing: lend uncommitted KV commitment above a 4K-token
-    // floor to CudaMoePool's tail slots so hot experts occupy VRAM while context is short,
-    // yielding 2 MiB physical frames back to CudaKvPool on demand with zero pointer relocation.
+    const bool encoded_experts = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
+    const bool mapped_experts = (live_expert_budget || encoded_experts) &&
+        std::ranges::all_of(raw.layers, [](const auto& layer) {
+            return layer.router_w.bytes().empty() ||
+                layer.expert_store ||
+                ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
+        });
+    // A tentative loan can grow the placement. Validate the physical buckets
+    // after heat redistribution: a fully resident layer has no host fallback.
+    const size_t ordinary_budget = expert_budget;
+    size_t granularity = 0;
     if (owns_arena && override_count < 0 && arena_cross_layer && settings.mapped_expert_source &&
-        vmm_supported && kv_page_bytes > 0 && kv_bytes > kv_page_bytes * 32 &&
-        all_expert_bytes > expert_budget) {
-        const size_t kv_floor = std::min(kv_bytes, kv_page_bytes * 32);
-        const size_t max_share = kv_bytes - kv_floor;
-        const size_t safe_share = max_share > (size_t{16} << 20) ? (max_share - (size_t{16} << 20)) : 0;
-        const size_t share = std::min(safe_share, all_expert_bytes - expert_budget);
-        if (share >= (size_t{64} << 20)) {
+        mapped_experts && (!fit || !fit->window_bytes) && vmm_supported && ctx.device_profile().elastic_vram &&
+        kv_page_bytes && all_expert_bytes > expert_budget) {
+        granularity = VmmElasticKv::allocation_granularity(ctx.info().device_id);
+        size_t full = mtp_pin_bytes, rounding = 0;
+        for (const int li : moe_layer_ids) {
+            const auto& cost = costs[static_cast<size_t>(li)];
+            full = fit_offload::add(full, cost.gpu_bytes(cost.experts));
+        }
+        // Price every possible bucket once when establishing the search limit.
+        const std::vector<int> one_per_layer(trunk_cost_count, 1);
+        for (const auto& b : cuda_moe_buckets(raw, one_per_layer))
+            for (const auto plane : costs[b.raw_layers.front()].expert_tensor_bytes)
+                if (granularity) rounding += granularity - std::gcd(plane, granularity);
+        const size_t share = granularity ? detail::elastic_kv_loan(kv_bytes, kv_page_bytes, rounding,
+                                                                   expert_budget, full) : 0;
+        if (share) {
             const auto base_choice = plan_experts(expert_budget);
-            int base_trunk_slots = 0;
-            for (const int li : moe_layer_ids)
-                if (static_cast<size_t>(li) < base_choice.gpu_experts.size())
-                    base_trunk_slots += base_choice.gpu_experts[static_cast<size_t>(li)];
-            if (base_trunk_slots >= static_cast<int>(moe_layer_ids.size()) + 16) {
-                elastic_kv_floor_bytes = kv_floor;
-                elastic_kv_share_bytes = share;
-                elastic_vmm_min_slots = base_trunk_slots;
+            auto loan_choice = plan_experts(expert_budget + share);
+            const auto trunk_slots = [&](const auto& plan) {
+                int count = 0;
+                for (const int li : moe_layer_ids)
+                    count += plan.gpu_experts[static_cast<size_t>(li)];
+                return count;
+            };
+            const int base = trunk_slots(base_choice), proposed = trunk_slots(loan_choice);
+            if (base >= static_cast<int>(moe_layer_ids.size()) && proposed > base &&
+                proposed < static_cast<int>(moe_layer_ids.size()) * experts_per_layer) {
                 expert_budget += share;
-                choice = {};
-                std::clog << "MoE VMM elastic KV share: share_bytes=" << share
-                          << " kv_floor_bytes=" << elastic_kv_floor_bytes
-                          << " min_l1_slots=" << elastic_vmm_min_slots << '\n';
+                choice = std::move(loan_choice);
             }
         }
     }
     std::shared_ptr<GlobalExpertArena> fprof_prior_arena;
-    if (override_count < 0) {
+    const auto place_layers = [&] {
         if (choice.gpu_experts.empty() || pin_mtp_moe)
             choice = plan_experts(expert_budget);
         raw.cfg.gpu_experts = std::move(choice.gpu_experts);
@@ -842,6 +892,35 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                         std::clog << "MoE global heat redistribution skipped, keeping budgeted layer counts\n";
                     fprof_prior_arena = std::move(loaded_prior);
                 }
+            }
+        }
+    };
+    if (override_count < 0) {
+        place_layers();
+        if (expert_budget > ordinary_budget) {
+            size_t charge = 0;
+            for (size_t i = 0; i < costs.size(); ++i)
+                charge = fit_offload::add(charge, costs[i].gpu_bytes(raw.cfg.gpu_experts[i]));
+            std::vector<detail::ElasticLoanPool> pools;
+            for (const auto& b : cuda_moe_buckets(raw, raw.cfg.gpu_experts))
+                pools.push_back({costs[b.raw_layers.front()].expert_tensor_bytes, b.total_slots,
+                                 static_cast<int>(b.raw_layers.size())});
+            const auto window = detail::elastic_kv_window_pages(kv_page_bytes) * kv_page_bytes;
+            loan = detail::plan_elastic_loan(pools, granularity, charge, ordinary_budget, kv_bytes - window);
+            if (loan.bytes) {
+                expert_budget = charge;  // do not spend unused loan room on fixed native panels
+                elastic_kv_floor_bytes = kv_bytes - loan.bytes;
+                elastic_vmm_min_slots = std::accumulate(loan.minimum.begin(), loan.minimum.end(), 0);
+                std::clog << "MoE VMM elastic KV share: share_bytes=" << loan.bytes
+                          << " kv_floor_bytes=" << elastic_kv_floor_bytes
+                          << " min_l1_slots=" << elastic_vmm_min_slots
+                          << " vmm_rounding_bytes=" << loan.rounding << '\n';
+            } else {
+                expert_budget = ordinary_budget;
+                choice = {};
+                fprof_prior_arena.reset();
+                place_layers();
+                std::clog << "MoE VMM loan unavailable after placement; using unborrowed budget\n";
             }
         }
     } else {
@@ -957,13 +1036,6 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (expert_gpu + window_pool > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
         std::to_string(expert_gpu + window_pool) + " bytes, but the expert budget is " + std::to_string(expert_budget));
     consider_native_panels(expert_budget - expert_gpu - window_pool);
-    const bool encoded_experts = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
-    const bool mapped_experts = (live_expert_budget || encoded_experts) &&
-        std::ranges::all_of(raw.layers, [](const auto& layer) {
-            return layer.router_w.bytes().empty() ||
-                layer.expert_store ||
-                ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
-        });
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
@@ -1008,11 +1080,14 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             mapped_experts && (arena_cross_layer || encoded_experts), reclaimable_raw_heap,
             offload_tok_emb ? tok_emb_bytes : 0, report);
     }
-    const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
-    // A short context may have no KV loan. Still leave the ordinary expert
-    // tail releasable if attaching a draft displaces local WDDM allocations.
+    // Failure to seed the global heat table may fall back to per-bucket
+    // rankings. It cannot turn a committed VMM loan into fixed allocations.
+    const bool readonly_cache = encoded_experts ||
+        (mapped_experts && arena_cross_layer && (built_arena || loan.bytes));
+    // A short context may have no KV loan. The process budget can still
+    // shrink independently of draft attachment or graph capture.
     // Keep the exact same initial expert count and KV commitment.
-    if (!elastic_vmm_min_slots && memory.uses_wddm && settings.attached_device_bytes &&
+    if (!elastic_vmm_min_slots && memory.uses_wddm &&
         override_count < 0 && ctx.device_profile().elastic_vram &&
         owns_arena && arena_cross_layer && built_arena && readonly_cache && vmm_supported &&
         !moe_prefetch_allowed(ctx, moe_prefetch_mode(), readonly_cache) &&
@@ -1030,7 +1105,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
              readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena),
              readonly_cache ? elastic_vmm_min_slots : 0,
              readonly_cache ? elastic_kv_floor_bytes : 0,
-             readonly_cache ? elastic_kv_share_bytes : 0};
+             readonly_cache ? loan.bytes : 0, std::move(loan.minimum)};
 }
 
 }  // namespace fusionrt

@@ -10,6 +10,35 @@ namespace fusionrt::detail {
 
 inline constexpr int kMoePrefillSweepRows = 24576;
 
+// One driver allocation per expert bank. Keep a complete growth unit
+// available for paged KV, independent of the model's KV representation.
+inline constexpr size_t kMoeBankChunkBytes = size_t{32} << 20;
+constexpr size_t elastic_kv_window_pages(size_t page_bytes) {
+    return page_bytes ? 1 + (kMoeBankChunkBytes - 1) / page_bytes : 1;
+}
+
+// A partial loan must still leave a partial placement: the full-resident
+// layout has no host fallback or elastic banks from which to repay it.
+constexpr size_t elastic_kv_loan(size_t kv, size_t page, size_t rounding,
+                                 size_t budget, size_t full) {
+    if (!page || !kv || full <= budget) return 0;
+    const auto floor = elastic_kv_window_pages(page) * page;
+    if (kv <= floor || kv - floor <= rounding) return 0;
+    return std::min(kv - floor - rounding, full - budget - 1);
+}
+
+// A verifier may cross the next page without ever landing on the boundary.
+// Rollbacks inside an already sampled page do not imply new demand.
+struct DecodeMemoryWindow {
+    int page = -1;
+    bool advance(int position, int page_tokens) {
+        const int current = position / page_tokens;
+        if (current <= page) return false;
+        page = current;
+        return true;
+    }
+};
+
 // A planning floor protects prefill bandwidth. At decode time the hard
 // constraint is the prefix that cannot be recovered from host storage.
 constexpr int elastic_expert_floor(int minimum, int planned, int fixed, int host_begin, bool live_pressure) {
@@ -31,10 +60,8 @@ constexpr int prefill_phase_rows(int start, int count, int sweep, size_t page_to
 }
 
 struct ElasticPoolState {
-    int max_slots = 0;
-    int min_slots = 0;
-    int l1_slots = 0;
-    size_t unit_bytes = 0;
+    size_t capacity_bytes = 0;
+    size_t yielded_bytes = 0;
     size_t kv_floor_bytes = 0;
     size_t shrinkable_bytes = 0;
 };
@@ -80,32 +107,30 @@ inline std::vector<size_t> distribute_weighted_bytes(size_t total_target, std::s
 }
 
 // Compute the total additional bytes needed across all elastic pools to cover
-// target_kv_bytes above the shared KV floor (or a 64 MiB emergency reclaim on
-// allocation failure), accounting for slots already yielded across every pool.
+// target_kv_bytes above the shared KV floor. Retry the failed allocation
+// by its actual size, accounting for slots already yielded across every pool.
 inline size_t aggregate_elastic_reclaim_need(std::span<const ElasticPoolState> pools,
-                                             size_t target_kv_bytes, bool allocation_failed,
+                                             size_t target_kv_bytes, size_t retry_bytes,
                                              size_t extra_state_bytes = 0) {
     if (pools.empty()) return 0;
     size_t kv_floor = pools.front().kv_floor_bytes;
     size_t total_yielded = 0;
     for (const auto& p : pools) {
         kv_floor = std::min(kv_floor, p.kv_floor_bytes);
-        if (p.max_slots > p.l1_slots && p.unit_bytes) {
-            total_yielded += static_cast<size_t>(p.max_slots - p.l1_slots) * p.unit_bytes;
-        }
+        total_yielded += p.yielded_bytes;
     }
     const size_t kv_over = target_kv_bytes > kv_floor ? (target_kv_bytes - kv_floor) : 0;
     // The fixed KV floor covers KV alone. Dynamically mapped side state
     // shares the same returned pages, even when KV itself fits the floor.
     const size_t required = kv_over + extra_state_bytes;
     size_t need = required - std::min(required, total_yielded);
-    if (extra_state_bytes && !allocation_failed) {
+    if (extra_state_bytes && !retry_bytes) {
         size_t available = 0;
         for (const auto& p : pools) available += p.shrinkable_bytes;
         // Only the extra physical commitment may use pressure-only backing.
         need = std::min(need, available + extra_state_bytes);
     }
-    if (allocation_failed) need = std::max(need, size_t{64} << 20);
+    need = std::max(need, retry_bytes);
     return need;
 }
 
@@ -129,17 +154,11 @@ inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> p
     size_t kv_floor = pools.front().kv_floor_bytes;
     size_t total_yielded = 0;
     std::vector<size_t> elastic_cap(pools.size(), 0);
-    std::vector<size_t> yielded(pools.size(), 0);
     for (size_t i = 0; i < pools.size(); ++i) {
         const auto& p = pools[i];
         kv_floor = std::min(kv_floor, p.kv_floor_bytes);
-        if (p.max_slots > p.min_slots && p.unit_bytes) {
-            elastic_cap[i] = static_cast<size_t>(p.max_slots - p.min_slots) * p.unit_bytes;
-        }
-        if (p.max_slots > p.l1_slots && p.unit_bytes) {
-            yielded[i] = static_cast<size_t>(p.max_slots - p.l1_slots) * p.unit_bytes;
-            total_yielded += yielded[i];
-        }
+        elastic_cap[i] = p.capacity_bytes;
+        total_yielded += p.yielded_bytes;
     }
 
     const size_t kv_over = kv_reserved_bytes > kv_floor ? (kv_reserved_bytes - kv_floor) : 0;
@@ -148,7 +167,7 @@ inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> p
     for (size_t i = 0; i < pools.size(); ++i) {
         plan.pool_kv_reserved[i] = pools[i].kv_floor_bytes + kv_shares[i];
         // A pool can only regrow the excess it yielded beyond its fair share of kv_over.
-        if (yielded[i] > kv_shares[i]) deficits[i] = yielded[i] - kv_shares[i];
+        if (pools[i].yielded_bytes > kv_shares[i]) deficits[i] = pools[i].yielded_bytes - kv_shares[i];
     }
     if (total_yielded <= kv_over) return plan;
     const size_t total_grow = std::min(grow_bytes, total_yielded - kv_over);

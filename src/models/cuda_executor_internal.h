@@ -6,6 +6,7 @@
 
 #include "cuda_ir.h"
 #include "cuda_layer_prefill.h"
+#include "cuda_memory_budget.h"
 #include "cuda_profile.h"
 #include "cuda_prompt_tail.h"
 #include "../core/moe_residency.h"
@@ -87,7 +88,7 @@ bool run_forward_token_step_cuda(
     const std::vector<CudaGatedDeltaNetLayer>& gdn_layers,
     const std::vector<CudaKvView>& kv_states, const std::vector<CudaGdnState>& gdn_states,
     const std::vector<CudaSparseMoELayer>& moe_layers,
-    const CudaSessionManager& sessions, bool& capture_failed,
+    const CudaSessionManager& sessions, DecodeGraphAdmission& capture_admission,
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
     int& graph_split_bucket, int& graph_prefix_cut,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,

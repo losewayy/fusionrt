@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../src/core/moe_elastic_budget.h"
+#include "../src/core/moe_loan.h"
 #include "../src/core/moe_window_layout.h"
 #include "../src/cuda/qwen4_prefill_policy.h"
 #include "../src/models/cuda_prefill_rows.h"
@@ -13,6 +14,51 @@
 namespace fusionrt::test {
 
 inline void check_moe_window_layout() {
+    {
+        using detail::ElasticLoanPool;
+        using detail::plan_elastic_loan;
+        // A heat profile packs 4 x 256 experts into [256, 256, 256, 255].
+        // The three full layers are not in the loader's VMM bucket.
+        const ElasticLoanPool tail[] = {{{1, 0, 0}, 255, 1}};
+        if (plan_elastic_loan(tail, 1, 1023, 700, 400).bytes)
+            throw std::runtime_error("Loan charged fully resident experts as reclaimable");
+        const auto fit = plan_elastic_loan(tail, 1, 1023 + 20, 900, 400);
+        if (fit.bytes != 143 || fit.minimum != std::vector<int>{112})
+            throw std::runtime_error("Loan failed to deduct fixed layers and an unpooled 20-byte head");
+
+        // Capacity is 64 + 48 bytes, not 8 + 24 interchangeable slots.
+        const ElasticLoanPool mixed[] = {{{4, 2, 2}, 11, 3}, {{1, 0, 1}, 25, 1}};
+        const auto split = plan_elastic_loan(mixed, 1, 138, 82, 56);
+        if (split.bytes != 56 || split.minimum != std::vector<int>{7, 13} ||
+            plan_elastic_loan(mixed, 1, 138, 25, 113).bytes)
+            throw std::runtime_error("Loan ignored codec bytes or one-slot-per-layer floor");
+
+        // Two physical buckets can have equal strides but distinct codecs.
+        // Each pool starts at 36 + 24 bytes. Five slots would still need
+        // 28 + 16 bytes, so the 40-byte floor fits only four slots.
+        const ElasticLoanPool aligned[] = {{{5, 0, 3}, 7, 1}, {{5, 0, 3}, 7, 1}};
+        const auto rounded = plan_elastic_loan(aligned, 4, 112, 80, 40);
+        if (rounded.rounding != 8 || rounded.bytes != 40 || rounded.minimum != std::vector<int>{4, 4} ||
+            plan_elastic_loan(aligned, 4, 112, 80, 39).bytes)
+            throw std::runtime_error("VMM bank rounding exceeded the available KV window");
+        const ElasticLoanPool pinned[] = {{{1, 0, 1}, 4, 1}};
+        if (plan_elastic_loan(pinned, 4, 8, 7, 1).bytes)
+            throw std::runtime_error("Removing three slots cannot yield either plane's last mapping");
+    }
+    {
+        constexpr size_t chunk = detail::kMoeBankChunkBytes;
+        static_assert(detail::elastic_kv_window_pages(chunk * 2) == 1);
+        static_assert(detail::elastic_kv_window_pages(chunk / 128) == 128);
+        static_assert(detail::elastic_kv_window_pages(chunk / 3) == 4);
+        static_assert(detail::elastic_kv_loan(chunk + 3, chunk, 3, 0, 10) == 0);
+        static_assert(detail::elastic_kv_loan(chunk + 4, chunk, 3, 0, 10) == 1);
+        static_assert(detail::elastic_kv_loan(chunk * 2, chunk, 3, 4, 10) == 5);
+        static_assert(detail::elastic_kv_loan(chunk * 2, chunk, 3, 4, 4) == 0);
+        detail::DecodeMemoryWindow samples;
+        if (!samples.advance(123, 128) || samples.advance(127, 128) || !samples.advance(134, 128) ||
+            samples.advance(125, 128) || samples.advance(128, 128) || !samples.advance(387, 128))
+            throw std::runtime_error("Decode residency sampling missed a strided page crossing or repeated after rollback");
+    }
     static_assert(detail::elastic_expert_floor(1024, 850, 0, -1, true) == 1024);
     static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, false) == 850);
     static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, true) == 70);
@@ -185,14 +231,18 @@ inline void check_moe_window_layout() {
 
     // 4. Multi-pool elastic shrink/regrow budget symmetry: 3 pools yield 1x kv_over, not 3x.
     {
+        constexpr size_t mib = size_t{1} << 20;
         constexpr size_t floor = size_t{24} << 20;
         const std::array<detail::ElasticPoolState, 3> initial{{
-            {764, 609, 764, 1835008, floor, size_t{280} << 20},
-            {2088, 1665, 2088, 1900544, floor, size_t{800} << 20},
-            {838, 668, 838, 2301952, floor, size_t{380} << 20},
+            {280*mib, 0, floor, 280*mib},
+            {800*mib, 0, floor, 800*mib},
+            {380*mib, 0, floor, 380*mib},
         }};
         const size_t target_kv = size_t{324} << 20;  // 300 MiB above floor
         const size_t need = detail::aggregate_elastic_reclaim_need(initial, target_kv, false);
+        if (detail::aggregate_elastic_reclaim_need(initial, floor, 3 * mib) != 3 * mib ||
+            detail::aggregate_elastic_reclaim_need(initial, floor, 127 * mib) != 127 * mib)
+            throw std::runtime_error("Elastic retry must use the failed allocation size");
         if (need != (size_t{300} << 20))
             throw std::runtime_error("Aggregate elastic reclaim need mismatch");
         const std::array<size_t, 3> weights{initial[0].shrinkable_bytes, initial[1].shrinkable_bytes,
@@ -203,21 +253,25 @@ inline void check_moe_window_layout() {
 
         // After shrinking ~300 MiB total across 3 pools, asking for the same 324 MiB must need 0 more.
         std::array<detail::ElasticPoolState, 3> shrunk = initial;
-        for (size_t i = 0; i < 3; ++i) {
-            const int drop = static_cast<int>((shares[i] + shrunk[i].unit_bytes - 1) / shrunk[i].unit_bytes);
-            shrunk[i].l1_slots -= drop;
-        }
+        for (size_t i = 0; i < 3; ++i) shrunk[i].yielded_bytes = shares[i];
         if (detail::aggregate_elastic_reclaim_need(shrunk, target_kv, false) != 0)
             throw std::runtime_error("Shrunk multi-pool elastic state still requests extra reclaim");
 
         // One release cannot independently pay for both KV and its index.
-        constexpr size_t mib = size_t{1} << 20;
-        const std::array<detail::ElasticPoolState, 1> charged{{{400, 100, 100, mib, floor, 0}}};
+        const std::array<detail::ElasticPoolState, 1> charged{{{300*mib, 300*mib, floor, 0}}};
         if (detail::aggregate_elastic_reclaim_need(charged, target_kv, false, 20 * mib) != 20 * mib ||
             detail::aggregate_elastic_reclaim_need(charged, target_kv - 20 * mib, false, 20 * mib) != 0 ||
             detail::aggregate_elastic_reclaim_need(charged, target_kv + mib, false, 20 * mib) != 20 * mib ||
             detail::aggregate_elastic_reclaim_need(initial, floor, false, 20 * mib) != 20 * mib)
             throw std::runtime_error("Elastic side-state commitment charged incorrectly");
+
+        // Independent driver mappings returned 16 bytes. Only those bytes
+        // count against the outstanding commitment, regardless of slot count.
+        const std::array<detail::ElasticPoolState, 1> partial{{{28, 16, 0, 12}}};
+        if (detail::aggregate_elastic_reclaim_need(partial, 20, 0) != 4 ||
+            detail::plan_elastic_regrow(partial, 20, 100).pool_grow_bytes[0] != 0 ||
+            detail::plan_elastic_regrow(partial, 4, 100).pool_grow_bytes[0] != 12)
+            throw std::runtime_error("Loan repayment must use physical bytes returned by the driver");
 
         // When KV shrinks back to 124 MiB (100 MiB above floor), pools regrow ~200 MiB total (holding 1x 100 MiB).
         const auto regrow = detail::plan_elastic_regrow(shrunk, size_t{124} << 20, size_t{512} << 20);

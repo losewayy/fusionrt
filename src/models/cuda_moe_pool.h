@@ -159,12 +159,13 @@ struct CudaMoePool {
     bool has_elastic_vmm() const { return vmm_gate != nullptr && max_l1_slots > min_l1_slots; }
     size_t elastic_vram_bytes() const;
     size_t elastic_shrinkable_bytes(bool allocation_failed, bool live_pressure = false) const;
-    size_t reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, bool allocation_failed);
+    size_t reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, size_t retry_bytes);
     size_t yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live_pressure = false);
     size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes);
     static bool reclaim_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-                                      size_t target_kv_bytes, bool allocation_failed, size_t extra_state_bytes);
-    static bool yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools, size_t bytes);
+                                      size_t target_kv_bytes, size_t retry_bytes, size_t extra_state_bytes);
+    static bool yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
+                                    size_t bytes, bool live_pressure = false);
     static bool regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
                                      size_t kv_reserved_bytes, size_t grow_bytes);
     size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }

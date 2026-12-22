@@ -681,7 +681,7 @@ void CudaSessionManager::release_cuda_sessions() {
     clear_archived_slot();
     for (auto& slot : cuda_slots_) slot.reset();
     cuda_kv_pool_.release();
-    covered_demotion_ = 0;
+    covered_demotion_ = regrow_margin_ = 0;
     refresh_nvme_footprint();
     if (expert_slab_bytes_) ++expert_residency_gen_;
     expert_slabs_.clear();
@@ -1159,14 +1159,7 @@ int CudaSessionManager::elastic_prefill_rows(int start, int count) const {
 }
 
 size_t CudaSessionManager::elastic_kv_lookahead_pages() const {
-    const size_t per_page = cuda_kv_page_bytes();
-    if (!per_page) return 1;
-    // Budget roughly one VMM physical chunk (32 MiB) of near-term KV growth,
-    // clamped to [2 pages, 64 pages] so F16, Q8_0, and NVFP4 KV all reserve
-    // a comparable physical VRAM window instead of scaling by KV precision.
-    constexpr size_t kLookaheadBytes = size_t{32} << 20;
-    const size_t by_bytes = std::max<size_t>(2, kLookaheadBytes / per_page);
-    return std::min<size_t>(by_bytes, size_t{4096 / kKvPageTokens});
+    return detail::elastic_kv_window_pages(cuda_kv_page_bytes());
 }
 
 int CudaSessionManager::elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const {
@@ -1180,29 +1173,85 @@ int CudaSessionManager::elastic_kv_lookahead_tokens(int current_tokens, int max_
     return static_cast<int>(std::min<int64_t>(max_end_tokens, capped));
 }
 
-// Only called outside capture. A draft may create its own executable after
-// prefill, so check live residency again at the first use of each verifier.
-void CudaSessionManager::prepare_cuda_graph_memory(CudaContext& ctx, int first_write, int end) {
-#ifdef _WIN32
-    const int horizon = elastic_kv_lookahead_tokens(first_write, end);
-    const auto pending = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, horizon);
-    for (const auto& pool : weights_.moe_pools()) {
-        if (!pool || !pool->has_elastic_vmm()) continue;
-        const auto memory = sample_cuda_memory(ctx);
-        const auto room = memory.expert_room(ctx.device_profile().elastic_vram, true, pending);
-        if (!room.yield_bytes) break;
-        const int old_slots = pool->l1_slots;
-        pool->yield_elastic_vram(ctx, room.yield_bytes, /*live_pressure=*/true);
-        if (pool->l1_slots != old_slots) {
-            invalidate_graph_();
-            ++expert_residency_gen_;
+// Prefill can reclaim only the planned band. At a decode boundary even a
+// short, eager request can return further host-backed frames to WDDM.
+void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<CudaMoePool* const> pools,
+        size_t pending, bool graph, std::optional<size_t> regrow_commitment) {
+    if (pools.empty()) return;
+    const auto memory = sample_cuda_memory(ctx);
+    const bool live = memory.uses_wddm && ctx.device_profile().elastic_vram;
+    auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
+    const auto previous = covered_demotion_;
+    if (live) {
+        if (const auto displaced = cuda_local_demotion(ctx)) {
+            room = room.account_demotion(*displaced, covered_demotion_);
+            if (previous != covered_demotion_)
+                std::clog << "MoE WDDM local demotion: bytes=" << *displaced
+                          << " yield_request_bytes=" << room.yield_bytes << '\n';
         }
     }
+    bool resized = false;
+    if (room.yield_bytes) {
+        const bool pressure = live && !regrow_commitment;
+        const auto resident_bytes = [&] {
+            size_t total = 0;
+            for (const auto* pool : pools) total += pool->elastic_vram_bytes();
+            return total;
+        };
+        const auto before = resident_bytes();
+        resized = CudaMoePool::yield_elastic_pools(ctx, pools, room.yield_bytes, pressure);
+        // A displacement not covered by the prefill band must still be
+        // visible to decode. Count only bytes actually released.
+        const auto released = before - std::min(before, resident_bytes());
+        if (covered_demotion_ > previous)
+            covered_demotion_ = previous + std::min(covered_demotion_ - previous, released);
+        // Planned KV growth is a loan; once that KV is gone its backing
+        // can be reused in full. Keep only unplanned pressure as a margin.
+        const auto displaced = covered_demotion_ - std::min(covered_demotion_, previous);
+        const auto unplanned = std::max(displaced, released - std::min(pending, released));
+        if (resized && live) regrow_margin_ = std::max(regrow_margin_, unplanned);
+    } else if (regrow_commitment && room.grow_bytes > regrow_margin_) {
+        // Do not immediately borrow the bytes just returned to WDDM.
+        // Only independently recovered headroom finances new experts.
+        resized = CudaMoePool::regrow_elastic_pools(ctx, pools, *regrow_commitment,
+                                                   room.grow_bytes - regrow_margin_);
+        if (resized) regrow_margin_ = 0;
+    }
+    if (resized) {
+        invalidate_graph_();
+        ++expert_residency_gen_;
+    }
+}
+
+// Never invalidate graphs during a captured traversal. Sample before work
+// binds any graph, on the first decode and as accepted tokens cross KV pages.
+void CudaSessionManager::prepare_decode_memory(CudaContext& ctx, int first_write, int end, bool graph, bool force) {
+#ifdef _WIN32
+    auto& slot = active();
+    const bool first = slot.decode_window.page < 0;
+    if (!ctx.device_profile().elastic_vram || (!slot.decode_window.advance(first_write, kKvPageTokens) && !force))
+        return;
+    std::vector<CudaMoePool*> pools;
+    for (const auto& pool : weights_.moe_pools())
+        if (pool && pool->has_elastic_vmm()) pools.push_back(pool.get());
+    if (pools.empty()) return;
+    const int horizon = elastic_kv_lookahead_tokens(first_write, std::max(first_write, end));
+    auto pending = cuda_kv_pool_.pending_growth_bytes(slot.pages, first_write, horizon);
+    const int block = weights_.config().qwen4exp.qsa_block_tokens;
+    if (block > 0 && horizon > 0 && !slot.qwen4exp.qsa.empty())
+        pending += extra_qsa_bytes(1 + (horizon - 1) / block) - extra_qsa_bytes(0);
+    balance_elastic_experts(ctx, pools, pending, graph && (force || first), std::nullopt);
 #else
     (void)ctx;
     (void)first_write;
     (void)end;
+    (void)graph;
+    (void)force;
 #endif
+}
+
+void CudaSessionManager::prepare_cuda_graph_memory(CudaContext& ctx, int first_write, int end) {
+    prepare_decode_memory(ctx, first_write, end, /*graph=*/true, /*force=*/true);
 }
 
 // All slots draw from one elastic budget. Price actual VMM chunks above the
@@ -1226,6 +1275,7 @@ size_t CudaSessionManager::extra_qsa_bytes(int active_cells) const {
 
 void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgeted_tokens,
                                                    std::span<CudaSparseMoELayer> moe_layers, bool graph) {
+    active().decode_window = {};
     if (elasticity_.admission_paused()) return;
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         ctx.synchronize();
@@ -1246,7 +1296,6 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
                 std::ranges::find(elastic_pools, pool) != elastic_pools.end()) continue;
             elastic_pools.push_back(pool);
         }
-        bool resized = false;
         if (!elastic_pools.empty()) {
             // For elastic VMM pools, do not charge the worst-case admission lease
             // (leased_pages_ covers max_seq for concurrent admission control). Use
@@ -1269,31 +1318,7 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             const auto kv = std::max(cuda_kv_pool_.reserved_bytes(), per_page * elastic_pages);
             const auto elastic_required = kv + extra_qsa_bytes(0);
             const auto pending = kv - cuda_kv_pool_.reserved_bytes();
-            const auto memory = sample_cuda_memory(ctx);
-            auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
-            const auto previous = covered_demotion_;
-            if (memory.uses_wddm && ctx.device_profile().elastic_vram) {
-                if (const auto displaced = cuda_local_demotion(ctx)) {
-                    room = room.account_demotion(*displaced, covered_demotion_);
-                    if (previous != covered_demotion_)
-                        std::clog << "MoE WDDM local demotion: bytes=" << *displaced
-                                  << " yield_request_bytes=" << room.yield_bytes << '\n';
-                }
-            }
-            const auto now = std::chrono::steady_clock::now();
-            constexpr auto kRegrowQuietWindow = std::chrono::seconds(5);
-            if (room.yield_bytes) {
-                resized = CudaMoePool::yield_elastic_pools(ctx, elastic_pools, room.yield_bytes);
-                if (resized) last_elastic_yield_ = now;
-                else if (covered_demotion_ > previous) covered_demotion_ = previous;
-            } else if (last_elastic_yield_ == std::chrono::steady_clock::time_point{} ||
-                       now - last_elastic_yield_ >= kRegrowQuietWindow) {
-                resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, elastic_required, room.grow_bytes);
-            }
-        }
-        if (resized) {
-            invalidate_graph_();
-            ++expert_residency_gen_;
+            balance_elastic_experts(ctx, elastic_pools, pending, graph, elastic_required);
         }
     }
     if (expert_slabs_.empty()) return;
@@ -1398,7 +1423,9 @@ std::function<void(size_t, bool)> CudaSessionManager::kv_reclaimer(CudaContext& 
         for (const auto& pool : weights_.moe_pools()) {
             if (pool && pool->has_elastic_vmm()) elastic_pools.push_back(pool.get());
         }
-        const bool changed = CudaMoePool::reclaim_elastic_pools(ctx, elastic_pools, target, failed, extra);
+        const auto reserved = cuda_kv_pool_.reserved_bytes();
+        const auto retry = failed ? std::max(target - std::min(reserved, target), extra - extra_qsa_bytes(0)) : 0;
+        const bool changed = CudaMoePool::reclaim_elastic_pools(ctx, elastic_pools, target, retry, extra);
         if (changed) {
             invalidate_graph_();
             ++expert_residency_gen_;

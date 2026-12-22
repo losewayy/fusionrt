@@ -38,6 +38,18 @@ struct CudaGraphHeadroomError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// A resource refusal is valid only for the current allocation window.
+// A compiler/driver error must not be retried on each new KV page.
+struct DecodeGraphAdmission {
+    int retry_page = 0;
+    bool failed = false;
+    bool allows(int page) const { return !failed && page >= retry_page; }
+    void denied(int page, bool temporary) {
+        failed = !temporary;
+        retry_page = page + 1;
+    }
+};
+
 // Per request and verification width. A failed capture can still be in use
 // until the current traversal commits. Only prepare on a later traversal.
 struct VerificationGraphAdmission {

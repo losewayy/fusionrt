@@ -713,7 +713,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      const std::shared_ptr<CudaExpertCache>& readonly_cache = {},
                                      bool gather_tok_embeddings = false,
                                      int vmm_elastic_min_slots = 0,
-                                     size_t vmm_elastic_kv_floor_bytes = 0) {
+                                     size_t vmm_elastic_kv_floor_bytes = 0,
+                                     std::span<const int> vmm_pool_min_slots = {}) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     deepseek_v4 = {};
@@ -798,62 +799,24 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     std::shared_ptr<CudaMoePrefetch> prepared_prefetch;
     if (out_pools && cfg_out.moe.global_arena && mapped_moe_slots(cfg_out.moe) &&
         cfg_out.gpu_experts.size() >= static_cast<size_t>(cfg_out.num_layers) && !stage.capacity()) {
-        struct PoolKey {
-            DType gu_dt, up_dt, d_dt;
-            int64_t gu1, gu2, up1, up2, d1, d2;
-            size_t unit_g, unit_u, unit_d;
-            int E;
-            bool geglu;
-            bool operator==(const PoolKey&) const = default;
-        };
-        struct PoolBuild {
-            PoolKey key;
-            std::shared_ptr<CudaMoePool> pool;
-            std::vector<size_t> raw_layers;
-            int total_slots = 0;
-        };
-        std::vector<PoolBuild> buckets;
-        for (int i = 0; i < cfg_out.num_layers; ++i) {
-            const auto& lr = raw.layers[static_cast<size_t>(i)];
-            if (lr.router_w.bytes().empty()) continue;
-            const int E = static_cast<int>(lr.router_w.desc.shape[0]);
-            const int res = cfg_out.gpu_experts[static_cast<size_t>(i)];
-            if (res <= 0 || res >= E) continue;
-            const bool has_up = lr.expert_store ? lr.expert_store->expert_bytes(1) != 0 : !lr.experts_up.bytes().empty();
-            const PoolKey k{
-                lr.experts_gate_up.desc.dtype,
-                has_up ? lr.experts_up.desc.dtype : DType::F32,
-                lr.experts_down.desc.dtype,
-                lr.experts_gate_up.desc.shape[1], lr.experts_gate_up.desc.shape[2],
-                has_up ? lr.experts_up.desc.shape[1] : 0, has_up ? lr.experts_up.desc.shape[2] : 0,
-                lr.experts_down.desc.shape[1], lr.experts_down.desc.shape[2],
-                lr.expert_store ? lr.expert_store->expert_bytes(0) : size_t{0},
-                lr.expert_store ? lr.expert_store->expert_bytes(1) : size_t{0},
-                lr.expert_store ? lr.expert_store->expert_bytes(2) : size_t{0},
-                E, !lr.router_scale.bytes().empty()
-            };
-            PoolBuild* found = nullptr;
-            for (auto& b : buckets) {
-                if (b.key == k) { found = &b; break; }
+        auto buckets = cuda_moe_buckets(raw, cfg_out.gpu_experts);
+        for (auto& b : buckets) {
+            b.pool = std::make_shared<CudaMoePool>();
+            int offset = 0, pl = 0;
+            for (const auto layer : b.raw_layers) {
+                pool_assign[layer] = {b.pool, pl++, offset, -1};
+                offset += cfg_out.gpu_experts[layer];
             }
-            if (!found) {
-                buckets.push_back({k, std::make_shared<CudaMoePool>(), {}, 0});
-                found = &buckets.back();
-            }
-            const int pl = static_cast<int>(found->raw_layers.size());
-            pool_assign[static_cast<size_t>(i)] = {found->pool, pl, found->total_slots, -1};
-            found->raw_layers.push_back(static_cast<size_t>(i));
-            found->total_slots += res;
         }
         const auto prefetch_mode = moe_prefetch_mode();
         const int top_k = cfg_out.moe.top_k;
         const bool use_vmm_banks = vmm_elastic_min_slots > 0 && readonly_cache && !buckets.empty();
-        int total_pooled_slots = 0;
-        for (const auto& b : buckets) total_pooled_slots += b.total_slots;
+        if (!vmm_pool_min_slots.empty() && vmm_pool_min_slots.size() != buckets.size())
+            throw std::logic_error("Elastic MoE pool layout changed after placement");
         const bool reserve_prefetch = !use_vmm_banks && top_k > 0 && top_k <= cuda_ops::kMoeAsyncMaxK &&
             cfg_out.moe.hidden_size > 0 && moe_prefetch_allowed(ctx, prefetch_mode, !!readonly_cache);
         constexpr int reserve = cuda_ops::kMoePrefetchSlots;
-        const auto can_reserve = [&](const PoolBuild& b) {
+        const auto can_reserve = [&](const CudaMoeBucket& b) {
             const auto& p = *b.pool;
             const size_t unit = p.slot_weight_bytes();
             if (!reserve_prefetch || !unit || p.E >= UINT16_MAX / reserve ||
@@ -863,6 +826,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             return l2 && l2->enabled &&
                 std::min(l2->pinned_remaining, l2->owned_remaining) / unit >= static_cast<size_t>(cold + reserve + 1);
         };
+        size_t pool_index = 0;
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.readonly_cache = readonly_cache;
@@ -875,11 +839,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p.dtype_gate = b.key.gu_dt;
             p.dtype_up = b.key.up_dt;
             p.dtype_down = b.key.d_dt;
-            const int bucket_min_slots = use_vmm_banks && total_pooled_slots > 0
-                ? std::clamp(static_cast<int>(static_cast<int64_t>(b.total_slots) * vmm_elastic_min_slots / total_pooled_slots),
-                             static_cast<int>(b.raw_layers.size()), b.total_slots)
-                : 0;
             if (use_vmm_banks) {
+                // Without a KV loan only the WDDM pressure band may shrink.
+                const int bucket_min_slots = vmm_pool_min_slots.empty() ? b.total_slots : vmm_pool_min_slots[pool_index++];
                 if (!p.init_vmm_banks(ctx, b.total_slots, bucket_min_slots, vmm_elastic_kv_floor_bytes,
                                       b.key.gu1, b.key.gu2, b.key.gu_dt,
                                       b.key.up1, b.key.up2, b.key.up_dt,
@@ -2078,7 +2040,8 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
                                     weight_placement.gather_tok_embeddings,
                                     use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
-                                    use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0)) {
+                                    use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0,
+                                    weight_placement.elastic_pool_min_slots)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
         sync_warmup_pools();
     } else {

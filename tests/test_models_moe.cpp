@@ -10,6 +10,8 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_elastic_pinned_l2.h"
+#include "../src/core/moe_elastic_budget.h"
+#include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_moe_pool.h"
 #include "../src/models/cuda_shared_expert_prefill.h"
 #include "../src/models/cuda_resident_upload.h"
@@ -1619,6 +1621,38 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, quarantine demotion, and trim\n";
 }
 
+static void test_elastic_decode_pool(CudaContext& ctx) {
+    if (!sample_cuda_memory(ctx).uses_wddm || !ctx.device_profile().elastic_vram ||
+        !VmmElasticKv::is_supported(ctx.info().device_id)) return;
+    // No KV loan and no graph or draft. Two allocations per bank, with a
+    // deliberately small number of slots, expose a hidden fixed slot floor.
+    const auto unit = VmmElasticKv::allocation_granularity(ctx.info().device_id);
+    if (!unit) throw std::runtime_error("Missing CUDA VMM geometry");
+    const auto first_chunk = static_cast<int>(1 + (detail::kMoeBankChunkBytes - 1) / unit);
+    const int slots = first_chunk + 1;
+    CudaMoePool pool;
+    pool.E = slots;
+    pool.layers.resize(1);
+    pool.readonly_cache = std::make_shared<CudaExpertCache>(ctx);
+    pool.arena = GlobalExpertArena({.num_layers = 1, .experts_per_layer = slots, .l1_slots = slots});
+    std::vector<int32_t> ids;
+    for (int i = 0; i < slots; ++i) ids.push_back(i);
+    if (!pool.arena.set_resident(ids) ||
+        !pool.init_vmm_banks(ctx, slots, slots, 0, 1, 1, DType::F32, 0, 0, DType::F32,
+                             1, 1, DType::F32, unit, 0, unit) || !pool.has_elastic_vmm())
+        throw std::runtime_error("Short placement lost its WDDM pressure band");
+    const auto before = pool.elastic_vram_bytes();
+    const auto original = pool.vmm_gate->base();
+    pool.host_copy_begin = slots;
+    if (pool.yield_elastic_vram(ctx, before, true) != 0)
+        throw std::runtime_error("Released expert slots without a recoverable host copy");
+    pool.host_copy_begin = first_chunk;
+    if (pool.yield_elastic_vram(ctx, before, true) != 2 * unit || pool.l1_slots != first_chunk ||
+        pool.vmm_gate->base() != original || pool.arena.l1_slot(slots - 1) != -1 ||
+        pool.arena.l1_slot(first_chunk - 1) != first_chunk - 1)
+        throw std::runtime_error("Eager expert pressure did not release exactly the safe tail");
+}
+
 static void test_shared_prefill_finish_and_non_donor_preservation(CudaContext& ctx) {
     auto require = [](bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
@@ -2216,6 +2250,7 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         expect_close(std::vector<float>(h2.data<float>(), h2.data<float>() + mc.hidden_size), ref, 1e-4, 1e-4, "MoE GPU-resident vs CPU-offload parity");
     }
     test_elastic_two_tier_l2_and_swap_recycling();
+    test_elastic_decode_pool(ctx);
     test_shared_prefill_finish_and_non_donor_preservation(ctx);
 }
 #endif

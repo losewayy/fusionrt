@@ -10,10 +10,12 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
+#include "../core/moe_elastic_budget.h"
 
 namespace fusionrt {
 
 class CudaModelWeights;
+struct CudaMoePool;
 struct CudaLoadSettings;
 struct CudaPlacementCommitment;
 
@@ -159,6 +161,7 @@ public:
     int elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>, bool graph = false);
     void prepare_cuda_graph_memory(CudaContext&, int first_write, int end);
+    void prepare_decode_memory(CudaContext&, int first_write, int end, bool graph, bool force = false);
     size_t yield_expert_memory(CudaContext&, size_t bytes);
     enum class CheckpointKind { intermediate, prompt, canonical_prompt };
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
@@ -227,6 +230,7 @@ private:
         bool cached_fused = true;
         uint64_t last_used = 0;
         size_t leased_pages = 0;  // Nonzero even on architectures without paged KV.
+        detail::DecodeMemoryWindow decode_window;
     };
     struct ArchivedSlot {
         CudaKvPool::Table pages;
@@ -319,7 +323,9 @@ private:
     std::vector<ExpertSlab> expert_slabs_;
     size_t expert_slab_bytes_ = 0;
     uint64_t expert_residency_gen_ = 0;
-    std::chrono::steady_clock::time_point last_elastic_yield_{};
+    void balance_elastic_experts(CudaContext&, std::span<CudaMoePool* const>, size_t pending,
+                                 bool graph, std::optional<size_t> regrow_commitment);
+    size_t regrow_margin_ = 0;
     size_t covered_demotion_ = 0;
 };
 

@@ -134,7 +134,7 @@ bool run_forward_token_step_cuda(
     const std::vector<CudaGatedDeltaNetLayer>& gdn_layers,
     const std::vector<CudaKvView>& kv_states, const std::vector<CudaGdnState>& gdn_states,
     const std::vector<CudaSparseMoELayer>& moe_layers,
-    const CudaSessionManager& sessions, bool& capture_failed,
+    const CudaSessionManager& sessions, DecodeGraphAdmission& capture_admission,
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
     int& graph_split_bucket, int& graph_prefix_cut,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step,
@@ -173,14 +173,14 @@ bool run_forward_token_step_cuda(
 #endif
             decode_graph.reset();
             graph_captured = false;
-            capture_failed = true;
+            capture_admission.denied(pos / kKvPageTokens, dynamic_cast<const CudaGraphHeadroomError*>(&error) != nullptr);
             std::clog << "CUDA Graph capture failed, using eager: " << error.what() << '\n';
             run_body(false);
             return false;
         }
     };
 
-    use_graph &= !capture_failed;
+    use_graph &= capture_admission.allows(pos / kKvPageTokens);
     const bool all_resident = all_experts_resident(moe_layers);
     const bool async_graph = !all_resident && !timer && !trace && all_experts_graph_eligible(&ctx, moe_layers);
     if (use_graph && !(ws.weights && ws.weights->streams_weights()) && (all_resident || async_graph)) {
@@ -1404,6 +1404,17 @@ void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
     sessions_.ensure_cuda_kv(ctx, first_write, tokens);
 }
 
+void CudaExecutor::prepare_decode_kv(CudaContext& ctx, int first_write, int tokens, int end, bool graph, bool ensure) {
+    const auto generation = sessions_.expert_residency_generation();
+    const int horizon = std::max(tokens, end);
+    sessions_.prepare_decode_memory(ctx, first_write, horizon, graph);
+    if (ensure) ensure_kv(ctx, first_write, tokens);
+    // A resize (including one by KV growth) invalidated the executable.
+    // Pay for recapture before binding it, never inside a graph traversal.
+    if (graph && generation != sessions_.expert_residency_generation())
+        sessions_.prepare_cuda_graph_memory(ctx, first_write, horizon);
+}
+
 void CudaExecutor::reset_decode_batch_workspace() {
     decode_batch_.reset();
 #ifdef FUSIONRT_HAS_NVRTC
@@ -1437,7 +1448,8 @@ struct CudaExecutor::Decode {
     bool fused;
     int rope_offset;
     int kv_end;
-    bool capture_failed = false;
+    DecodeGraphAdmission capture;
+    VerificationGraphAdmission layered_capture;
 #ifdef FUSIONRT_HAS_NVRTC
     bool use_megakernel = false;
     int megakernel_next_position = -1;
@@ -1462,7 +1474,15 @@ CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fuse
 bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool argmax, bool first_step,
                           const int32_t* token, bool ensure, bool* wrote_history) {
     const auto device = ctx.activate();
-    if (ensure) ensure_kv(ctx, pos, pos + 1);
+    prepare_decode_kv(ctx, pos, pos + 1, r.kv_end, graph, ensure);
+    const bool layered = CudaTrunkPolicy::from(weights_.config()).is_layered();
+    const int page = pos / kKvPageTokens;
+    if (graph && !r.trace && layered && layered_verification_deferred(sessions_, 1) &&
+        r.layered_capture.prepare(page, [&] {
+            return sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram);
+        })) {
+        prepare_layered_verification(ctx, sessions_, 1, pos, std::max(pos + 1, r.kv_end));
+    }
     if (token) set_token(ctx, token);
     if (wrote_history) *wrote_history = false;
 #ifdef FUSIONRT_HAS_NVRTC
@@ -1507,7 +1527,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         work_.graph_residency_generation = residency_gen;
     }
     const MoeDecodeScope moe_decode(&ctx);
-    if (CudaTrunkPolicy::from(weights_.config()).is_layered()) {
+    if (layered) {
         auto& dp = decode_step_prof();
         if (r.trace) r.trace->bind_device(ctx.device_identity());
         dp.begin_step_if_enabled(r.trace != nullptr);
@@ -1538,8 +1558,11 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false,
             false, nullptr, nullptr, nullptr, nullptr, use_layered_graph, false,
             use_layered_graph ? work_.position.ptr<int>() : nullptr,
-            use_layered_graph ? work_.kv_length.ptr<int>() : nullptr, 0,
+            use_layered_graph ? work_.kv_length.ptr<int>() : nullptr,
+            use_layered_graph ? std::max(pos + 1, r.kv_end) : 0,
             nullptr, r.rope_offset);
+        if (use_layered_graph && layered_verification_deferred(sessions_, 1))
+            r.layered_capture.denied(page);
         if (argmax) {
             const auto arg_t0 = dp.active ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (dp.active) {
@@ -1572,7 +1595,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     const bool used_graph = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
-        sessions_, r.capture_failed, work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
+        sessions_, r.capture, work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
         work_.graph_split_bucket, work_.graph_prefix_cut, pos, r.fused, graph, argmax, first_step,
         r.trace, r.timer.get(), r.rope_offset, r.kv_end);
     if (wrote_history) *wrote_history = used_graph && argmax && work_.graph_prefix_cut == 0;
@@ -1629,7 +1652,7 @@ Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchR
     for (int m = 0; m < rows; ++m) {
         const auto& row = input[m];
         sessions_.select_slot(row.slot);
-        ensure_kv(ctx, row.position, row.position + 1); // Publish/CoW the destination before appending.
+        prepare_decode_kv(ctx, row.position, row.position + 1, row.position + 1, false);
         const auto& kv = sessions_.kv();
         if (!geometry) geometry = &kv;
         batch.tokens[m] = row.token;
