@@ -121,7 +121,7 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
             FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
             weights_.finish_moe_async_step(ctx, false);
             dp.step_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-            dp.finish_step_and_print(ctx.stream(), "bench_decode");
+            dp.finish_step(ctx.stream(), "bench_decode");
         }
     } else {
         embed_step();

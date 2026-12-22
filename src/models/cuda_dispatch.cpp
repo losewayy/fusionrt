@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_profile.h"
+#include "fusionrt/model_types.h"
 #include "cuda_moe_pool.h"
 #include "cuda_prompt_group.h"
 #include "cuda_ranked_moe.h"
@@ -90,16 +91,22 @@ DecodeStepProf::~DecodeStepProf() {
 }
 
 DecodeStepProf::LayerEvents& DecodeStepProf::layer(int idx) {
-    return layers[static_cast<size_t>(std::clamp(idx, 0, kMaxLayers - 1))];
+    if (idx < 0) throw std::invalid_argument("Negative decode profile layer");
+    const auto index = static_cast<size_t>(idx);
+    if (index >= layers.size()) layers.resize(index + 1);
+    return layers[index];
 }
 
-void DecodeStepProf::begin_step_if_enabled() {
-    if (!enabled) return;
-    ++step_index;
-    active = (printed < 6) &&
-        (step_index == target_step || step_index == target_step + 16 ||
-         step_index == target_step + 128 || step_index == target_step + 144);
-    if (!active) return;
+void DecodeStepProf::begin_step_if_enabled(bool tracing) {
+    active = tracing;
+    if (!tracing) {
+        if (!enabled) return;
+        ++step_index;
+        active = (printed < 6) &&
+            (step_index == target_step || step_index == target_step + 16 ||
+             step_index == target_step + 128 || step_index == target_step + 144);
+        if (!active) return;
+    }
     graph_mode = false;
     gdn_layers = qsa_layers = moe_layers = 0;
     has_ple_h2d = has_tail = has_argmax = false;
@@ -112,10 +119,9 @@ void DecodeStepProf::begin_step_if_enabled() {
     }
 }
 
-void DecodeStepProf::finish_step_and_print(cudaStream_t stream, const char* caller) {
+void DecodeStepProf::finish_step(cudaStream_t stream, const char* caller, OpTrace* trace) {
     if (!active) return;
     active = false;
-    ++printed;
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
     const double embed_gpu = prof_elapsed_ms(ev_step_start, ev_embed_done);
     const double ple_h2d = has_ple_h2d ? prof_elapsed_ms(ev_ple_a, ev_ple_b) : 0.0;
@@ -140,6 +146,27 @@ void DecodeStepProf::finish_step_and_print(cudaStream_t stream, const char* call
             if (l.has_moe_admit) moe_admit_gpu += prof_elapsed_ms(l.moe_merge, l.moe_end);
         }
     }
+    if (trace) {
+        // These are aggregate event spans per token, not IR nodes. Do not
+        // double count nested MoE events or invent FLOPs and traffic.
+        if (!gdn_layers && !qsa_layers && !moe_layers)
+            throw std::runtime_error("Layered decoder does not expose stage timings");
+        auto stage = [&](const char* name, const char* kind, double ms) {
+            if (ms > 0) trace->add({.name = name, .kind = kind, .calls = 1,
+                                    .total_ms = ms, .execution = "layered_decode_stage"});
+        };
+        stage("embedding", "embedding", embed_gpu);
+        stage("ple_upload", "transfer", ple_h2d);
+        stage("gdn_block", "gdn", gdn_graph_gpu);
+        stage("qsa_residual", "residual", qsa_hc_gpu);
+        stage("qsa_attention", "attention", qsa_attn_gpu);
+        stage("moe", "moe", moe_gpu);
+        stage("output_head", "head", tail_gpu);
+        stage("argmax", "sampling", argmax_gpu);
+        trace->traced_wall_ms += step_wall_ms;
+        return;
+    }
+    ++printed;
     std::cerr << "[DECODE_PROF " << caller << " step=" << step_index << " graph=" << (graph_mode ? 1 : 0) << "]"
               << " wall=" << step_wall_ms << "ms"
               << " embed=" << embed_gpu << "ms"

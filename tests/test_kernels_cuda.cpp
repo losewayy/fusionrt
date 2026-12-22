@@ -7,6 +7,7 @@
 #include "../src/cuda/matmul/nvfp4_verify_tc.cuh"
 #endif
 #include "../src/models/cuda_ir.h"
+#include "../src/models/cuda_profile.h"
 
 #include <array>
 #include <cstring>
@@ -1906,6 +1907,29 @@ static void test_wave_d_mla(CudaContext& ctx) {
     arena.reset(mark);
 }
 
+static void test_layered_decode_trace(CudaContext& ctx) {
+    DecodeStepProf prof;
+    OpTrace trace;
+    auto* first = &prof.layer(0);
+    if (&prof.layer(64) == &prof.layer(63) || &prof.layer(0) != first)
+        throw std::runtime_error("Decode events must retain independent slots past layer 63");
+    FUSIONRT_CUDA_CHECK(cudaEventCreate(&first->pre_a));
+    FUSIONRT_CUDA_CHECK(cudaEventCreate(&first->pre_b));
+    for (int step = 0; step < 2; ++step) {
+        prof.begin_step_if_enabled(true);
+        prof.gdn_layers = 1;
+        first->has_pre = true;
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(first->pre_a, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(first->pre_a));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(first->pre_b, ctx.stream()));
+        prof.finish_step(ctx.stream(), "test", &trace);
+    }
+    prof.begin_step_if_enabled();
+    if (prof.active || prof.printed || trace.ops.size() != 1 || trace.ops.front().calls != 2 ||
+        trace.ops.front().execution != "layered_decode_stage")
+        throw std::runtime_error("Trace must aggregate each step without enabling console profiling");
+}
+
 static void test_gqa_dispatch_trace(CudaContext& ctx) {
     constexpr int hd = 96, nq = 2, nkv = 1, rows = 3, start = 7, max_seq = 16, window = 3;
     constexpr int q_dim = nq * hd, width = q_dim + 2 * hd;
@@ -2388,6 +2412,7 @@ void test_review_cuda_kernels(CudaContext& ctx) {
     test_dense_upload(ctx);
     test_wave_d_fused_projection(ctx);
     test_wave_d_mla(ctx);
+    test_layered_decode_trace(ctx);
     test_gqa_dispatch_trace(ctx);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     test_mtp_conditional_while_graph(ctx);

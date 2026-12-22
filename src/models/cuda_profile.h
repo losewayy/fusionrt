@@ -2,11 +2,13 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
-#include <array>
+#include <deque>
 #include <cstddef>
 #include <functional>
 
 namespace fusionrt {
+
+struct OpTrace;
 
 struct ProfAccum {
     bool enabled = false;
@@ -18,7 +20,6 @@ ProfAccum& prof_acc();
 double time_cuda_fn(cudaStream_t s, const std::function<void()>& fn);
 
 struct DecodeStepProf {
-    static constexpr int kMaxLayers = 64;
     struct LayerEvents {
         cudaEvent_t pre_a = nullptr, pre_b = nullptr;
         cudaEvent_t qsa_a = nullptr, qsa_b = nullptr;
@@ -45,7 +46,8 @@ struct DecodeStepProf {
     cudaEvent_t ev_tail_a = nullptr, ev_tail_b = nullptr;
     cudaEvent_t ev_argmax_a = nullptr, ev_argmax_b = nullptr;
     bool has_ple_h2d = false, has_tail = false, has_argmax = false;
-    std::array<LayerEvents, kMaxLayers> layers{};
+    // Layer events can be referenced while the MoE observer adds another slot.
+    std::deque<LayerEvents> layers;
 
     double step_wall_ms = 0;
     double ple_lookup_ms = 0;
@@ -64,8 +66,8 @@ struct DecodeStepProf {
     int moe_admit_moves = 0;
     size_t moe_admit_bytes = 0;
 
-    void begin_step_if_enabled();
-    void finish_step_and_print(cudaStream_t stream, const char* caller);
+    void begin_step_if_enabled(bool tracing = false);
+    void finish_step(cudaStream_t stream, const char* caller, OpTrace* trace = nullptr);
     LayerEvents& layer(int idx);
     ~DecodeStepProf();
 };

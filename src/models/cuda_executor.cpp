@@ -1464,7 +1464,8 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     const MoeDecodeScope moe_decode(&ctx);
     if (CudaTrunkPolicy::from(weights_.config()).is_layered()) {
         auto& dp = decode_step_prof();
-        dp.begin_step_if_enabled();
+        if (r.trace) r.trace->bind_device(ctx.device_identity());
+        dp.begin_step_if_enabled(r.trace != nullptr);
         const auto step_t0 = dp.active ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (dp.active) {
             if (!dp.ev_step_start) FUSIONRT_CUDA_CHECK(cudaEventCreate(&dp.ev_step_start));
@@ -1519,7 +1520,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
                 weights_.finish_moe_async_step(ctx, false);
             }
             dp.step_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-            dp.finish_step_and_print(ctx.stream(), "decode");
+            dp.finish_step(ctx.stream(), "decode", r.trace);
         }
         return use_layered_graph && layered_trunk_graph_ready(sessions_, 1);
     }

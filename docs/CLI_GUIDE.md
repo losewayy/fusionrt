@@ -14,7 +14,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 
 | 自动启用的能力 | 默认行为 | 如何手动关闭 / 覆盖 |
 |---|---|---|
-| **硬件画像（`--profile`）** | 依次检查 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
+| **硬件画像（`--profile`）** | 先查 `FUSIONRT_DEVICE_PROFILE`，未设置时依次查当前目录、可执行文件目录、`~/.fusionrt/`。每个目录优先选对应后端的 `device_profile.cuda.json` 或 `device_profile.vulkan.json`，缺少时再找 `device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
@@ -218,7 +218,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
-| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 强烈建议运行一次 `inferpeak` 并将结果放到 `~/.fusionrt/device_profile.json` |
+| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在） |
 | `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
 | `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收 | 关闭时保留保守的 WDDM 预留 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
@@ -383,6 +383,7 @@ fusionrt run --backend cuda --chatml --model /models/Qwen4-35B-A3B-UD-Q4_K_M-000
   - CLI 和 HTTP 都要求温度非负、重复惩罚至少为 1、存在惩罚在 `[-2, 2]` 内。需要确定性选词时用 `--temp 0` 或 `"temperature": 0`。关闭重复惩罚用 `--repeat-penalty 1` 或 `"repeat_penalty": 1`。
 - **服务循环保护**：`--max-identical-token-run N`（连续输出同一 token 达 `N` 次时主动止损，默认 `256`，`0` 关闭）。流式连接仅在网络持续写阻塞时超时，不再对正常长思考施加固定总时长限制。
 - **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
+  - CUDA 分层解码（如 Qwen4）使用 `run --profile-ops FILE` 时需生成到第二个 token 才有解码事件。标为 `layered_decode_stage` 的行按解码步汇总同类阶段的 CUDA 事件，`calls` 统计步数。未建模的字节数和 FLOPs 记为 0，不能据此计算利用率。追踪会同步并关闭 Graph 回放，测吞吐请另跑不带追踪的请求。
   - 验证 CUDA MoE 预填时，先用 `eval-logits --mode prefill` 在关闭追踪的情况下保留基线。开启 `--trace-layers` 或算子追踪可能使单次预填改成分块执行。即使输入 ID 和专家槽数相同，计算顺序和末位分数也可能变化。核对两侧的 `logical_rows`、`window_calls` 和 `cpu_routes`，定位问题后再关闭追踪复验。`eval-ppl` 只走逐词路径，无法覆盖这个差异。
   - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。
 
