@@ -275,7 +275,7 @@ private:
     bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool, bool,
                                                std::vector<GdnCheckpoint>&);
     size_t host_checkpoint_usage(size_t* pinned = nullptr) const;
-    bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
+    size_t reusable_archive_tokens(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix, bool allow_eviction = true);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
     size_t extra_qsa_bytes(int active_cells) const;

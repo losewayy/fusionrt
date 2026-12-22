@@ -18,7 +18,8 @@ namespace fusionrt {
 
 void CudaReviewTestAccess::verify_archives(FusionModel& model, size_t count, int shared_tokens) {
     const auto& manager = *model.sessions_;
-    if (manager.archived_slots_.size() != count) throw std::runtime_error("Unexpected CUDA archive count");
+    if (manager.archived_slots_.size() != count) throw std::runtime_error("Expected " + std::to_string(count) +
+        " CUDA archives, got " + std::to_string(manager.archived_slots_.size()));
     for (const auto& entry : manager.archived_slots_) {
         if (entry.checkpoints.size() > 2) throw std::runtime_error("Archive retained historical checkpoints");
         for (const auto& checkpoint : entry.checkpoints)
@@ -848,6 +849,30 @@ void test_cuda_session_slots() {
                                      std::to_string(prefilled) + " logits_equal=" + std::to_string(retry == original));
     }
 
+    for (const auto* config : {&cfg, &hybrid}) {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(*config);
+        model.set_num_slots(2);
+        model.init_synthetic(ctx);
+        std::vector<int32_t> prompt(2 * kKvPageTokens + 3, 7);
+        model.prefill_cached_cuda(ctx, prompt);
+        GenerationOptions opts;
+        opts.reuse_prefix = true;
+        const auto answer = model.generate_cuda(ctx, prompt, 3, true, false, nullptr, false, 0, -1, opts);
+        // Slot 1 can append at token 129. Slot 0 can fork at the original
+        // prompt checkpoint, saving a further full page of work.
+        model.prefill_cached_cuda(ctx, {prompt.begin(), prompt.begin() + kKvPageTokens + 1});
+        auto branch = prompt;
+        branch.push_back((answer.at(prompt.size()) + 1) % cfg.vocab_size);
+        const auto forked = model.prefill_cached_cuda(ctx, branch, true, &prefilled);
+        if (prefilled != 1) throw std::runtime_error("Short append hid the longer prompt checkpoint");
+        model.set_num_slots(1);
+        model.reset_kv_and_state(ctx);
+        model.prefill_cached_cuda(ctx, prompt);
+        if (forked != model.prefill_cached_cuda(ctx, branch))
+            throw std::runtime_error("Forked continuation differs from the same split without competing donors");
+    }
+
     auto verify_dense_fork = [&] {
         FusionModel model(cfg);
         model.set_num_slots(2);
@@ -1329,7 +1354,7 @@ void test_cuda_session_slots() {
         const auto page_bytes = [](const FusionModel& model) {
             const auto& d = model.config().dense;
             return model.dense_layers().size() *
-                kv_row_nbytes(DType::Q8_0, kKvPageTokens * d.num_key_value_heads * d.head_dim);
+                kv_row_nbytes(model.cuda_kv_dtype(), kKvPageTokens * d.num_key_value_heads * d.head_dim);
         };
 
         for (const bool tight_vram_spill : {false, true}) {
@@ -1707,6 +1732,31 @@ void test_cuda_session_slots() {
             if (cached != a_cached) throw std::runtime_error("Adaptive CUDA archive A prefix was lost");
             turn(model, b_next, 2, &cached);
             if (cached != b_cached) throw std::runtime_error("Adaptive CUDA archive B prefix was lost");
+        }
+        for (const bool room : {false, true}) {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto archive_cfg = long_hybrid;
+            archive_cfg.arch = "dense";
+            FusionModel model(archive_cfg);
+            model.enable_secondary_cache_slot(true);
+            model.set_num_slots(2);
+            model.init_synthetic(ctx, 213);
+            const size_t branch_pages = (main_len + kKvPageTokens - 1) / kKvPageTokens;
+            model.set_kv_host_budget_bytes((room ? branch_pages : branch_pages - 1) * page_bytes(model));
+            const std::vector<int32_t> a(main_len, 15), b(main_len, 16);
+            auto c = a;
+            std::fill(c.begin() + 2 * kKvPageTokens, c.end(), 17);
+            model.prefill_cached_cuda(ctx, a);
+            const auto original_b = model.prefill_cached_cuda(ctx, b);
+            model.prefill_cached_cuda(ctx, c, true, &prefilled);
+            if (prefilled != main_len - 2 * kKvPageTokens)
+                throw std::runtime_error("Long branch did not fork from the expected live prefix");
+            CudaReviewTestAccess::verify_archives(model, room ? 1 : 0);
+            if (room && !CudaReviewTestAccess::has_archive(model, b))
+                throw std::runtime_error("Long branch discarded the other live history despite free spill space");
+            const auto resumed_b = model.prefill_cached_cuda(ctx, b, true, &prefilled);
+            if (prefilled != (room ? 0 : main_len) || resumed_b != original_b)
+                throw std::runtime_error("Unexpected cache hit or changed logits after long-branch eviction");
         }
         std::cout << "  [PASS] Secondary cache slot + Host KV spill protects main >=1024-token cache across divergent requests\n";
     }

@@ -208,14 +208,16 @@ void CudaSessionManager::rebuild_prefix_history(CudaSession& slot, std::span<con
     }
 }
 
-bool CudaSessionManager::has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const {
-    if (s.cached_tokens.empty()) return false;
-    if (!needs_checkpoint(s) && !has_mtp) return true;
-    return std::any_of(s.checkpoints.begin(), s.checkpoints.end(), [&](const auto& c) {
-        return c.tokens > 0 && static_cast<size_t>(c.tokens) <= s.cached_tokens.size() &&
+size_t CudaSessionManager::reusable_archive_tokens(const CudaSession& s, bool has_mtp) const {
+    if (!needs_checkpoint(s) && !has_mtp) return s.cached_tokens.size();
+    int latest = 0;
+    for (const auto& c : s.checkpoints) {
+        if (c.tokens > latest && static_cast<size_t>(c.tokens) <= s.cached_tokens.size() &&
             image_prefix_boundary(s.cached_images, c.tokens) == c.tokens &&
-            (!has_mtp || c.tokens <= s.mtp_kv_valid_len) && checkpoint_complete(s, c, has_mtp);
-    });
+            (!has_mtp || c.tokens <= s.mtp_kv_valid_len) && checkpoint_complete(s, c, has_mtp))
+            latest = c.tokens;
+    }
+    return static_cast<size_t>(latest);
 }
 
 size_t CudaSessionManager::host_checkpoint_usage(size_t* pinned) const {
@@ -291,18 +293,25 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
     if (anchor && latest != anchor) {
         if (!demote(*anchor, false)) return false;
         selected.push_back(*anchor);
-    } else if (prompt && !elastic_host::under_pressure() && demote(*prompt, true)) {
-        // A retry ends before the generated continuation. Reuse the spare
-        // anchor position without displacing any mandatory history.
-        selected.push_back(*prompt);
+    } else if (prompt) {
+        // A retry ends before the sampled continuation. The prompt may
+        // already be in host memory: retaining it costs no additional
+        // commitment, and archive pressure can spill it together with KV.
+        const auto& saved = *prompt->snapshot;
+        if ((!saved.data || !elastic_host::under_pressure(saved.payload_bytes())) && demote(*prompt, true))
+            selected.push_back(*prompt);
     }
+    if (trace_cuda_prefix())
+        std::clog << "CUDA prefix archive: latest=" << latest->tokens << " prompt=" << (prompt ? prompt->tokens : 0)
+                  << " pinned=" << (anchor ? anchor->tokens : 0) << " saved=" << selected.size()
+                  << " pressured=" << elastic_host::under_pressure() << '\n';
     std::ranges::sort(selected, {}, &GdnCheckpoint::tokens);
     return true;
 }
 
 bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool has_mtp, int keep_prefix, bool allow_eviction) {
-    if (slot_local_keys_ || !has_reusable_checkpoint(slot, has_mtp)) return false;
-    if (!allow_eviction && archived_slots_.size() == kMaxArchivedSlots) return false;
+    if (slot_local_keys_ || (!cuda_kv_pool_.host_budget_bytes() && !cuda_kv_pool_.nvme_budget_bytes())) return false;
+    if (!allow_eviction && archived_slots_.size() >= kMaxArchivedSlots) return false;
     std::optional<GdnCheckpoint> disk_prompt;
     if (const auto* checkpoint = canonical_disk_checkpoint(slot.checkpoints, slot.cached_tokens.size()))
         disk_prompt = *checkpoint;
@@ -1663,7 +1672,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     const bool allow_cached_logits = output == PrefixOutput::cached_logits;
     const int length = static_cast<int>(prompt.size());
     const auto& hw = ctx.cost_hardware();
-    const auto page_bytes = mtp_hidden ? cuda_kv_page_bytes() : 0;
+    const auto page_bytes = cuda_kv_page_bytes();
     struct Match {
         size_t index = 0;
         bool from_archive = false;
@@ -1672,7 +1681,14 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         bool append = false;
         uint64_t last_used = 0;
         std::shared_ptr<GdnSnapshot> snapshot;
+        double restore_ms = 0;
     } best;
+    const auto rank = [&](const Match& match) {
+        const bool cached_logits = allow_cached_logits && match.prefix == length;
+        const auto score = prefix_reuse_rank(match.prefix, cached_logits, match.append && match.prefix == match.common,
+                                             match.restore_ms, prefix_prefill_ms_per_token_);
+        return std::tuple(score, match.common, match.last_used);
+    };
     int longest_common = 0;
     auto evaluate_candidate = [&](size_t index, bool from_archive, const std::vector<int32_t>& cached_tokens,
                                   std::span<const CudaPrefixImage> cached_images, bool cached_fused,
@@ -1686,99 +1702,75 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         const bool append = !from_archive && common == static_cast<int>(cached_tokens.size()) &&
                             (!weights_.config().qwen4exp.enabled() || layout.qwen4exp.committed_tokens == common) &&
                             (!fixed_destination || index == active_slot_);
-        Match candidate{index, from_archive, common, 0, append, last_used, {}};
-        const auto complete = [&](const GdnCheckpoint& checkpoint) {
-            return checkpoint.tokens > candidate.prefix && checkpoint.tokens <= common &&
-                image_prefix_boundary(images, checkpoint.tokens) == checkpoint.tokens &&
-                checkpoint_complete(layout, checkpoint, mtp_hidden != nullptr);
+        const auto consider = [&](int tokens, const std::shared_ptr<GdnSnapshot>& snapshot = {}) {
+            if (tokens <= 0) {
+                // No saved logits: retry in place only if nothing can be reused.
+                if (!mtp_hidden && append && common == length && !best.prefix)
+                    best = Match{index, from_archive, common, 0, append, last_used, {}, 0};
+                return false;
+            }
+            const bool exact = tokens == length;
+            const bool live_append = append && tokens == common;
+            const auto spills = cuda_kv_pool_.spilled_pages(pages, tokens);
+            const auto disk = spills ? cuda_kv_pool_.nvme_spilled_pages(pages, tokens) : 0;
+            const auto ram = spills - disk;
+            const size_t state_bytes = snapshot && !live_append ? snapshot->ssm_bytes + snapshot->qsa_bytes : 0;
+            const size_t cow_bytes = !from_archive && !append && !exact && cuda_slots_.size() > 1 &&
+                tokens % kKvPageTokens != 0 ? page_bytes : 0;
+            const size_t logits_bytes = snapshot && exact && !state_only ? snapshot->logits_bytes : 0;
+            const size_t mtp_bytes = snapshot && mtp_hidden ? snapshot->mtp_hidden_bytes : 0;
+            const bool host_snapshot = snapshot && (snapshot->on_host() || snapshot->on_nvme());
+            // Missing rates are unknown, not a property of the draft type.
+            // In that case rank by usable length without inventing a device.
+            const auto& device = ctx.device_profile();
+            const double pcie = hw.pcie_h2d_gbps, pcie_us = hw.pcie_latency_us;
+            const double nvme = device.storage_read_256k_gbps, nvme_us = device.storage_rand4k_read_us;
+            const auto payload = state_bytes + logits_bytes + mtp_bytes;
+            const auto copies = (state_bytes != 0) + (logits_bytes != 0) + (mtp_bytes != 0);
+            const double host_ms = prefix_copy_ms(static_cast<size_t>(ram) * page_bytes, ram, pcie, pcie_us);
+            const double disk_ms = prefix_copy_ms(static_cast<size_t>(disk) * page_bytes,
+                                                  cuda_kv_pool_.nvme_restore_batches(disk), nvme, nvme_us);
+            const double staging_ms = prefix_copy_ms(static_cast<size_t>(disk) * page_bytes, disk, pcie, pcie_us);
+            const double restore_ms =
+                (ram && disk && ctx.aux_stream() ? std::max(host_ms + staging_ms, disk_ms)
+                                               : host_ms + std::max(disk_ms, staging_ms)) +
+                (snapshot && snapshot->on_nvme() ? prefix_copy_ms(snapshot->payload_bytes(), 1, nvme, nvme_us) : 0) +
+                (host_snapshot ? prefix_copy_ms(payload, copies, pcie, pcie_us) : 0) +
+                prefix_copy_ms(cow_bytes + (host_snapshot ? 0 : payload),
+                               (cow_bytes != 0) + (host_snapshot ? 0 : copies), hw.hbm_bw_gbps, device.launch_floor_us);
+            if (mtp_hidden && snapshot && !exact && (prefix_prefill_ms_per_token_ > 0 && std::isfinite(restore_ms)
+                    ? !prefix_restore_worthwhile(restore_ms, tokens * prefix_prefill_ms_per_token_)
+                    : (!from_archive && spills != 0))) return false;
+            Match candidate{index, from_archive, common, tokens, append, last_used, snapshot, restore_ms};
+            if (!best.prefix || rank(candidate) > rank(best)) best = std::move(candidate);
+            return true;
         };
-        const auto exact_logits = [&](const GdnSnapshot& snapshot) {
-            return allow_cached_logits && logits.data && snapshot.logits_bytes == logits.nbytes();
-        };
-        if (mtp_hidden) {
-            const int valid = std::min(common, mtp_kv_valid_len);
-            for (const auto& checkpoint : checkpoints) {
-                if (checkpoint.tokens > valid || !complete(checkpoint))
-                    continue;
-                const auto& snapshot = *checkpoint.snapshot;
-                if (!mtp_hidden->data || snapshot.mtp_hidden_bytes != mtp_hidden->nbytes()) continue;
-                const bool exact = checkpoint.tokens == length;
-                if (exact && !state_only && !exact_logits(snapshot)) continue;
-                const auto spills = cuda_kv_pool_.spilled_pages(pages, checkpoint.tokens);
-                const auto disk = cuda_kv_pool_.nvme_spilled_pages(pages, checkpoint.tokens);
-                const auto ram = spills - disk;
-                const bool live_append = append && checkpoint.tokens == common;
-                const size_t state_bytes = live_append ? 0 : snapshot.ssm_bytes + snapshot.qsa_bytes;
-                const size_t cow_bytes = !from_archive && !append && !exact && cuda_slots_.size() > 1 &&
-                    checkpoint.tokens % kKvPageTokens != 0 ? page_bytes : 0;
-                const size_t logits_bytes = exact && !state_only ? snapshot.logits_bytes : 0;
-                const bool host_snapshot = snapshot.on_host() || snapshot.on_nvme();
-                const double snap_pcie_gbps = hw.pcie_h2d_gbps > 0 ? hw.pcie_h2d_gbps : 12.0;
-                const double snap_pcie_latency_us = hw.pcie_h2d_gbps > 0 ? hw.pcie_latency_us : 15.0;
-                const double nvme_gbps = ctx.device_profile().storage_read_256k_gbps > 0.0
-                    ? ctx.device_profile().storage_read_256k_gbps : 2.0;
-                const double nvme_lat_us = ctx.device_profile().storage_rand4k_read_us > 0.0
-                    ? ctx.device_profile().storage_rand4k_read_us : 50.0;
-                const size_t h2d_bytes = host_snapshot ? state_bytes + logits_bytes + snapshot.mtp_hidden_bytes : 0;
-                const size_t h2d_copies = host_snapshot ? (state_bytes != 0) + (logits_bytes != 0) + 1 : 0;
-                const size_t d2d_bytes = cow_bytes + (host_snapshot ? 0 : state_bytes + logits_bytes + snapshot.mtp_hidden_bytes);
-                const size_t d2d_copies = (cow_bytes != 0) + (host_snapshot ? 0 : (state_bytes != 0) + (logits_bytes != 0) + 1);
-                const double restore_ms =
-                    prefix_copy_ms(static_cast<size_t>(ram) * page_bytes, ram, snap_pcie_gbps, snap_pcie_latency_us) +
-                    std::max(prefix_copy_ms(static_cast<size_t>(disk) * page_bytes, disk, snap_pcie_gbps, snap_pcie_latency_us),
-                             prefix_copy_ms(static_cast<size_t>(disk) * page_bytes,
-                                            static_cast<size_t>((disk + 15) / 16), nvme_gbps, nvme_lat_us)) +
-                    (snapshot.on_nvme() ? prefix_copy_ms(snapshot.payload_bytes(), 1, nvme_gbps, nvme_lat_us) : 0) +
-                    prefix_copy_ms(h2d_bytes, h2d_copies, snap_pcie_gbps, snap_pcie_latency_us) +
-                    prefix_copy_ms(d2d_bytes, d2d_copies, hw.hbm_bw_gbps, ctx.device_profile().launch_floor_us);
-                if (prefix_prefill_ms_per_token_ > 0
-                        ? !prefix_restore_worthwhile(restore_ms, checkpoint.tokens * prefix_prefill_ms_per_token_)
-                        : (!from_archive && spills != 0))
-                    continue;
-                candidate.prefix = checkpoint.tokens;
-                candidate.snapshot = checkpoint.snapshot;
-            }
-            if (!from_archive && cuda_slots_.size() == 1 && append && common < length && valid == common &&
-                candidate.prefix < common) {
-                candidate.prefix = common;
-                candidate.snapshot.reset();
-            }
-        } else if (!needs_checkpoint(layout)) {
-            candidate.prefix = image_prefix_boundary(images, std::min(common, length - !state_only));
-            // Replaying the last token with decode math can change both its
-            // logits and its quantized KV. Restore the original row on an exact hit.
-            if (allow_cached_logits && common == length) {
-                for (const auto& checkpoint : checkpoints) {
-                    if (checkpoint.tokens != length || !complete(checkpoint) ||
-                        !exact_logits(*checkpoint.snapshot)) continue;
-                    candidate.prefix = length;
-                    candidate.snapshot = checkpoint.snapshot;
-                    break;
-                }
-            }
-        } else if (append && (common < length || state_only)) {
-            candidate.prefix = common;
-        } else {
-            for (const auto& checkpoint : checkpoints) {
-                if (!complete(checkpoint)) continue;
-                if (checkpoint.tokens == length && !state_only &&
-                    !exact_logits(*checkpoint.snapshot)) continue;
-                candidate.prefix = checkpoint.tokens;
-                candidate.snapshot = checkpoint.snapshot;
-            }
+        const bool recurrent = needs_checkpoint(layout);
+        if (!mtp_hidden && !recurrent) {
+            consider(image_prefix_boundary(images, std::min(common, length - !state_only)));
+            // A dense exact retry can still restore its original logits below.
+            if (!allow_cached_logits || common != length) return;
+        } else if (!mtp_hidden && append && (common < length || state_only)) {
+            consider(common);
+            return;
         }
-        if (mtp_hidden && candidate.prefix > 0) {
-            if (std::tie(candidate.prefix, candidate.append, candidate.last_used) >
-                std::tie(best.prefix, best.append, best.last_used)) best = std::move(candidate);
-        } else if (!mtp_hidden && (candidate.prefix > 0 || (candidate.append && candidate.common == length))) {
-            // An answer may follow the original prompt in another slot. Prefer its
-            // validated logits to recomputing the suffix from a shorter live state.
-            const auto rank = [&](const Match& match) {
-                return std::tuple(allow_cached_logits && match.prefix == length, match.append,
-                                  match.prefix, match.common, match.last_used);
-            };
-            if (rank(candidate) > rank(best)) best = std::move(candidate);
+        const int valid = mtp_hidden ? std::min(common, mtp_kv_valid_len) : common;
+        bool has_endpoint = false;
+        for (const auto& checkpoint : checkpoints) {
+            const int tokens = checkpoint.tokens;
+            if (tokens <= 0 || tokens > valid || (!mtp_hidden && !recurrent && tokens != length) ||
+                image_prefix_boundary(images, tokens) != tokens ||
+                !checkpoint_complete(layout, checkpoint, mtp_hidden != nullptr)) continue;
+            const auto& snapshot = *checkpoint.snapshot;
+            if (mtp_hidden && (!mtp_hidden->data || snapshot.mtp_hidden_bytes != mtp_hidden->nbytes())) continue;
+            if (tokens == length && !state_only &&
+                (!allow_cached_logits || !logits.data || snapshot.logits_bytes != logits.nbytes())) continue;
+            if (consider(tokens, checkpoint.snapshot) && tokens == common) has_endpoint = true;
         }
+        if (!mtp_hidden && recurrent && append && common == length && !best.prefix) consider(0);
+        // Single-slot MTP can retain the live seed even without a reusable snapshot.
+        if (mtp_hidden && !from_archive && cuda_slots_.size() == 1 && append &&
+            common < length && valid == common && !has_endpoint) consider(common);
     };
     const auto select_memory = [&] {
         for (size_t i = 0; i < cuda_slots_.size(); ++i) {
@@ -1847,7 +1839,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             auto& destination = active();
             if (!prepared) {
                 if (cuda_slots_.size() == 1 && secondary_cache_slot_enabled_ &&
-                    destination.cached_tokens.size() >= kProtectedPrefixTokens)
+                    reusable_archive_tokens(destination, mtp_hidden != nullptr) >= kProtectedPrefixTokens)
                     archive_slot(ctx, destination, mtp_hidden != nullptr, 0);
                 cuda_kv_pool_.truncate(destination.pages, 0);
                 clear_cuda_history();
@@ -1881,7 +1873,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
                 use_fused, restored->last_used, restored->pages, restored->checkpoints,
                 restored->mtp_kv_valid_len, destination);
-            if (best.prefix > fallback.prefix) {
+            if (best.prefix > fallback.prefix && (!fallback.prefix || rank(best) > rank(fallback))) {
                 archived_slots_.push_back(std::move(*restored));
                 imported_prefix = true;
             } else {
@@ -1920,13 +1912,13 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         }
     }
     size_t target = (fixed_destination || best.from_archive) ? active_slot_ : best.index;
-    if (!fixed_destination && !best.from_archive && !best.append && cuda_slots_.size() > 1) {
+    if (!fixed_destination && !best.append && cuda_slots_.size() > 1) {
         const auto victim_rank = [](const CudaSession& s) {
             return std::pair(s.cached_tokens.size() >= kProtectedPrefixTokens, s.last_used);
         };
         size_t oldest = cuda_slots_.size();
         for (size_t i = 0; i < cuda_slots_.size(); ++i) {
-            if (best.prefix > 0 && i == best.index) continue;
+            if (!best.from_archive && best.prefix > 0 && i == best.index) continue;
             const auto& slot = cuda_slots_[i];
             if (!slot || slot->cached_tokens.empty()) {
                 oldest = i;
@@ -1943,13 +1935,21 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     // user's cache policy. A short request may not discard both long histories,
     // and evicting a long live slot preserves it in the archive tier.
     const bool short_turn = static_cast<size_t>(length) < kProtectedPrefixTokens;
-    const auto archive_if_needed = [&](int keep_prefix) {
-        const auto kept = static_cast<size_t>(keep_prefix);
-        return secondary_cache_slot_enabled_ && !best.append &&
-            slot.cached_tokens.size() >= kept && slot.cached_tokens.size() - kept >= kProtectedPrefixTokens &&
-            // A short unrelated turn may use free capacity, but must not evict a long archive.
-            archive_slot(ctx, slot, mtp_hidden != nullptr, keep_prefix,
-                         !short_turn);
+    const auto archive_if_needed = [&](bool in_place, bool borrowing = false) {
+        if (!secondary_cache_slot_enabled_ || best.append || slot.cached_tokens.size() < kProtectedPrefixTokens)
+            return;
+        // Only protect work that can actually be restored and is not already
+        // covered by the selected prefix. A fork replaces the victim's pages
+        // with the donor's, so only an in-place rewind retains its own table.
+        const int covered = in_place ? prefix : (prefix && slot.cached_fused == use_fused
+            ? std::min(prefix, matching_cuda_prefix(prompt, images, slot.cached_tokens, slot.cached_images)) : 0);
+        const size_t reusable = reusable_archive_tokens(slot, mtp_hidden != nullptr);
+        if (reusable < static_cast<size_t>(covered) + kProtectedPrefixTokens) return;
+        // A borrowed archive will be put back. Do not spend its place, or
+        // evict existing histories to make room for an incidental fork.
+        if (borrowing && archived_slots_.size() + 1 >= kMaxArchivedSlots) return;
+        const bool allow_eviction = !short_turn && !borrowing && (cuda_slots_.size() == 1 || best.from_archive);
+        archive_slot(ctx, slot, mtp_hidden != nullptr, in_place ? prefix : 0, allow_eviction);
     };
     if (best.from_archive) {
         // Non-destructive subagent borrow: when an incoming request matches only
@@ -1963,11 +1963,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         auto incoming = std::move(archived_slots_[best.index]);
         archived_slots_.erase(archived_slots_.begin() + static_cast<std::ptrdiff_t>(best.index));
         try {
-            const int shared = slot.cached_fused == use_fused
-                ? std::min(prefix, matching_cuda_prefix(prompt, images, slot.cached_tokens, slot.cached_images)) : 0;
-            const bool preserve = slot.cached_tokens.size() >= kProtectedPrefixTokens &&
-                secondary_cache_slot_enabled_;
-            if (preserve) archive_slot(ctx, slot, mtp_hidden != nullptr, shared);
+            archive_if_needed(false, borrow_archive);
         } catch (...) {
             archived_slots_.push_back(std::move(incoming));
             throw;
@@ -1992,7 +1988,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             truncate(prefix);
         }
     } else {
-        if (target == best.index || short_turn) archive_if_needed(target == best.index ? prefix : 0);
+        archive_if_needed(prefix > 0 && target == best.index);
         forget_tokens();
         slot.last_used = ++slot_clock_;
         if (target != best.index && prefix > 0) {

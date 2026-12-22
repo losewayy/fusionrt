@@ -75,6 +75,9 @@ public:
     size_t demote_host_pages_to_nvme(size_t max_pages = ~size_t{0});
     int spilled_pages(const Table&, int tokens) const;
     int nvme_spilled_pages(const Table&, int tokens) const;
+    size_t nvme_restore_batches(size_t pages) const {
+        return pages && nvme_batch_pages_ ? 1 + (pages - 1) / nvme_batch_pages_ : pages;
+    }
     size_t nvme_auxiliary_capacity() const;
     void set_nvme_auxiliary_bytes(size_t);
     bool export_pages(CudaContext&, const Table&, int tokens,

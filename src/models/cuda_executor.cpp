@@ -1340,7 +1340,8 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             auto saved_logits = ctx.download(work_.logits);
             logits.assign(saved_logits.data<float>(), saved_logits.data<float>() + weights_.config().vocab_size);
         } else {
-            const bool measure_prefill = capture_mtp_hidden_ && prefix == 0;
+            const bool measure_prefill = prefix == 0 &&
+                (capture_mtp_hidden_ || (fused && !trace && !op_trace && embeds.empty()));
             const auto start = measure_prefill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const ImagePrefillSuffix suffix(embeds, prefix);
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,

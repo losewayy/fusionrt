@@ -441,6 +441,16 @@ void test_device_profile_and_cost_model() {
     check(prefix_restore_worthwhile(resident, 0.05) && !prefix_restore_worthwhile(spilled, 0.05) &&
           !prefix_restore_worthwhile(0.05, 0.05), "A prefix restore must save time after spill and snapshot copies");
 
+    const auto append = prefix_reuse_rank(129, false, true, 0, 0.05);
+    check(prefix_reuse_rank(32768, false, false, 1, 0.05) > append &&
+          prefix_reuse_rank(32768, false, false, 1, 0) > append,
+          "A short live append must not mask a substantially longer reusable branch");
+    check(prefix_reuse_rank(130, false, false, spilled, 0.05) < append &&
+          prefix_reuse_rank(130, false, false, resident, 0.05) > append &&
+          prefix_reuse_rank(129, false, false, 0, 0.05) < append &&
+          prefix_reuse_rank(130, true, false, spilled, 0.05) > append,
+          "Rank donors by saved prefill net of restore; preserve exact logits and break ties in place");
+
     MtpDepthController depth;
     // Bonsai 2.5 PTQ1_0: measured widths 2, 4, 6 and 8, with intermediate widths interpolated.
     const double verify_ms[] = {1000 / 43.26, 27.97, 31, 33.72, 60, 87.04, 79, 71.30};
