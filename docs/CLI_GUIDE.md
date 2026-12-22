@@ -220,7 +220,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 |---|---|---|---|
 | `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在） |
 | `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
-| `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收 | 关闭时保留保守的 WDDM 预留 |
+| `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收。若系统报告本进程有本地显存被降级，可回收的 MoE 专家池会在请求边界按新增降级量让出空间，降级清零前暂停扩容。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
 | `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
 | `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用。`serve` 未显式传 `--host-kv-mb` 时按空闲内存自适应：扣除 CPU 常驻权重与安全余量 `max(4 GiB, 15% 总内存)` 后，取剩余的一半（上限 12 GiB）作主机缓存，按 75%/25% 分给 KV 溢出与递归状态检查点；锁页内存不超过可用内存的 25%，超出部分回落为可分页内存。显式 `--host-kv-mb` 优先级最高，完全绕过自适应 |

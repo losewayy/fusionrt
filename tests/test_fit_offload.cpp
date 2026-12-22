@@ -146,6 +146,17 @@ void live_residency_headroom() {
     room = scoped.expert_room(true, true, pending_kv);
     require(!room.yield_bytes && room.grow_bytes == 7 * MiB,
             "Only grow complete expert slots from available space");
+    size_t covered = 0;
+    auto pressure = room.account_demotion(3 * MiB, covered);
+    require(pressure.yield_bytes == 3 * MiB && !pressure.grow_bytes, "Local demotion despite free budget");
+    pressure = room.account_demotion(3 * MiB, covered);
+    require(!pressure.yield_bytes && !pressure.grow_bytes, "Repeated sample must not drain expert slots");
+    require(room.account_demotion(MiB, covered).yield_bytes == 0 &&
+            room.account_demotion(5 * MiB, covered).yield_bytes == 2 * MiB, "Count only uncovered displacement");
+    require(transient.account_demotion(6 * MiB, covered).yield_bytes == transient.yield_bytes,
+            "Honor larger pending allocation without counting the same pressure twice");
+    require(room.account_demotion(0, covered).grow_bytes == room.grow_bytes && covered == 0,
+            "Allow ordinary expert recovery after local residency returns");
     room = scoped.expert_room(true, false, pending_kv);
     require(!room.yield_bytes && room.grow_bytes == 7 * MiB + scoped.graph_reserve(),
             "Eager requests need no graph workspace");

@@ -877,9 +877,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p.dtype_down = b.key.d_dt;
             const int bucket_min_slots = use_vmm_banks && total_pooled_slots > 0
                 ? std::clamp(static_cast<int>(static_cast<int64_t>(b.total_slots) * vmm_elastic_min_slots / total_pooled_slots),
-                             static_cast<int>(b.raw_layers.size()), std::max(1, b.total_slots - 1))
+                             static_cast<int>(b.raw_layers.size()), b.total_slots)
                 : 0;
-            if (use_vmm_banks && b.total_slots > bucket_min_slots) {
+            if (use_vmm_banks) {
                 if (!p.init_vmm_banks(ctx, b.total_slots, bucket_min_slots, vmm_elastic_kv_floor_bytes,
                                       b.key.gu1, b.key.gu2, b.key.gu_dt,
                                       b.key.up1, b.key.up2, b.key.up_dt,

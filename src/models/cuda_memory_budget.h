@@ -101,6 +101,18 @@ struct CudaMemoryBudget {
     struct ExpertRoom {
         size_t yield_bytes;
         size_t grow_bytes;
+
+        // A WDDM demotion can persist when the process is below budget.
+        // Make space once per increase, never once per token or per turn.
+        ExpertRoom account_demotion(size_t demoted, size_t& covered) const {
+            if (!demoted) {
+                covered = 0;
+                return *this;
+            }
+            const size_t extra = demoted - std::min(demoted, covered);
+            covered = std::max(covered, demoted);
+            return {std::max(yield_bytes, extra), 0};
+        }
     };
 
     // CUDA reports zero free bytes even when the WDDM budget has shrunk
@@ -171,6 +183,7 @@ inline CudaResourcePlan plan_cuda_resources(const CudaMemoryBudget& memory, bool
 #ifdef FUSIONRT_ENABLE_CUDA
 class CudaContext;
 CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required = false);
+std::optional<size_t> cuda_local_demotion(const CudaContext& ctx);
 // Shared GPU-mapped system memory used for pinned buffers. Unavailable on Linux/TCC.
 std::optional<fit_offload::WddmMemory> query_wddm_nonlocal_memory(int device_id);
 #endif

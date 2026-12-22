@@ -671,6 +671,7 @@ void CudaSessionManager::release_cuda_sessions() {
     clear_archived_slot();
     for (auto& slot : cuda_slots_) slot.reset();
     cuda_kv_pool_.release();
+    covered_demotion_ = 0;
     refresh_nvme_footprint();
     if (expert_slab_bytes_) ++expert_residency_gen_;
     expert_slabs_.clear();
@@ -1221,12 +1222,22 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             const auto elastic_required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * elastic_pages) + extra_qsa_vmm;
             const auto pending = elastic_required - std::min(elastic_required, cuda_kv_pool_.reserved_bytes() + extra_qsa_vmm);
             const auto memory = sample_cuda_memory(ctx);
-            const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
+            auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
+            const auto previous = covered_demotion_;
+            if (memory.uses_wddm && ctx.device_profile().elastic_vram) {
+                if (const auto displaced = cuda_local_demotion(ctx)) {
+                    room = room.account_demotion(*displaced, covered_demotion_);
+                    if (previous != covered_demotion_)
+                        std::clog << "MoE WDDM local demotion: bytes=" << *displaced
+                                  << " yield_request_bytes=" << room.yield_bytes << '\n';
+                }
+            }
             const auto now = std::chrono::steady_clock::now();
             constexpr auto kRegrowQuietWindow = std::chrono::seconds(5);
             if (room.yield_bytes) {
                 resized = CudaMoePool::yield_elastic_pools(ctx, elastic_pools, room.yield_bytes);
                 if (resized) last_elastic_yield_ = now;
+                else if (covered_demotion_ > previous) covered_demotion_ = previous;
             } else if (last_elastic_yield_ == std::chrono::steady_clock::time_point{} ||
                        now - last_elastic_yield_ >= kRegrowQuietWindow) {
                 resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, elastic_required, room.grow_bytes);

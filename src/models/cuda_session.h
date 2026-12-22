@@ -314,6 +314,7 @@ private:
     size_t expert_slab_bytes_ = 0;
     uint64_t expert_residency_gen_ = 0;
     std::chrono::steady_clock::time_point last_elastic_yield_{};
+    size_t covered_demotion_ = 0;
 };
 
 }  // namespace fusionrt

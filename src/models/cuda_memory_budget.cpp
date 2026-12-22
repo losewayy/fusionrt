@@ -8,6 +8,10 @@
 #include <cstring>
 #include <dxgi1_4.h>
 #include <nvml.h>
+#if __has_include(<d3dkmthk.h>)
+#include <winternl.h>
+#include <d3dkmthk.h>
+#endif
 #endif
 
 namespace fusionrt {
@@ -101,6 +105,28 @@ CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required) {
     (void)ctx;
 #endif
     return sample;
+}
+
+std::optional<size_t> cuda_local_demotion(const CudaContext& ctx) {
+#if defined(_WIN32) && defined(DXGKDDI_INTERFACE_VERSION_WDDM2_1) && DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_1
+    D3DKMT_QUERYSTATISTICS q{};
+    unsigned mask = 0;
+    if (cuDeviceGetLuid(reinterpret_cast<char*>(&q.AdapterLuid), &mask, ctx.info().device_id) != CUDA_SUCCESS ||
+        !mask) return std::nullopt;
+    q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP;
+    q.hProcess = GetCurrentProcess();
+    q.QueryProcessSegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
+    if (D3DKMTQueryStatistics(&q) < 0) return std::nullopt;
+    size_t total = 0;
+    for (const auto bytes : q.QueryResult.ProcessSegmentGroupInformation.Demoted) {
+        if (bytes > SIZE_MAX - total) return std::nullopt;
+        total += static_cast<size_t>(bytes);
+    }
+    return total;
+#else
+    (void)ctx;
+    return std::nullopt;
+#endif
 }
 
 std::optional<fit_offload::WddmMemory> query_wddm_nonlocal_memory(int device_id) {

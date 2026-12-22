@@ -6,6 +6,7 @@
 #include "expert_store.h"
 #include "cuda_memory_budget.h"
 #include "cuda_moe_window.h"
+#include "cuda_moe_prefetch.h"
 #include "../core/cpu_moe.h"
 #include "../core/global_expert_arena.h"
 #include "../core/moe_residency.h"
@@ -1008,6 +1009,17 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             offload_tok_emb ? tok_emb_bytes : 0, report);
     }
     const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
+    // A short context may have no KV loan. Still leave the ordinary expert
+    // tail releasable if attaching a draft displaces local WDDM allocations.
+    // Keep the exact same initial expert count and KV commitment.
+    if (!elastic_vmm_min_slots && memory.uses_wddm && settings.attached_device_bytes &&
+        override_count < 0 && ctx.device_profile().elastic_vram &&
+        owns_arena && arena_cross_layer && built_arena && readonly_cache && vmm_supported &&
+        !moe_prefetch_allowed(ctx, moe_prefetch_mode(), readonly_cache) &&
+        trunk_experts_gpu > static_cast<int>(moe_layer_ids.size())) {
+        elastic_vmm_min_slots = trunk_experts_gpu;
+        elastic_kv_floor_bytes = kv_bytes;
+    }
     const size_t host_experts = readonly_cache ? 0 : std::max(expert_cpu,
         fit_offload::add(report.l2_pinned_bytes, report.l2_pageable_bytes));
     apply_host_budget(fit_offload::add(all_fixed - fixed, host_experts), readonly_cache, report.l2_pinned_bytes);

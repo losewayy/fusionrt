@@ -60,7 +60,8 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
                                  int64_t d1, int64_t d2, DType d_dt,
                                  size_t unit_g_override, size_t unit_u_override, size_t unit_d_override) {
     release_vmm_banks();
-    if (max_slots <= 0 || min_slots <= 0 || min_slots >= max_slots) return false;
+    // Equal limits leave only the WDDM pressure band below the KV floor.
+    if (max_slots <= 0 || min_slots <= 0 || min_slots > max_slots) return false;
     const size_t g_unit = unit_g_override ? unit_g_override : tensor_slice_bytes(gu1, gu2, gu_dt);
     const size_t u_unit = up1 > 0 ? (unit_u_override ? unit_u_override : tensor_slice_bytes(up1, up2, up_dt)) : 0;
     const size_t d_unit = unit_d_override ? unit_d_override : tensor_slice_bytes(d1, d2, d_dt);
@@ -106,7 +107,9 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
     vmm_up = std::move(bu);
     vmm_down = std::move(bd);
     max_l1_slots = max_slots;
-    min_l1_slots = min_slots;
+    // With no KV loan, keep the pressure band in the ordinary host-backed
+    // tail. This also works for multiple pools without a mapped-load prefix.
+    min_l1_slots = min_slots == max_slots ? physical_floor : min_slots;
     elastic_kv_floor_bytes = kv_floor_bytes;
     l1_slots = max_slots;
     unit_gate = g_unit;
@@ -189,7 +192,9 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes) {
     const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);
     if (l1_slots <= min_safe) return 0;
     const auto before_bytes = elastic_vram_bytes();
-    const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(before_bytes, bytes));
+    const auto available = elastic_shrinkable_bytes(/*allocation_failed=*/true);
+    if (!available) return 0;
+    const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(available, bytes));
     if (new_slots >= l1_slots) return 0;
 
     const auto device = ctx.activate();
