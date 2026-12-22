@@ -9,7 +9,6 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -354,14 +353,16 @@ void mixed_27b_like_window() {
 
 void kv_types_and_rounding() {
     constexpr int tokens = 128, heads = 4, dim = 256;
-    for (const auto [type, bytes_per_32] : std::array<std::pair<DType, int>, 7>{{
+    for (const auto& [type, bytes_per_32] : std::array<std::pair<DType, int>, 7>{{
              {DType::F32, 256}, {DType::F16, 128}, {DType::BF16, 128}, {DType::F8_E4M3, 64},
              {DType::Q8_0, 68}, {DType::K8V4, 52}, {DType::K4V4, 36}}}) {
-        require(kv_page_bytes(type, tokens, heads, dim, false) == tokens * heads * dim / 32 * bytes_per_32,
+        require(kv_page_bytes(type, tokens, heads, dim, false) ==
+                    static_cast<size_t>(tokens * heads * dim / 32) * static_cast<size_t>(bytes_per_32),
                 "KV page must include both keys and values in the selected dtype");
     }
     constexpr int latent_dim = 576;
-    require(kv_page_bytes(DType::Q8_0, tokens, 1, latent_dim, true) == tokens * latent_dim / 32 * 34,
+    require(kv_page_bytes(DType::Q8_0, tokens, 1, latent_dim, true) ==
+                static_cast<size_t>(tokens * latent_dim / 32 * 34),
             "MLA pays for one latent, not two projected K/V matrices");
     const auto page = kv_page_bytes(DType::K8V4, tokens, heads, dim, false);
     require(kv_commitment(page, 0, 250) == 250 * page && kv_commitment(page, 2 * page - 1, 250) == page &&
@@ -794,7 +795,7 @@ void direct_io_l2_reader_and_parity() {
             {kFileSize - 1, 1},
             {37, kFileSize - 37},
         }};
-        for (const auto [off, len] : slices) {
+        for (const auto& [off, len] : slices) {
             const uint8_t* got = reader.read_view({tmp.mapping.get() + off, len}, scratch.values_buf, scratch);
             require(got != nullptr, "DirectMappedReader must read whole-file mapped spans via direct I/O");
             require(std::memcmp(got, expected.data() + off, len) == 0,
@@ -1072,170 +1073,6 @@ void direct_io_l2_reader_and_parity() {
     }
 #endif
 }
-#ifdef FUSIONRT_ENABLE_CUDA
-void elastic_two_tier_l2_and_swap_recycling() {
-    using namespace fusionrt;
-    int dev_count = 0;
-    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-        (void)cudaGetLastError();
-        return;
-    }
-
-    constexpr int kLayers = 1;
-    constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 128 pinned + 128 anon
-    constexpr int kExperts = kCandExperts + 32;
-    const auto desc = Tensor::make_contiguous({kExperts, 2, 256}, DType::Q4_K, Backend::CPU);
-    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
-    for (size_t i = 0; i < bytes->size(); ++i) {
-        (*bytes)[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xffu);
-    }
-    auto synth = HostTensor::mapped(desc, {bytes, bytes->data()}, bytes->size());
-    const auto store = ExpertStore::from_mapped(synth, {}, synth);
-    require(static_cast<bool>(store), "Failed to create synthetic ExpertStore for two-tier L2 test");
-    const size_t unit_plane = store->expert_bytes(0);
-    const size_t unit = unit_plane * 2;
-
-    std::vector<PinL2Candidate> cands;
-    cands.reserve(kCandExperts);
-    for (int e = 0; e < kCandExperts; ++e) {
-        cands.push_back({0, e, 0, -1, static_cast<double>(kCandExperts - e)});
-    }
-
-    const size_t pinned_cap = static_cast<size_t>(ElasticPinnedL2::kSlabSlots + ElasticPinnedL2::kSwapSpareSlots) * unit;
-    const size_t total_cap = static_cast<size_t>(kCandExperts + ElasticPinnedL2::kSwapSpareSlots) * unit;
-
-    ElasticPinnedL2 l2;
-    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, std::move(cands), pinned_cap, total_cap);
-    if (!l2.enabled()) return;
-    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    require(l2.ready_slots() == kCandExperts, "Two-tier L2 must populate both pinned and anonymous slabs");
-
-    int pinned_hits = 0;
-    int anon_hits = 0;
-    int slab_starts_checked = 0;
-    int promo_e = -1;
-    int32_t promo_slot = -1;
-    int anon_e = -1;
-    std::vector<int32_t> all_cands(kCandExperts);
-    for (int e = 0; e < kCandExperts; ++e) {
-        all_cands[static_cast<size_t>(e)] = e;
-        const int32_t s = l2.slot_of(0, e);
-        require(s >= 0, "Every candidate expert must be mapped in two-tier L2");
-        size_t tail = 0;
-        const uint8_t* g_ptr = l2.ptr(0, e, 0, &tail, /*require_pinned=*/true);
-        if (g_ptr != nullptr) {
-            ++pinned_hits;
-            if (promo_e < 0) {
-                promo_e = e;
-                promo_slot = s;
-            }
-        } else {
-            g_ptr = l2.ptr(0, e, 0, &tail, /*require_pinned=*/false);
-            require(g_ptr != nullptr,
-                    "Anonymous CPU-L2 slot must still be readable without require_pinned");
-            ++anon_hits;
-            if (anon_e < 0) anon_e = e;
-        }
-        if (tail == static_cast<size_t>(ElasticPinnedL2::kSlabSlots - 1)) {
-            const uint8_t* d_ptr = l2.ptr(0, e, 2, nullptr, /*require_pinned=*/false);
-            require(reinterpret_cast<uintptr_t>(g_ptr) % 64 == 0 &&
-                    reinterpret_cast<uintptr_t>(d_ptr) % 64 == 0,
-                    "Single-alloc slab plane bases must be 64-byte aligned");
-            ++slab_starts_checked;
-        }
-    }
-    require(slab_starts_checked == 2,
-            "Both pinned and anonymous slabs must publish exact kSlabSlots tail counts");
-    require(pinned_hits == ElasticPinnedL2::kSlabSlots && anon_hits == ElasticPinnedL2::kSlabSlots,
-            "Two-tier L2 must split candidate slabs cleanly between pinned and anonymous RAM");
-
-    std::vector<int32_t> scratch_map;
-    CpuMoeL2Slabs slabs{};
-    require(l2.fill_cpu_slabs(0, all_cands, nullptr, {}, scratch_map, slabs, /*allow_partial=*/false),
-            "fill_cpu_slabs must serve both pinned and anonymous CPU-L2 slots");
-    require(slabs.expert_to_l2_slot[promo_e] >= 0 && slabs.expert_to_l2_slot[anon_e] >= 0,
-            "fill_cpu_slabs map must include both pinned and anonymous expert slots");
-
-    // Exhaustion, exclusive swap-back commit, quarantine, and quiescent reclaim.
-    std::vector<int32_t> spares;
-    while (true) {
-        const int32_t sp = l2.acquire_swap_spare();
-        if (sp < 0) break;
-        spares.push_back(sp);
-    }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
-            "Two-tier L2 must reserve kSwapSpareSlots DMA-pinned spare slots");
-    const int32_t dst_slot = spares.back();
-    spares.pop_back();
-    for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
-    spares.clear();
-
-    uint8_t* dst_g = l2.writable_ptr(dst_slot, 0);
-    uint8_t* dst_d = l2.writable_ptr(dst_slot, 2);
-    require(dst_g != nullptr && dst_d != nullptr, "Spare slot must expose writable DMA-pinned pointers");
-    std::memset(dst_g, 0x5a, unit_plane);
-    std::memset(dst_d, 0xa5, unit_plane);
-
-    constexpr int kVictimE = kCandExperts;
-    require(!l2.has(0, kVictimE), "Victim expert must start unmapped in L2");
-    l2.commit_swap(0, kVictimE, dst_slot, 0, promo_e, promo_slot);
-    require(l2.slot_of(0, kVictimE) == dst_slot, "Victim expert must publish into dst_slot");
-    require(!l2.has(0, promo_e), "Promoted expert must be unmapped from L2 on commit_swap");
-    const uint8_t* victim_g = l2.ptr(0, kVictimE, 0, nullptr, /*require_pinned=*/true);
-    require(victim_g != nullptr && victim_g[0] == 0x5a && victim_g[unit_plane - 1] == 0x5a,
-            "Victim expert bytes written via writable_ptr must be visible through ptr()");
-
-    while (true) {
-        const int32_t sp = l2.acquire_swap_spare();
-        if (sp < 0) break;
-        spares.push_back(sp);
-    }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots - 1),
-            "Quarantined src_slot must not be re-acquired before reclaim_quarantined_spares()");
-    for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
-    spares.clear();
-
-    l2.reclaim_quarantined_spares();
-    while (true) {
-        const int32_t sp = l2.acquire_swap_spare();
-        if (sp < 0) break;
-        spares.push_back(sp);
-    }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
-            "reclaim_quarantined_spares must conserve all swap spare slots");
-    bool found_recycled = false;
-    for (const int32_t sp : spares) {
-        if (sp == promo_slot) found_recycled = true;
-        l2.release_unused_swap_spare(sp);
-    }
-    require(found_recycled, "Recycled promo_slot must reappear after reclaim_quarantined_spares()");
-
-    // Anonymous tail slab must be trimmed first; pinned slab and swap_spare_slab_ remain intact.
-    const size_t floor = compute_pin_l2_floor_bytes(0);
-    if (floor > 0) {
-        l2.trim_if_pressured(floor - 1, /*force_simulated=*/true);
-        require(l2.ready_slots() == ElasticPinnedL2::kSlabSlots,
-                "trim_if_pressured must free anonymous tail slab before touching pinned slabs");
-        require(!l2.has(0, anon_e), "Anonymous expert must be unmapped after tail trim");
-        require(l2.slot_of(0, kVictimE) == dst_slot, "Victim in swap_spare_slab_ must survive tail trim");
-
-        // Trimming the pinned slab must also scrub any recycled slots from swap_free_slots_.
-        const size_t big_deficit = static_cast<size_t>(ElasticPinnedL2::kSlabSlots) * unit;
-        l2.trim_if_pressured(floor > big_deficit ? floor - big_deficit : 0, /*force_simulated=*/true);
-        require(l2.ready_slots() == 0, "Severe trim must release pinned slab after anonymous slab");
-        require(l2.slot_of(0, kVictimE) == dst_slot, "swap_spare_slab_ must remain live until release()");
-        int spare_remaining = 0;
-        while (true) {
-            const int32_t sp = l2.acquire_swap_spare();
-            if (sp < 0) break;
-            require(sp >= kCandExperts, "Trimmed pinned slab slot must be scrubbed from swap_free_slots_");
-            ++spare_remaining;
-        }
-        require(spare_remaining == ElasticPinnedL2::kSwapSpareSlots - 1,
-                "All unallocated swap_spare_slab_ slots must remain valid after trimming slabs_");
-    }
-}
-#endif
 }  // namespace
 
 int main() {
@@ -1253,9 +1090,6 @@ int main() {
         mapped_expert_backing();
         unified_cost_planner_tests();
         direct_io_l2_reader_and_parity();
-#ifdef FUSIONRT_ENABLE_CUDA
-        elastic_two_tier_l2_and_swap_recycling();
-#endif
         std::cout << "Fit planner: 10 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -10,7 +10,10 @@ namespace fusionrt {
 //   values [0, rows * cols)
 //   scales [rows * cols, rows * cols + rows * sizeof(float))
 //   zero-padded tail rounded up to a 128-byte boundary.
-inline size_t channel_fp8_planar_bytes(int64_t rows, int64_t cols) noexcept {
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr size_t channel_fp8_planar_bytes(int64_t rows, int64_t cols) noexcept {
     if (rows <= 0 || cols <= 0) return 0;
     const size_t val_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     const size_t scl_bytes = (static_cast<size_t>(rows) * sizeof(float) + 127u) & ~size_t{127u};

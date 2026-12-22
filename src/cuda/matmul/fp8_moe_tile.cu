@@ -1,6 +1,7 @@
 #include "fp8_moe_tile.cuh"
 #include "../epilogue/epilogue_common.cuh"
 #include "fusionrt/cuda_context.h"
+#include "fusionrt/packed_weight_source.h"
 #include "fusionrt/weight_codec.h"
 
 #include <cuda_runtime.h>
@@ -23,9 +24,7 @@ struct Fp8TilePlan {
     int32_t* n_groups;      // [1] count of unique resident slots
 };
 
-__host__ __device__ __forceinline__ size_t channel_fp8_planar_bytes(size_t rows, size_t cols) {
-    return rows * cols + ((rows * sizeof(float) + 127u) & ~size_t{127});
-}
+using fusionrt::channel_fp8_planar_bytes;
 
 __device__ __forceinline__ size_t fp8_row_bytes(DType fmt, int cols) {
     if (fmt == DType::F8_E4M3_SCALED) {

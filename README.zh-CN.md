@@ -9,7 +9,7 @@
 ## 主要能力
 
 - **直接加载上游权重**：支持 GGUF（`Q4_K`、`Q6_K`、`Q8_0`、`IQ*`、`MXFP4`、`PTQ1_0`、`NVFP4` 等）以及 Hugging Face 目录（`FP16`、`BF16`、`FP8`、`NVFP4`、原生 `MXFP4`），覆盖 Dense、MoE、MLA/DSA 与混合注意力架构，详情见 [docs/MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md)。
-- **显存与分层存储**：支持按需增长的分页量化 KV（`F16`、`Q8_0`、`K8V4`、`K4V4`、`FP8`、`NVFP4`、`TQ3`）、预填充阶段临时借用显存、基于 Direct I/O 的主机锁页二级专家缓存，以及 Windows WDDM 显存预算感知。
+- **显存与分层存储**：支持按需增长的分页量化 KV（`F16`、`Q8_0`、`K8V4`、`K4V4`、`FP8`、`NVFP4`、`TQ3`）、预填充阶段临时借用显存、基于 Direct I/O 的双层弹性主机锁页 L2 专家缓存与 L1↔L2 换出回收，以及 Windows WDDM 显存预算感知。
 - **推理与服务**：提供命令行工具（`run`、`chat`、`bench`、`serve`）和 OpenAI / Anthropic 兼容 HTTP 服务，支持连续合批、前缀复用、DFlash 2、原生 MTP、FastMTP、视觉输入、Clover 块扩散及 JSON 文法约束。
 - **模板与采样配置**：内置 C++20 Jinja2 引擎与常见家族模板，自动读取 `generation_config.json` 与 GGUF `general.sampling.*` 采样元数据，并将常见思考强度参数映射到模型原生协议。
 - **独立算子库**：`src/cuda/` 可单独编译为 `fusionrt_ops`（量化矩阵乘、`NVFP4` 与 [非因果注意力](docs/NONCAUSAL_ATTENTION.md)），供 [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) 等外部项目复用。
@@ -38,7 +38,7 @@ ctest --test-dir build --output-on-failure
 
 Qwen4-35B-A3B 的分片 GGUF 和 RadixArk NVFP4 Safetensors 都能[搭配匹配的 DFlash 2 草稿](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2)。下方四引擎对比中的 GGUF 成绩采用普通自回归解码。
 
-CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)，已启用 FP8 分组 BF16 Tensor Core 预填、带 M=2..8 验证去重的硬件 FP8 CUDA 解码以及零拷贝 AVX-512/AVX2 CPU 冷专家执行。文本、视觉、工具调用和 RadixArk DFlash 2 基础冒烟已通过；256K 满长上下文及与原版 Qwen4 的质量对比尚未验证。下方 Qwen4 性能数据不适用于该版本。
+CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)，FP8 专家在 FP8 分组 BF16 Tensor Core 预填、带 M=2..8 验证去重的硬件 FP8 CUDA 解码、零拷贝 AVX-512/AVX2 CPU 冷专家执行与 L1/L2 缓存间统一采用零膨胀 128 B 对齐平面 `ChannelFp8` 布局。文本、视觉、工具调用和 RadixArk DFlash 2（短上下文与 14K 上下文均快于自回归解码）已通过；256K 满长上下文质量及与原版 Qwen4 的质量对比尚未验证。下方 Qwen4 性能数据不适用于该版本。
 
 投机解码（`--dflash2`、`--spec-mtp`、`--mtp-model`）、视觉输入（`--mmproj`）与显存调度选项见 [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)。在支持的 CUDA 模型上，多模态图片输入后同样可以使用原生 MTP 或 DFlash 2。
 

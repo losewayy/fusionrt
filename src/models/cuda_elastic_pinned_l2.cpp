@@ -242,7 +242,7 @@ void ElasticPinnedL2::release() {
 }
 
 int32_t ElasticPinnedL2::acquire_swap_spare() noexcept {
-    if (!active() || packing()) return -1;
+    if (!enabled() || packing()) return -1;
     std::lock_guard lock(mu_);
     if (swap_free_slots_.empty()) return -1;
     const int32_t slot = swap_free_slots_.back();

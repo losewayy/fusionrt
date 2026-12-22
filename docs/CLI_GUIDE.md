@@ -18,7 +18,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
-| **弹性主机锁页二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；按实时可用内存比例自动锁定热专家至主机锁页内存并走 Direct I/O，不撑爆系统页面缓存，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0` 或 `--no-pin-l2` |
+| **弹性主机锁页二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；双层弹性主机 L2 按实时可用内存锁定热专家并走 Direct I/O，配合 L1↔L2 换出回收，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0` 或 `--no-pin-l2` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
@@ -44,13 +44,13 @@ fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 26
 
 ### Swift-Qwen4 混合量化版
 
-以下命令使用普通自回归解码。指定包含配置、分词器和全部分片的原始目录，`--kv-dtype nvfp4` 只指定 KV 缓存格式。专家层保留各自的 NVFP4 或 FP8 权重。
+以下命令使用普通自回归解码；追加 `--dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2` 可启用投机解码。指定包含配置、分词器和全部分片的原始目录，`--kv-dtype nvfp4` 只指定 KV 缓存格式。专家层保留各自的 NVFP4 或 FP8 权重，其中 FP8 专家在 CPU、CUDA Tensor Core 与 L1/L2 缓存间统一采用零膨胀 128 B 对齐平面 `ChannelFp8` 布局，并配合双层弹性主机 L2 与 L1↔L2 换出回收。
 
 ```sh
 fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --kv-dtype nvfp4 --max-seq 262144
 ```
 
-在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用 FP8 分组预填与解码加速，基础文本、视觉、工具调用、[多轮缓存回放](#多轮-agent-缓存回归)及 RadixArk DFlash 2 基础冒烟（`3/3`）均已通过；256K 满长任务和与原版 Qwen4 的长任务质量对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
+在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用 FP8 分组预填与解码加速，基础文本、视觉、工具调用及[多轮缓存回放](#多轮-agent-缓存回归)均已通过；配合 RadixArk DFlash 2 在短上下文与 14K 上下文下实测均快于自回归解码，但 256K 满长任务质量和与原版 Qwen4 的长任务对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
 
 ---
 
@@ -331,7 +331,7 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
 | `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
-| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的弹性主机锁页二级缓存（Direct I/O 直读权重，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收 |
+| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的双层弹性主机锁页 L2 缓存（Direct I/O 直读权重，配合 L1↔L2 换出回收，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
 | `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹，summary 行含路由熵 `H`、`unique_experts` 与 `expert_coverage` | 仅离线采样用，开启会关闭连续合批。采集热度表务必配合采样解码（`run` 传 `--temp 1.0`，`serve` 请求带 `temperature 1.0`）：默认 greedy（temp 0）会循环复读，制造假高命中率误导 `--moe-route-profile` 排布；temp 0 时 CLI 会打印提示 |
 
@@ -388,10 +388,13 @@ fusionrt run --backend cuda --chatml --model /models/Qwen4-35B-A3B-UD-Q4_K_M-000
 
 CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA 的生产 INT8 MMQ 候选核。将结果通过 `inferpeak --backend cuda --device 0 --calibrate --mmq-measurements mmq.json --export-profile profile.json` 导入同一张卡的画像。调度器只使用匹配格式、矩阵尺寸和 L2 驻留条件的测量。
   - MoE 的 `moe_host_ms` 分开记录输入等待、冷权重打包和提交、CPU 投影、动态缓存换入。它们可能与 GPU 工作重叠，不应和 event 时间直接相加。`cpu_weight_scans` 按实际布局和 tile 次数估算权重扫描字节，不是 DDR 硬件计数；`routes.cold` 包含 `routes.cpu` 和 `routes.streamed`。
+- **`[experimental]` 虚拟循环层（`--experimental-loop-layers`）**：`--experimental-loop-layers START:END[:REPEATS[:LAMBDA[:pin]]]`（默认关闭，仅 CUDA，支持 `run`、`serve`、`eval-ppl` 和 `eval-logits`）。按虚拟执行轨迹额外重复执行物理层 `[START, END]` 共 `REPEATS` 次（总执行 `1 + REPEATS` 次，省略时默认 `1`，`0` 关闭）。重复轮次使用独立的 KV/GDN/QSA 槽位且不覆盖第 0 轮时序状态；`LAMBDA`（有限正数，默认 `1.0`）控制重复块末尾的残差混合系数，可选 `:pin` 在重复轮次复用第 0 轮 MoE 路由。与 `--dflash2`、`--spec-mtp`、`--mtp-model` 和 `--fit` 互斥（需加 `--no-fit`），且所选区间不能包含共享 KV 或被其他层作为 KV 来源。注意：未配合训练好的循环适配器时，对预训练权重直接做零样本循环执行会同时增加延迟并损害真实任务质量，仅用于实验验证。
 - **环境变量**：
   - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
+  - `FUSIONRT_SPEC_PROFILE=1`：默认关闭（零开销）、显式设为 `1` 时启用的投机解码诊断分析器；解码/验证结束后向 `stderr` 输出 `[SPEC_PROFILE]` 的草稿、分池（VRAM/CPU/L2/mmap 命中、去重比、等待耗时、换入字节）和分宽度（`M=1..8`）统计。正式计速前请移除。
+  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：显式设为 `1` 时，配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph（默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
 
 ---
 

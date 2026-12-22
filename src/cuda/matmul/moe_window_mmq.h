@@ -33,12 +33,7 @@ constexpr int grouped_tile_rows(int rows, int routes, int slots, int hidden, int
 }
 }  // namespace nvfp4_sm120
 
-#ifdef __CUDACC__
-__host__ __device__
-#endif
-inline constexpr size_t channel_fp8_planar_bytes(size_t rows, size_t cols) noexcept {
-    return rows * cols + ((rows * sizeof(float) + 127u) & ~size_t{127});
-}
+using fusionrt::channel_fp8_planar_bytes;
 
 struct MoeExpertStrides {
     size_t gate = 0;  // Optional explicit per-expert bytes (0 = derive from shape/layout)
