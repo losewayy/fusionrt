@@ -187,6 +187,7 @@ struct CudaMoePool {
     CpuMoeWorkspace* async_cpu_ws_ = nullptr;
     std::atomic<bool> async_cpu_q8_{true};
     bool async_step_in_flight = false;
+    bool async_step_spec_profile = false;
     bool profile_async_wait = false;
     bool preserve_ranks = false;
     std::array<uint64_t, 2> profiled_wait_ns{}, profiled_cpu_misses{}, profiled_pcie_hits{};

@@ -1900,6 +1900,9 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
         if (async_dispatcher) async_dispatcher->set_pool_active(this, true);
     }
     async_step_in_flight = true;
+    // The final prefill tile can be consumed by the first decode step.
+    // Attribute work at launch, without draining the ring at the phase boundary.
+    async_step_spec_profile = ctx.spec_profile.enabled;
     if (prefetch) prefetch->begin(*this);
 }
 
@@ -1948,7 +1951,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     // Record per-pool and per-width speculative profiling BEFORE on_layer_step_begin
     // publishes any completed swaps, so expert_to_slot matches the finished dispatch.
     CudaSpecPoolProfile* spec_pp = nullptr;
-    if (ctx.spec_profile.enabled) {
+    if (async_step_spec_profile && ctx.spec_profile.enabled) {
         spec_pp = ctx.spec_profile.find_or_add_pool(
             this, dtype_gate, static_cast<int>(L), l1_slots, pinned_l2.ready_slots(), slot_weight_bytes());
         if (spec_pp) {
