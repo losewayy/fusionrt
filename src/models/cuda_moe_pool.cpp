@@ -2233,13 +2233,15 @@ bool CudaMoePool::poll_async_layer(int l) {
             if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
         }
         if (m->keep_ranks) {
-            mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
-            if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk ||
-                !async_cpu_workers_ || async_cpu_workers_->count() < 2)
+            if (mapped_fp8) mapped_fp8.gate_up_chunk = cpu_moe_ranked_fp8_gate_up(cpu_mode);
+            else mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
+            const bool ready = mapped_fp8 ? mapped_fp8.gate_up_chunk && mapped_fp8.down_chunk
+                                          : mapped && mapped.gate_up_chunk && mapped.down_chunk;
+            if (!ready || !async_cpu_workers_ || async_cpu_workers_->count() < 2)
                 throw std::logic_error("Mapped expert execution changed during inference");
         }
         std::span<float> rank_output;
-        if (m->keep_ranks && m->M > 1 && m->M <= 8 && m->K <= 8 && mapped.rows &&
+        if (m->keep_ranks && m->M > 1 && m->M <= 8 && m->K <= 8 && (mapped.rows || mapped_fp8.rows) &&
             layer->cpu_down_w.desc.shape[2] <= 16384) {
             if (!async_ring->host_ranks() || m->K > async_ring->max_k() ||
                 m->M > cuda_ops::kMoeAsyncMaxM)

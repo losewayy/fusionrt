@@ -830,6 +830,14 @@ CpuMoeMappedFp8::GateUpChunk cpu_moe_mapped_fp8_gate_up_chunk(CpuMoeMode mode) {
     return nullptr;
 }
 
+CpuMoeMappedFp8::GateUpChunk cpu_moe_ranked_fp8_gate_up(CpuMoeMode mode) {
+    if (mode == CpuMoeMode::Scalar) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_ranked_fp8_gate_up();
+#endif
+    return nullptr;
+}
+
 CpuMoeMappedFp8::DownChunk cpu_moe_mapped_fp8_down_chunk(CpuMoeMode mode) {
     if (mode == CpuMoeMode::Scalar) return nullptr;
 #ifdef FUSIONRT_CPU_MOE_AVX512
@@ -1014,8 +1022,10 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     constexpr int kPipelinedMappedMaxRows = MappedRankWorkspace::rows;
     constexpr int kPipelinedMappedMaxRoutes = MappedRankWorkspace::routes;
     constexpr size_t kPipelinedMappedDotLimit = MappedRankWorkspace::bytes;
+    const bool can_publish_ranks = mapped ? mapped.rows && mapped.down_chunk
+        : mapped_fp8 && mapped_fp8.rows && mapped_fp8.gate_up_chunk && mapped_fp8.down_chunk;
     if (!rank_output.empty() &&
-        (!mapped || !mapped.rows || !mapped.down_chunk || !workers || workers->count() < 2 ||
+        (!can_publish_ranks || !workers || workers->count() < 2 ||
          rows < 2 || rows > kPipelinedMappedMaxRows || top_k < 1 || top_k > 8 ||
          rows * top_k > kPipelinedMappedMaxRoutes || hidden <= 0 || inter <= 0 || inter > 16384 ||
          (rows > 8 && rank_output.size_bytes() > kPipelinedMappedDotLimit) ||

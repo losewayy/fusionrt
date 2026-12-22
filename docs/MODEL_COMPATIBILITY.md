@@ -101,6 +101,8 @@ CUDA can load the original `primitive-ai/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE
 
 The FP8 path requires E4M3 weights, one finite positive FP32 multiplier per output row (`weight_scale` shaped `[rows, 1]`), and projection input widths divisible by 128. This layout differs from block-scaled `weight_scale_inv` above. The model card describes per-token FP8 activations. FusionRT does not apply dynamic per-token FP8 activation quantization on this path. Logit parity with that recipe remains unverified. Mixed NVFP4/FP8 banks now execute through unified float grouped prefill with fused planar `ChannelFp8` Gate+Up+activation / BF16 down-projection Tensor Core prefill, hardware FP8 CUDA decode with M=2..8 verify dedup, and zero-copy AVX-512/AVX2 CPU cold-expert execution.
 
+For short mixed-device calls (1–8 rows), the read-only expert cache can retain each router rank until the final sum. This requires separate planar gate and up matrices, SiLU, the AVX-512 VNNI CPU chunks and a direct slot map. CPU and CUDA use the same FP32 accumulation order and activation. On the 12 GB RTX 5070 Ti Laptop, a 45-position Swift replay produced bit-identical logits with FP8 promotion enabled and disabled. This check covers changes in expert placement; other CPU backends and long prefill use different kernels.
+
 On an RTX 5070 Ti Laptop with 12 GB VRAM, serving passed a text calculation, a two-color image check, a tool call with an integer argument, a 14-request synthetic agent replay (128 log records, two images, cancellation and retry), and a basic RadixArk DFlash 2 smoke check (`3/3`). These checks establish basic functionality. Full 256K context and long-task quality comparison against original Qwen4 remain unverified for this checkpoint.
 
 ---

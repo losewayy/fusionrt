@@ -25,6 +25,9 @@ struct RankedMoe {
     const uint8_t* down;
     const float* gate_scale;
     const float* up_scale;
+    // Planar channel-scaled E4M3 uses FP32 inputs and per-row scales
+    // inside each slot, in addition to any per-expert projection scales.
+    bool channel_fp8 = false;
 
     bool supported(size_t gate_bytes, size_t up_bytes, size_t down_bytes) const;
     float* project(CudaArena& scratch, const float* input, cudaStream_t stream) const;

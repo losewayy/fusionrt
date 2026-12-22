@@ -144,7 +144,7 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
         ctx.kv_dtype() == DType::F32)
         return false;
     const auto& pool = *pools.front();
-    if (!ranked_moe::can_allocate(pool, ctx) || pool.prefetch || pool.prefill_active ||
+    if (pool.dtype_gate != DType::NVFP4 || !ranked_moe::can_allocate(pool, ctx) || pool.prefetch || pool.prefill_active ||
         pool.prefill_restore_failed || pool.layers.size() != layers.size()) return false;
     cudaStreamCaptureStatus capture{};
     FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));

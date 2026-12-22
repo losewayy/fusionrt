@@ -188,6 +188,7 @@ CpuMoeMappedFp8::Dot cpu_moe_scalar_mapped_fp8_dot();
 CpuMoeMappedFp8::Dot cpu_moe_mapped_fp8_dot(CpuMoeMode mode);
 CpuMoeMappedFp8::Rows cpu_moe_mapped_fp8_rows(CpuMoeMode mode);
 CpuMoeMappedFp8::GateUpChunk cpu_moe_mapped_fp8_gate_up_chunk(CpuMoeMode mode);
+CpuMoeMappedFp8::GateUpChunk cpu_moe_ranked_fp8_gate_up(CpuMoeMode mode);
 CpuMoeMappedFp8::DownChunk cpu_moe_mapped_fp8_down_chunk(CpuMoeMode mode);
 
 using CpuMoeBlockNvfp4GateUpChunk = void (*)(
@@ -275,6 +276,7 @@ CpuMoeMappedFp8::Rows cpu_moe_avx2_mapped_fp8_rows();
 CpuMoeMappedFp8::Dot cpu_moe_avx512_mapped_fp8_dot();
 CpuMoeMappedFp8::Rows cpu_moe_avx512_mapped_fp8_rows();
 CpuMoeMappedFp8::GateUpChunk cpu_moe_avx512_mapped_fp8_gate_up_chunk();
+CpuMoeMappedFp8::GateUpChunk cpu_moe_avx512_ranked_fp8_gate_up();
 CpuMoeMappedFp8::DownChunk cpu_moe_avx512_mapped_fp8_down_chunk();
 #endif
 

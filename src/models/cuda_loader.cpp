@@ -866,8 +866,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.readonly_cache = readonly_cache;
-            p.preserve_ranks = cfg_out.qwen4exp.enabled() && b.key.up1 > 0 &&
-                b.key.gu_dt == DType::NVFP4 && b.key.up_dt == DType::NVFP4 && b.key.d_dt == DType::NVFP4;
+            p.preserve_ranks = b.key.up1 > 0 && b.key.gu_dt == b.key.up_dt && b.key.gu_dt == b.key.d_dt &&
+                ((cfg_out.qwen4exp.enabled() && b.key.gu_dt == DType::NVFP4) ||
+                 (!b.key.geglu && b.key.gu_dt == DType::F8_E4M3_SCALED &&
+                  b.key.unit_u > 0));
             p.E = b.key.E;
             p.l1_slots = b.total_slots;
             p.dtype_gate = b.key.gu_dt;

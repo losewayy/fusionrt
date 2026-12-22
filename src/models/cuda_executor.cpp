@@ -474,7 +474,8 @@ constexpr int kWindowPrefillRows = kMoePrefillLayerTileRows;
 bool ranked_prompt_ready(const CudaModelWeights& weights) {
     const auto& pools = weights.moe_pools();
     return !pools.empty() && std::ranges::all_of(pools, [](const auto& pool) {
-        return pool && pool->preserve_ranks && pool->async_ring && pool->async_ring->device_ranks();
+        return pool && pool->dtype_gate == DType::NVFP4 && pool->preserve_ranks &&
+               pool->async_ring && pool->async_ring->device_ranks();
     });
 }
 }  // namespace

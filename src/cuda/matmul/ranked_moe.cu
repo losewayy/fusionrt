@@ -5,6 +5,7 @@
 #include "packed_gemv_basis.cuh"
 #include "weight_tiles.cuh"
 #include "fusionrt/cuda_context.h"
+#include "fusionrt/packed_weight_source.h"
 #include "fusionrt/weight_codec.h"
 
 #include <stdexcept>
@@ -154,6 +155,108 @@ __device__ __forceinline__ void project_ranks(const RankedMoe& p, const int* ran
             if (!lane) out[ranks[j] * hidden + row] = v;
         }
     }
+}
+
+// The mapped AVX-512 kernel keeps one FMA chain per column modulo 16.
+// Each CUDA thread owns four consecutive chains. Keep the same power-of-two
+// scaling even at the edges of the float exponent range.
+constexpr int kFp8Owners = kLanes / 4;
+constexpr int kFp8Rows = kThreads / kFp8Owners;
+
+__device__ __forceinline__ float4 fp8_weights(const unsigned* w) {
+    const float4 v = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(__ldg(w));
+    return make_float4(v.x * 0x1p-8f, v.y * 0x1p-8f, v.z * 0x1p-8f, v.w * 0x1p-8f);
+}
+
+__device__ __forceinline__ void fp8_accumulate(float4& v, float4 w, float4 x) {
+    v.x = __fmaf_rn(w.x, x.x, v.x);
+    v.y = __fmaf_rn(w.y, x.y, v.y);
+    v.z = __fmaf_rn(w.z, x.z, v.z);
+    v.w = __fmaf_rn(w.w, x.w, v.w);
+}
+
+__device__ __forceinline__ float fp8_fold(float4 v) {
+    // Logical shifts 8,4 cross threads; shifts 2,1 are local.
+    #pragma unroll
+    for (int shift = 2; shift >= 1; shift /= 2) {
+        v.x = __fadd_rn(v.x, __shfl_down_sync(0xffffffffu, v.x, shift, kFp8Owners));
+        v.y = __fadd_rn(v.y, __shfl_down_sync(0xffffffffu, v.y, shift, kFp8Owners));
+        v.z = __fadd_rn(v.z, __shfl_down_sync(0xffffffffu, v.z, shift, kFp8Owners));
+        v.w = __fadd_rn(v.w, __shfl_down_sync(0xffffffffu, v.w, shift, kFp8Owners));
+    }
+    return __fadd_rn(__fadd_rn(v.x, v.z), __fadd_rn(v.y, v.w));
+}
+
+__device__ __forceinline__ float fp8_scale(float sum, float scale) {
+    const float eff = __fmul_rn(scale, 256.f);
+    return isfinite(eff) ? __fmul_rn(sum, eff) : __fmul_rn(__fmul_rn(sum, scale), 256.f);
+}
+
+template<bool Gate, int Width>
+__global__ void project_fp8(RankedMoe p, const float* input, float* out) {
+    int ranks[Width] = {static_cast<int>(blockIdx.y)};
+    const int id = p.ids[ranks[0]];
+    if (id < 0 || id >= p.experts) return;
+    const int slot = p.slots[id];
+    if (slot < 0) return;
+    int count = 1;
+    if constexpr (Width > 1) {
+        count = collect_ranks(p, id, ranks);
+        if (!count) return;
+    }
+    const int cols = Gate ? p.hidden : p.intermediate;
+    const int rows = Gate ? p.intermediate : p.hidden;
+    const int lane = threadIdx.x % kFp8Owners;
+    const int row = blockIdx.x * kFp8Rows + threadIdx.x / kFp8Owners;
+    const size_t offset = static_cast<size_t>(slot) * channel_fp8_planar_bytes(rows, cols);
+    const auto* first = (Gate ? p.gate : p.down) + offset;
+    const auto* w = reinterpret_cast<const unsigned*>(first + row * cols);
+    const unsigned* up = nullptr;
+    if constexpr (Gate) up = reinterpret_cast<const unsigned*>(p.up + offset + row * cols);
+    const float4* x[Width];
+    #pragma unroll
+    for (int i = 0; i < Width; ++i) {
+        if (i < count) x[i] = reinterpret_cast<const float4*>(
+            input + (Gate ? ranks[i] / p.top_k : ranks[i]) * cols);
+    }
+    float4 g[Width] = {}, u[Width] = {};
+    #pragma unroll 4
+    for (int col = lane; col < cols / 4; col += kFp8Owners) {
+        const float4 a = fp8_weights(w + col);
+        float4 b;
+        if constexpr (Gate) b = fp8_weights(up + col);
+        #pragma unroll
+        for (int i = 0; i < Width; ++i) {
+            if (i >= count) continue;
+            const float4 v = __ldg(x[i] + col);
+            fp8_accumulate(g[i], a, v);
+            if constexpr (Gate) fp8_accumulate(u[i], b, v);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < Width; ++i) {
+        if (i >= count) continue;
+        const float a = fp8_fold(g[i]);
+        float b;
+        if constexpr (Gate) b = fp8_fold(u[i]);
+        if (!lane) {
+            float v = fp8_scale(a, reinterpret_cast<const float*>(first + rows * cols)[row]);
+            if constexpr (Gate) {
+                const float uv = fp8_scale(b, reinterpret_cast<const float*>(p.up + offset + rows * cols)[row]);
+                v = moe_math::silu_up(__fmul_rn(v, p.gate_scale ? p.gate_scale[id] : 1.f),
+                                      __fmul_rn(uv, p.up_scale ? p.up_scale[id] : 1.f));
+            }
+            out[ranks[i] * rows + row] = v;
+        }
+    }
+}
+
+template<int Width>
+void launch_fp8(const RankedMoe& p, int ranks, const float* x, float* act, float* out, cudaStream_t stream) {
+    project_fp8<true, Width><<<dim3(p.intermediate / kFp8Rows, ranks), kThreads, 0, stream>>>(p, x, act);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    project_fp8<false, Width><<<dim3(p.hidden / kFp8Rows, ranks), kThreads, 0, stream>>>(p, act, out);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 constexpr int kPromptExperts = 256;
@@ -308,7 +411,15 @@ bool RankedMoe::supported(size_t gate_bytes, size_t up_bytes, size_t down_bytes)
     if (rows < 1 || rows > 8 || top_k < 1 || top_k > 64 / rows || top_k > experts ||
         hidden < 1 || hidden > 16384 || hidden % Codec::kBlockSize ||
         intermediate < 1 || intermediate > 16384 || intermediate % Codec::kBlockSize ||
-        !gate || !up || !down || !gate_scale || !up_scale || !ids || !weights || !slots) return false;
+        !gate || !up || !down || !ids || !weights || !slots) return false;
+    if (channel_fp8) {
+        constexpr int block = WeightCodec<DType::F8_E4M3_SCALED>::kBlockSize;
+        static_assert(block % kFp8Rows == 0);
+        return hidden % block == 0 && intermediate % block == 0 &&
+            gate_bytes == channel_fp8_planar_bytes(intermediate, hidden) && up_bytes == gate_bytes &&
+            down_bytes == channel_fp8_planar_bytes(hidden, intermediate);
+    }
+    if (!gate_scale || !up_scale) return false;
     const size_t bytes = static_cast<size_t>(hidden / Codec::kBlockSize) * intermediate * Codec::kBlockBytes;
     return gate_bytes == bytes && up_bytes == bytes && down_bytes == bytes;
 }
@@ -318,6 +429,12 @@ float* RankedMoe::project(CudaArena& scratch, const float* input, cudaStream_t s
     const int total = hidden * rows;
     auto* partials = static_cast<float*>(scratch.alloc(static_cast<size_t>(ranks) * hidden * sizeof(float)));
     auto workspace = scratch.scoped_rewind();
+    if (channel_fp8) {
+        auto* activations = static_cast<float*>(scratch.alloc(static_cast<size_t>(ranks) * intermediate * sizeof(float)));
+        if (rows == 1) launch_fp8<1>(*this, ranks, input, activations, partials, stream);
+        else launch_fp8<2>(*this, ranks, input, activations, partials, stream);
+        return partials;
+    }
     const size_t blocks = static_cast<size_t>(total + ranks * intermediate) / kGroup;
     auto* x = static_cast<BlockQ8_1*>(scratch.alloc(blocks * sizeof(BlockQ8_1)));
     auto* act = x + total / kGroup;
@@ -338,7 +455,7 @@ float* RankedMoe::project(CudaArena& scratch, const float* input, cudaStream_t s
 float* RankedMoe::project_group(CudaArena& scratch, const float* input, int count, cudaStream_t stream) const {
     // Bound both the device rank workspace and the caller's mapped host workspace.
     constexpr int max_rows = 320;
-    if (hidden != 2048 || intermediate != 512 || top_k != 8 || experts != kPromptExperts ||
+    if (channel_fp8 || hidden != 2048 || intermediate != 512 || top_k != 8 || experts != kPromptExperts ||
         rows != 8 || count < rows || count > max_rows || count % rows || !input ||
         reinterpret_cast<uintptr_t>(input) % alignof(float4) != 0 ||
         !slots || !ids || !weights || !gate || !up || !down || !gate_scale || !up_scale) return nullptr;

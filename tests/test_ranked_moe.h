@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/cuda_backend.h"
+#include "fusionrt/packed_weight_source.h"
 #include "../src/core/cpu_moe.h"
 #include "../src/core/moe_silu.h"
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
@@ -251,7 +252,71 @@ inline void prompt_groups(CudaContext& ctx) {
     }
 }
 
+// Exercise the actual CPU chunks and GPU projection, including repeated IDs,
+// different slot/expert order and non-square per-channel scale planes.
+inline void channel_fp8(CudaContext& ctx) {
+    const auto gate = cpu_moe_ranked_fp8_gate_up(CpuMoeMode::ParallelQ8_1);
+    const auto down = cpu_moe_mapped_fp8_down_chunk(CpuMoeMode::ParallelQ8_1);
+    if (!gate || !down) return;
+    constexpr int h = 256, mid = 128, k = 2, rows = 8;
+    constexpr auto gu = channel_fp8_planar_bytes(mid, h), dn = channel_fp8_planar_bytes(h, mid);
+    HostTensor planes({static_cast<int64_t>(k * (gu * 2 + dn) / sizeof(float))}, DType::F32);
+    auto* base = planes.storage.data();
+    uint32_t seed = 13;
+    for (int i = 0; i < 3 * k; ++i) {
+        auto* w = base + (i < 2*k ? i * gu : 2*k * gu + (i - 2*k) * dn);
+        for (int j = 0; j < h * mid; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            w[j] = static_cast<uint8_t>(((seed >> 24) & 128) | ((seed >> 16) % 127));
+        }
+        auto* scales = reinterpret_cast<float*>(w + h * mid);
+        for (int j = 0; j < (i < 2*k ? mid : h); ++j) scales[j] = (1 + (i + j) % 7) * 0.00031f;
+    }
+    HostTensor x({rows, h}, DType::F32), ids({rows, k}, DType::I32), slots({k}, DType::I32);
+    HostTensor scales({k}, DType::F32), weights({rows, k}, DType::F32);
+    for (int i = 0; i < rows * h; ++i) x.data<float>()[i] = (i % 43 - 21) * 0.0367f;
+    for (int i = 0; i < rows * k; ++i) ids.data<int32_t>()[i] = i % k;
+    for (int i = 0; i < k; ++i) {
+        slots.data<int32_t>()[i] = k - i - 1;
+        scales.data<float>()[i] = 0.73f + i;
+    }
+    const auto data = ctx.upload(planes, false), dx = ctx.upload(x, false), di = ctx.upload(ids, false);
+    const auto map = ctx.upload(slots, false), ds = ctx.upload(scales, false), dw = ctx.upload(weights, false);
+    const auto* g = data.ptr<uint8_t>();
+    for (int n : {1, 2, 5, rows}) {
+        auto& arena = ctx.scratch_arena();
+        auto scope = arena.scoped_rewind();
+        cuda_ops::RankedMoe op{h, mid, k, k, n, map.ptr<int32_t>(), di.ptr<int32_t>(), dw.ptr<float>(),
+            g, g + k * gu, g + 2*k * gu, ds.ptr<float>(), nullptr, true};
+        check(op.supported(gu, gu, dn) && !op.supported(gu, gu, gu), "Channel FP8 stride check");
+        auto* projected = op.project(arena, dx.ptr<float>(), ctx.stream());
+        std::vector<float> gpu(n * k * h), cpu(gpu.size()), hidden(n * mid);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.data(), projected, gpu.size() * sizeof(float),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        for (int e = 0; e < k; ++e) {
+            const int s = slots.data<int32_t>()[e];
+            const auto* a = base + s * gu;
+            const auto* b = a + k * gu;
+            const auto* c = base + 2*k * gu + s * dn;
+            const auto scale = [](const uint8_t* w) { return reinterpret_cast<const float*>(w + h * mid); };
+            const float* inputs[rows], *acts[rows];
+            float* temp[rows], *out[rows];
+            for (int t = 0; t < n; ++t) {
+                inputs[t] = x.data<float>() + t * h;
+                acts[t] = temp[t] = hidden.data() + t * mid;
+                out[t] = cpu.data() + (t * k + e) * h;
+            }
+            gate(a, scale(a), b, scale(b), inputs, h, n, 0, mid, 0, false, scales.data<float>()[e], 1.f, temp, false);
+            down(c, scale(c), acts, mid, n, 0, h, out, false);
+        }
+        check(std::memcmp(cpu.data(), gpu.data(), cpu.size() * sizeof(float)) == 0,
+              "Channel FP8 CPU/GPU projection mismatch");
+    }
+}
+
 inline void run(CudaContext& ctx) {
+    channel_fp8(ctx);
     check(cpu_moe_ranked_gate_up(CpuMoeMode::ParallelF32) == nullptr, "Incompatible CPU arithmetic");
     for (float v : {-100.f, -90.f, -88.75f, -80.f, -78.f, -9.f, -2.f, -0.125f, 0.f, 1.f, 7.f, 23.f}) {
         const double expected = 0.75 * v / (1.0 + std::exp(-static_cast<double>(v)));
