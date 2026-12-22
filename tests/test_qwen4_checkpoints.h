@@ -224,12 +224,19 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     auto continued = left;
     continued.push_back(21);
     prefill(continued, static_cast<int>(left.size()));
+    auto* index = CudaReviewTestAccess::expand_qsa_for_test(ctx, cached);
     cached.sleep_cuda(ctx);
+    if (index && index->backed_bytes() != index->backing_for_cells(0))
+        throw std::runtime_error("Sleeping left the old QSA tail mapped");
     const auto sleeping = cached.cuda_cache_memory();
     if (!cached.wake_cuda(ctx) || !sleeping.host_ssm_bytes)
         throw std::runtime_error("Qwen4Exp sleep must preserve checkpoints in host memory");
     auto final_prompt = continued;
     final_prompt.push_back(22);
+    if (index) {
+        // A dormant index must be restored, never mistaken for live append state.
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(index->base(), 0xff, index->backed_bytes(), ctx.stream()));
+    }
     const auto final_logits = prefill(final_prompt, static_cast<int>(continued.size()));
 
     cold.prefill_cached_cuda(ctx, continued, true, nullptr, nullptr, nullptr, nullptr, 0, embeds);

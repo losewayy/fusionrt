@@ -72,6 +72,42 @@ bool CudaReviewTestAccess::demote_archive(FusionModel& model) {
         });
 }
 
+VmmElasticKv* CudaReviewTestAccess::expand_qsa_for_test(CudaContext& ctx, FusionModel& model) {
+    if (!VmmElasticKv::is_supported(ctx.info().device_id)) return nullptr;
+    // Keep the tiny fixture's real keys but simulate an earlier long turn
+    // using driver-backed pages. No need to prefill a million synthetic rows.
+    auto& manager = *model.sessions_;
+    auto& slot = manager.active();
+    auto& index = slot.qwen4exp.qsa.at(0);
+    const auto row = static_cast<size_t>(index.pooled_k.shape[1]) * sizeof(float);
+    auto bank = std::make_shared<VmmElasticKv>();
+    VmmElasticKv::Config config;
+    config.cell_bytes = row;
+    config.initial_cells = config.fixed_cells = static_cast<int>(index.pooled_k.shape[0]);
+    config.max_cells = static_cast<int>((size_t{16} << 20) / row);
+    config.device = ctx.info().device_id;
+    if (!bank->init(config)) throw std::runtime_error(bank->status());
+    const auto base = bank->backed_bytes();
+    int checks = 0;
+    index.pooled_k_vmm = bank;
+    manager.ensure_qsa_backing(slot, config.max_cells, [&](size_t, bool) { ++checks; });
+    if (checks != 1 || bank->backed_bytes() <= base || bank->backing_for_cells(0) != base)
+        throw std::runtime_error("QSA side state did not share the KV growth and fixed backing contract");
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(bank->base(), index.pooled_k.ptr(), index.pooled_k.nbytes(),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+    ctx.synchronize();
+    index.pooled_k.data = bank->base();
+    const auto full = bank->backed_bytes();
+    auto checkpoints = std::exchange(slot.checkpoints, {});
+    manager.trim_sleeping_qsa(slot);
+    slot.checkpoints = std::move(checkpoints);
+    if (bank->backed_bytes() > full || bank->backed_cells() < manager.qsa_cells(slot.qwen4exp.committed_tokens) ||
+        !slot.qwen4exp.committed_tokens)
+        throw std::runtime_error("Sleeping without a checkpoint lost the live QSA state");
+    if (!bank->ensure_cells(config.max_cells)) throw std::runtime_error(bank->status());
+    return bank.get();
+}
+
 void CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(
     CudaContext& ctx, FusionModel& model, const std::vector<int32_t>& prefix,
     std::span<const InputEmbedding> embeds) {

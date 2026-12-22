@@ -46,6 +46,7 @@ using namespace fusionrt;
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
+class VmmElasticKv;
 struct CudaReviewTestAccess {
     static auto& instantiate(CudaGraphExec& graph) { return graph.instantiate_; }
     static decltype(CudaKvPool::allocate_)& allocator(FusionModel& model);
@@ -55,6 +56,7 @@ struct CudaReviewTestAccess {
     static size_t& checkpoint_host_budget(FusionModel& model);
     static void disable_checkpoint_storage(FusionModel& model);
     static void verify_local_prefix(CudaContext&, FusionModel&);
+    static VmmElasticKv* expand_qsa_for_test(CudaContext&, FusionModel&);
     static CudaGraphExec& graph(FusionModel& model);
     static void verify_archives(FusionModel&, size_t count, int shared_tokens = 0);
     static bool has_archive(FusionModel&, const std::vector<int32_t>&);

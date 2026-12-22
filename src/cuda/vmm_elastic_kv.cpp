@@ -146,6 +146,7 @@ bool VmmElasticKv::init(const Config& config) {
     status_ = "reserved";
     const int initial = std::min(config_.initial_cells, config_.max_cells);
     const int fixed = std::clamp(config_.fixed_cells, 0, initial);
+    config_.fixed_cells = fixed;
     if (fixed > 0) {
         const size_t fixed_bytes = std::min(
             align_up(static_cast<size_t>(fixed) * config_.cell_bytes, granularity_), reserve_bytes_);
@@ -196,7 +197,7 @@ size_t VmmElasticKv::device_free_bytes() const {
 
 size_t VmmElasticKv::backing_for_cells(int cells) const {
     if (!supported_ || !va_) return 0;
-    cells = std::clamp(cells, 0, config_.max_cells);
+    cells = std::clamp(cells, config_.fixed_cells, config_.max_cells);
     const auto target = std::min(
         align_up(static_cast<size_t>(cells) * config_.cell_bytes, granularity_), reserve_bytes_);
     if (target >= backed_bytes_) return target;
@@ -247,7 +248,7 @@ bool VmmElasticKv::ensure_cells(int target_cells, size_t keep_free_bytes) {
 
 bool VmmElasticKv::shrink_to_cells(int target_cells) {
     if (!supported_ || !va_) return false;
-    target_cells = std::clamp(target_cells, 0, config_.max_cells);
+    target_cells = std::clamp(target_cells, config_.fixed_cells, config_.max_cells);
     const size_t target = std::min(
         align_up(static_cast<size_t>(target_cells) * config_.cell_bytes, granularity_), reserve_bytes_);
     const ContextGuard guard(context_);

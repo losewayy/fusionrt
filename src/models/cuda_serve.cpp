@@ -211,7 +211,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     turn.pos == opts.prefix_anchor_tokens && !sessions_->pin_checkpoint(opts.prefix_anchor_tokens)) {
                     executor_->save_prefix_checkpoint(ctx, turn.pos, nullptr, true);
                 }
-            } else sessions_->reset_kv_and_state(ctx);
+            } else sessions_->reset_kv_and_state(ctx, stats.prompt_tokens);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.progress.enabled()) turn.progress.start(turn.pos);
             if (turn.graph && (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&

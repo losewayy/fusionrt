@@ -251,7 +251,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (draft && draft != this) draft_moe_step.emplace(ctx, *draft->weights_);
     if (keep_state) sessions_->clear_cuda_history();
     else if (!reuse) {
-        sessions_->reset_kv_and_state(ctx);
+        sessions_->reset_kv_and_state(ctx, prompt_len);
         if (provider) (void)provider->rewind_to({});
         for (const auto& p : weights_->moe_pools()) {
             if (p) p->has_decoded_ = false;
@@ -343,7 +343,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             try {
                 if (reuse) draft_cached = draft->executor_->prefill_draft_cached(ctx, tokens, use_fused, options.cancel);
                 else {
-                    draft->sessions_->reset_kv_and_state(ctx);
+                    draft->sessions_->reset_kv_and_state(ctx, prompt_len);
                     draft->executor_->execute_prefill_chunks(ctx, tokens.data(), prompt_len, 0, use_fused,
                                                              nullptr, nullptr, false, false, {}, options.cancel);
                 }

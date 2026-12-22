@@ -144,7 +144,7 @@ public:
         return index < cuda_slots_.size() && cuda_slots_[index] && cuda_slots_[index]->leased_pages;
     }
     void zero_cuda_gdn(CudaContext&);
-    void reset_kv_and_state(CudaContext&);
+    void reset_kv_and_state(CudaContext&, int next_tokens = 0);
     void invalidate_qwen4exp_graphs();
     void adjust_elasticity(CudaContext&);
     void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing,
@@ -248,7 +248,11 @@ private:
     size_t qsa_checkpoint_layers(const CudaSession&, bool include_mtp) const;
     size_t qsa_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
     bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp) const;
-    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&, const uint8_t* host_override = nullptr) const;
+    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&, const uint8_t* host_override = nullptr);
+    int qsa_cells(int tokens) const;
+    void ensure_qsa_backing(CudaSession&, int, const std::function<void(size_t, bool)>&);
+    size_t trim_qsa_backing(CudaSession&, int keep_tokens, CudaContext* pending = nullptr);
+    void trim_sleeping_qsa(CudaSession&);
     struct SnapshotStage {
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned{nullptr, cuda_host_free};
         std::vector<uint8_t> pageable;

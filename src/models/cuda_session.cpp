@@ -148,8 +148,12 @@ bool CudaSessionManager::checkpoint_complete(const CudaSession& slot, const GdnC
 }
 
 void CudaSessionManager::restore_checkpoint_state(CudaContext& ctx, CudaSession& slot,
-                                                  const GdnCheckpoint& entry, const uint8_t* host_override) const {
+                                                  const GdnCheckpoint& entry, const uint8_t* host_override) {
     const auto& snapshot = *entry.snapshot;
+    if (snapshot.qsa_bytes) {
+        const auto cells = qsa_cells(entry.tokens);
+        ensure_qsa_backing(slot, cells, kv_reclaimer(ctx, cells));
+    }
     const bool host = host_override || snapshot.on_host();
     const auto kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     const auto* src = host_override ? host_override : host ? snapshot.host_ptr() : snapshot.data.get();
@@ -163,13 +167,8 @@ void CudaSessionManager::restore_checkpoint_state(CudaContext& ctx, CudaSession&
         const auto pooled = static_cast<size_t>(entry.tokens / q4.qsa_block_tokens) * row_bytes;
         const auto tail = static_cast<size_t>(entry.tokens % q4.qsa_block_tokens) * row_bytes;
         src += snapshot.qsa_offset();
-        const int need_pools = entry.tokens / q4.qsa_block_tokens;
         for (size_t i = 0; i < snapshot.qsa_tail_rope.size(); ++i) {
             auto& qs = slot.qwen4exp.qsa[i];
-            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
-                if (!qs.pooled_k_vmm->ensure_cells(need_pools))
-                    throw std::runtime_error("Failed to grow QSA pooled_k VMM backing during checkpoint restore");
-            }
             copy(qs.pooled_k.ptr(), src, pooled);
             src += pooled;
             copy(qs.raw_tail_k.ptr(), src, tail);
@@ -820,6 +819,7 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
             break;
         }
         cuda_kv_pool_.truncate(victim->pages, 0);
+        trim_qsa_backing(*victim, 0, &ctx);
         victim->cached_tokens.clear();
         victim->cached_images.clear();
         victim->checkpoints.clear();
@@ -827,6 +827,7 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
     }
     ctx.synchronize();
     cuda_kv_pool_.release_unused_tail();
+    for (auto& slot : cuda_slots_) if (slot) trim_sleeping_qsa(*slot);
 }
 
 void CudaSessionManager::clear_cuda_history() {
@@ -854,6 +855,7 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
     const int target = image_prefix_boundary(images, std::min(limit, static_cast<int>(tokens.size())));
     if (target <= 0) {
         clear_cuda_history();
+        trim_qsa_backing(active(), 0);
         return false;
     }
     auto& slot = active();
@@ -867,17 +869,20 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
         }
         if (!best) {
             clear_cuda_history();
+            trim_qsa_backing(slot, 0);
             return false;
         }
         const int keep_tokens = best->tokens;
         SnapshotStage staged;
         if (best->snapshot->on_nvme() && !staged.read(*best->snapshot)) {
             clear_cuda_history();
+            trim_qsa_backing(slot, 0);
             return false;
         }
         restore_checkpoint_state(ctx, slot, *best, staged.bytes());
         ctx.synchronize();
         truncate(keep_tokens);
+        trim_qsa_backing(slot, keep_tokens);
         retain_tokens(tokens.first(keep_tokens), fused, images);
         return true;
     }
@@ -952,6 +957,7 @@ void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
     slot.last_used = ++slot_clock_;
     if (!keep_prefix) {
         cuda_kv_pool_.truncate(slot.pages, 0);
+        trim_qsa_backing(slot, 0);
         slot.cached_tokens.clear();
         slot.cached_images.clear();
         slot.checkpoints.clear();
@@ -1004,12 +1010,13 @@ void CudaSessionManager::invalidate_qwen4exp_graphs() {
     }
 }
 
-void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
+void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, int next_tokens) {
     clear_cuda_history();
     truncate(0);
     zero_cuda_gdn(ctx);
     invalidate_qwen4exp_graphs();
     ctx.synchronize();
+    trim_qsa_backing(active(), next_tokens);
 }
 
 void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing,
@@ -1137,8 +1144,7 @@ int CudaSessionManager::elastic_prefill_rows(int start, int count) const {
         const size_t slots = pool->max_l1_slots;
         room += (slots - std::min(slots, keep)) * pool->slot_weight_bytes();
     }
-    const int block = weights_.config().qwen4exp.qsa_block_tokens;
-    const auto side = extra_qsa_bytes(block > 0 ? 1 + (start + count - 1) / block : 0);
+    const auto side = extra_qsa_bytes(qsa_cells(start + count));
     const auto budget = floor + (room - std::min(room, side));
     return detail::prefill_phase_rows(start, count, sweep, kKvPageTokens, cuda_kv_page_bytes(), budget);
 }
@@ -1394,25 +1400,9 @@ std::function<void(size_t, bool)> CudaSessionManager::kv_reclaimer(CudaContext& 
 void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens) {
     if (nvme_blobs_) refresh_nvme_footprint();
     auto& slot = active();
-    const int qsa_bt = weights_.config().qwen4exp.qsa_block_tokens;
-    const int need_pools = qsa_bt > 0 && tokens > 0 ? 1 + (tokens - 1) / qsa_bt : 0;
+    const int need_pools = qsa_cells(tokens);
     const auto reclaim = kv_reclaimer(ctx, need_pools);
-    if (need_pools > 0 && !slot.qwen4exp.qsa.empty()) {
-        bool checked = false;
-        for (auto& qs : slot.qwen4exp.qsa) {
-            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
-                if (reclaim && !checked) {
-                    reclaim(cuda_kv_pool_.reserved_bytes(), false);
-                    checked = true;
-                }
-                if (!qs.pooled_k_vmm->ensure_cells(need_pools)) {
-                    if (reclaim) reclaim(cuda_kv_pool_.reserved_bytes(), true);
-                    if (!qs.pooled_k_vmm->ensure_cells(need_pools))
-                        throw std::runtime_error("Failed to grow QSA pooled_k VMM backing");
-                }
-            }
-        }
-    }
+    ensure_qsa_backing(slot, need_pools, reclaim);
     const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
     if (cuda_slots_.size() == 1) {
         for (;;) {
@@ -1465,6 +1455,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
             if (!evict_idle || evicted >= paused.size()) throw;
             auto& victim = *paused[evicted];
             cuda_kv_pool_.truncate(victim.pages, 0);
+            trim_qsa_backing(victim, 0, &ctx);
             victim.cached_tokens.clear();
             victim.cached_images.clear();
             victim.checkpoints.clear();
@@ -2018,6 +2009,10 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     }
     spill_orphaned_archive_pages(ctx);
     pending_archive_cow_ = prefix % kKvPageTokens != 0 && !archived_slots_.empty();
+    // The old history is now either archived or discarded. Reserve only what
+    // the incoming prompt can reuse, including the last incomplete block.
+    if (trim_qsa_backing(slot, length, &ctx) && has_elastic_vmm_pools())
+        promote_cuda_expert_slabs(ctx, length, weights_.borrowable_experts(), true);
     SnapshotStage staged;
     if (best.snapshot && best.snapshot->on_nvme() && !staged.read(*best.snapshot)) {
         prefix = 0;
@@ -2064,7 +2059,12 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
 
 CudaLoadSettings CudaSessionManager::load_settings() const {
     size_t releasable = cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_;
-    for (const auto& slot : cuda_slots_) if (slot) releasable += slot->storage.capacity();
+    for (const auto& slot : cuda_slots_) {
+        if (!slot) continue;
+        releasable += slot->storage.capacity();
+        for (const auto& qs : slot->qwen4exp.qsa)
+            if (qs.pooled_k_vmm) releasable += qs.pooled_k_vmm->backed_bytes();
+    }
     return {.requested_kv_bytes = requested_kv_budget_, .releasable_session_bytes = releasable,
             .commitment_tokens = kv_commitment_tokens_, .slots = num_slots(),
             .host_kv_budget_bytes = cuda_kv_pool_.host_budget_bytes(),
