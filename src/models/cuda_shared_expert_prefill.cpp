@@ -279,7 +279,7 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         const auto stride = strides(pool);
         auto* loc = pool.prefill_pinned_maps[0].get() + static_cast<size_t>(layer.pool_layer_index) * pool.E;
         int cold = 0;
-        int pinned_cold = 0;
+        int l2_cold = 0;
         const int pl = layer.pool_layer_index;
         for (int e = 0; e < pool.E; ++e) {
             const int slot = layer.expert_to_slot[static_cast<size_t>(e)];
@@ -287,19 +287,20 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
                 loc[e] = slot;
             } else {
                 loc[e] = ~cold++;
-                if (pl >= 0 && pool.pinned_l2.is_slot_pinned(pool.pinned_l2.slot_of(pl, e))) ++pinned_cold;
+                if (pl >= 0 && pool.pinned_l2.has(pl, e)) ++l2_cold;
             }
         }
         for (size_t p = 0; p < stride.size(); ++p) {
             if (static_cast<size_t>(cold) * stride[p] > plane_bytes_[p])
                 throw std::logic_error("Expert residency changed after sizing shared windows");
         }
-        // When the cold complement is already locked in pinned L2 RAM (canonical
-        // BlockNvfp4), keep streamed_layout = Other so upload_layer DMAs directly
-        // from pinned RAM with zero mmap faults, zero CPU encode, and zero OS
-        // page-cache bloat. Only use split ModelOptNvfp4 streaming when cold
-        // experts must be read directly from file mmap.
-        const bool prefer_pinned_l2 = (cold > 0 && pinned_cold * 2 >= cold);
+        // When the cold complement is already in host L2 (pinned DMA or anonymous
+        // CPU-L2 RAM, both canonical BlockNvfp4), keep streamed_layout = Other so
+        // upload_layer serves pinned hits via direct DMA and anonymous hits via
+        // RAM memcpy with zero SSD re-read, zero CPU encode, and zero page-cache
+        // bloat. Only use split ModelOptNvfp4 streaming when cold experts must
+        // be read directly from file mmap.
+        const bool prefer_pinned_l2 = (cold > 0 && l2_cold * 2 >= cold);
         if (!prefer_pinned_l2 &&
             layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
             layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
@@ -648,13 +649,13 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
                 entry.weights->expert_store->prefetch_cold(
                     {entry.host_locations, static_cast<size_t>(pool.E)});
             } else {
-                // Only prefetch cold experts missing from pinned L2; never fault
-                // already-pinned experts back into the OS page cache.
+                // Only prefetch cold experts missing from host L2 (pinned or
+                // anonymous CPU-L2 RAM); never fault cached experts back into
+                // the OS page cache.
                 std::vector<int32_t> unpinned_locs(static_cast<size_t>(pool.E), 0);
                 bool any_unpinned = false;
                 for (int e = 0; e < pool.E; ++e) {
-                    if (entry.host_locations[e] < 0 &&
-                        !pool.pinned_l2.is_slot_pinned(pool.pinned_l2.slot_of(pl, e))) {
+                    if (entry.host_locations[e] < 0 && !pool.pinned_l2.has(pl, e)) {
                         unpinned_locs[static_cast<size_t>(e)] = entry.host_locations[e];
                         any_unpinned = true;
                     }
@@ -733,8 +734,23 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
                 if (in_retired || in_active) {
                     int l = -1, e = -1;
                     GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-                    if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
-                        (in_retired ? copies_l2 : early_l2).push_back({dst, src, stride[p]});
+                    const int32_t l2_slot = pool.pinned_l2.slot_of(l, e);
+                    if (l2_slot >= 0 && pool.pinned_l2.is_slot_pinned(l2_slot)) {
+                        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
+                            (in_retired ? copies_l2 : early_l2).push_back({dst, src, stride[p]});
+                        } else {
+                            const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
+                            (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+                        }
+                    } else if (l2_slot >= 0) {
+                        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/false)) {
+                            (in_retired ? copies : early).push_back({
+                                dst, PackedWeightSource{std::span<const uint8_t>{src, stride[p]},
+                                                        /*file_backed=*/false}});
+                        } else {
+                            const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
+                            (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+                        }
                     } else {
                         const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
                         (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
@@ -751,12 +767,24 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
         for (const auto& c : early_l2) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.bytes, cudaMemcpyHostToDevice, copy_.get()));
         }
+        if (!early_l2.empty() && !early.empty()) {
+            // Flush WDDM user-mode queue so pinned-L2 H2D overlaps host staging.
+            const auto q_status = cudaStreamQuery(copy_.get());
+            if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+            else FUSIONRT_CUDA_CHECK(q_status);
+        }
         if (!early.empty()) cache->upload(early, copy_.get(), ExpertUploadPhase::Restore);
         if (!wait_previous()) return;
     }
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), retired.used.get(), 0));
     for (const auto& c : copies_l2) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.bytes, cudaMemcpyHostToDevice, copy_.get()));
+    }
+    if (!copies_l2.empty() && !copies.empty()) {
+        // Flush WDDM user-mode queue so pinned-L2 H2D overlaps host staging.
+        const auto q_status = cudaStreamQuery(copy_.get());
+        if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+        else FUSIONRT_CUDA_CHECK(q_status);
     }
     if (!copies.empty()) cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
     for (size_t di = 0; di < donors_.size(); ++di) {
@@ -818,8 +846,22 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
         if (slot.gid < 0 || slot.ready[p]) continue;
         int l = -1, e = -1;
         GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
-            direct_l2.push_back({base + i * step, src});
+        const int32_t l2_slot = pool.pinned_l2.slot_of(l, e);
+        if (l2_slot >= 0 && pool.pinned_l2.is_slot_pinned(l2_slot)) {
+            if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/true)) {
+                direct_l2.push_back({base + i * step, src});
+            } else {
+                const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
+                batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
+            }
+        } else if (l2_slot >= 0) {
+            if (const uint8_t* src = pool.pin_l2_ptr(l, e, p, /*require_pinned=*/false)) {
+                batch.push_back({base + i * step,
+                                 PackedWeightSource{std::span<const uint8_t>{src, step}, /*file_backed=*/false}});
+            } else {
+                const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
+                batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
+            }
         } else {
             const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
             batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
@@ -833,6 +875,12 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), done.get(), 0));
     for (const auto& c : direct_l2) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, step, cudaMemcpyHostToDevice, copy_.get()));
+    }
+    if (!direct_l2.empty() && !batch.empty()) {
+        // Flush WDDM user-mode queue so pinned-L2 H2D overlaps host staging.
+        const auto q_status = cudaStreamQuery(copy_.get());
+        if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+        else FUSIONRT_CUDA_CHECK(q_status);
     }
     if (!batch.empty()) pool.readonly_cache->upload(batch, copy_.get(), ExpertUploadPhase::Restore);
     // end_prefill still checks the original owner and a clean stream drain.
@@ -911,6 +959,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     }();
     const auto t_up0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     size_t l2_experts = 0;
+    size_t l2_ram_experts = 0;
     size_t l2_calls = 0;
     size_t l2_bytes = 0;
     std::vector<ExpertUpload> uploads;
@@ -932,17 +981,27 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             if (slot >= 0) continue;
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
             if (!native && pl >= 0) {
-                size_t slab_tail = 0;
-                if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail, /*require_pinned=*/true)) {
-                    ++l2_experts;
-                    if (run.can_extend(dst, src)) {
-                        run.bytes += stride[p];
-                        --run.remaining_slots;
-                    } else {
-                        flush_l2();
-                        run = {dst, src, stride[p], slab_tail};
+                const int32_t l2_slot = pool.pinned_l2.slot_of(pl, e);
+                if (l2_slot >= 0) {
+                    if (pool.pinned_l2.is_slot_pinned(l2_slot)) {
+                        size_t slab_tail = 0;
+                        if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail, /*require_pinned=*/true)) {
+                            ++l2_experts;
+                            if (run.can_extend(dst, src)) {
+                                run.bytes += stride[p];
+                                --run.remaining_slots;
+                            } else {
+                                flush_l2();
+                                run = {dst, src, stride[p], slab_tail};
+                            }
+                            continue;
+                        }
+                    } else if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, nullptr, /*require_pinned=*/false)) {
+                        ++l2_ram_experts;
+                        uploads.push_back({dst, PackedWeightSource{
+                            std::span<const uint8_t>{src, stride[p]}, /*file_backed=*/false}});
+                        continue;
                     }
-                    continue;
                 }
             }
             if (native) {
@@ -960,6 +1019,13 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
         flush_l2();
     }
     if (!uploads.empty()) {
+        if (l2_calls > 0) {
+            // Flush WDDM user-mode queue so pinned-L2 H2D DMAs start on PCIe
+            // in parallel with CPU memcpy / SSD packing inside upload().
+            const auto q_status = cudaStreamQuery(stream);
+            if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+            else FUSIONRT_CUDA_CHECK(q_status);
+        }
         // prefetch_mmap_loop skips the first layer. For subsequent raw planes
         // reuse the file mapping instead of reading the same ranges with direct I/O.
         // Encoded source sizes need not fit the destination window.
@@ -977,8 +1043,8 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     else FUSIONRT_CUDA_CHECK(status);
     if (pprof && (job == 0 || job == layers_.size() / 2 || job + 1 == layers_.size())) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count();
-        std::fprintf(stderr, "[PP_UPLOAD job=%zu] l2_planes=%zu l2_calls=%zu l2_mib=%.1f fallback_planes=%zu host_ms=%.2f\n",
-                     job, l2_experts, l2_calls, static_cast<double>(l2_bytes) / (1024.0 * 1024.0),
+        std::fprintf(stderr, "[PP_UPLOAD job=%zu] l2_planes=%zu l2_ram_planes=%zu l2_calls=%zu l2_mib=%.1f fallback_planes=%zu host_ms=%.2f\n",
+                     job, l2_experts, l2_ram_experts, l2_calls, static_cast<double>(l2_bytes) / (1024.0 * 1024.0),
                      uploads.size(), ms);
     }
 }

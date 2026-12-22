@@ -957,6 +957,71 @@ void direct_io_l2_reader_and_parity() {
         check_format(DType::NVFP4_SCALED, 0.375f, test_encode_nvfp4_blocks<DType::NVFP4_SCALED>);
     }
 
+    // 3b. Cross-file & multi-plane overlapped dual-span ReadFile / pread parity.
+    {
+        constexpr int kPlanes = 4;
+        constexpr int64_t kRows = 16;
+        constexpr int64_t kCols = 256;
+        constexpr size_t kNumel = static_cast<size_t>(kRows * kCols);
+        constexpr size_t kValBytes = kNumel / 2;
+        constexpr size_t kScaleBytes = kNumel / 16;
+        constexpr size_t kValStridePad = 73;
+        constexpr size_t kScaleStridePad = 41;
+        const size_t vals_file_bytes = 97 + kPlanes * (kValBytes + kValStridePad);
+        const size_t scales_file_bytes = 63 + kPlanes * (kScaleBytes + kScaleStridePad);
+
+        std::vector<uint8_t> val_raw(vals_file_bytes);
+        for (size_t i = 0; i < vals_file_bytes; ++i) {
+            val_raw[i] = static_cast<uint8_t>((i * 59u + 23u) & 0xffu);
+        }
+        std::vector<uint8_t> scale_raw(scales_file_bytes);
+        for (size_t i = 0; i < scales_file_bytes; ++i) {
+            scale_raw[i] = static_cast<uint8_t>((i * 43u + 11u) & 0x7eu);
+        }
+        auto tmp_vals = TempMappedFile::create("dual_vals", val_raw);
+        auto tmp_scales = TempMappedFile::create("dual_scales", scale_raw);
+
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        for (int p = 0; p < kPlanes; ++p) {
+            const size_t v_off = 97 + static_cast<size_t>(p) * (kValBytes + kValStridePad);
+            const size_t s_off = 63 + static_cast<size_t>(p) * (kScaleBytes + kScaleStridePad);
+            const DType fmt = (p % 2 == 0) ? DType::NVFP4 : DType::NVFP4_SCALED;
+            const auto enc = (p % 2 == 0) ? test_encode_nvfp4_blocks<DType::NVFP4>
+                                          : test_encode_nvfp4_blocks<DType::NVFP4_SCALED>;
+            const float global = (p % 2 == 0) ? 1.0f : (0.25f + 0.125f * static_cast<float>(p));
+            const auto out_desc = Tensor::make_contiguous({kRows, kCols}, fmt, Backend::CPU);
+            const size_t out_bytes = out_desc.nbytes();
+            const size_t block_bytes = dtype_type_size(fmt);
+
+            PackedWeightSource src{tmp_vals.mapping.get() + v_off, tmp_scales.mapping.get() + s_off,
+                                   out_bytes, block_bytes, global, enc,
+                                   kValBytes, kScaleBytes, /*file_backed=*/true};
+            std::vector<uint8_t> direct_out(out_bytes, 0);
+            require(reader.pack_source(src, direct_out.data(), 0, out_bytes, scratch),
+                    "Cross-file dual-span pack_source must succeed via direct I/O");
+
+            std::vector<uint8_t> ref_out(out_bytes, 0);
+            src.pack(ref_out.data(), 0, out_bytes);
+            require(direct_out == ref_out,
+                    "Cross-file dual-span pack_source must match PackedWeightSource::pack() bit-for-bit");
+        }
+        require(reader.cached_file_count() == 2,
+                "Cross-file dual-span reader must cache both backing file handles");
+
+        // Mixed valid-file + synthetic-heap span must decline cleanly without corrupting outputs or handle state.
+        std::vector<uint8_t> heap_buf(64, 0x11);
+        const uint8_t* out_a = heap_buf.data();
+        const uint8_t* out_b = heap_buf.data();
+        require(!reader.read_two_views({tmp_vals.mapping.get() + 97, kValBytes}, scratch.values_buf,
+                                       heap_buf, scratch.scales_buf, scratch, out_a, out_b),
+                "read_two_views must decline when either span is non-file-backed");
+        require(out_a == nullptr && out_b == nullptr,
+                "read_two_views must null both output pointers on failure");
+        require(reader.cached_file_count() == 2,
+                "Declined mixed read_two_views must leave valid cached file handles healthy");
+    }
+
     // 4. Synthetic in-memory ExpertStore automatic fallback parity.
     {
         const auto desc = Tensor::make_contiguous({4, 2, 256}, DType::Q4_K, Backend::CPU);
@@ -1017,8 +1082,8 @@ void elastic_two_tier_l2_and_swap_recycling() {
     }
 
     constexpr int kLayers = 1;
-    constexpr int kExperts = 160;
-    constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 64 pinned + 64 anon
+    constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 128 pinned + 128 anon
+    constexpr int kExperts = kCandExperts + 32;
     const auto desc = Tensor::make_contiguous({kExperts, 2, 256}, DType::Q4_K, Backend::CPU);
     auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
     for (size_t i = 0; i < bytes->size(); ++i) {
@@ -1047,6 +1112,7 @@ void elastic_two_tier_l2_and_swap_recycling() {
 
     int pinned_hits = 0;
     int anon_hits = 0;
+    int slab_starts_checked = 0;
     int promo_e = -1;
     int32_t promo_slot = -1;
     int anon_e = -1;
@@ -1055,19 +1121,31 @@ void elastic_two_tier_l2_and_swap_recycling() {
         all_cands[static_cast<size_t>(e)] = e;
         const int32_t s = l2.slot_of(0, e);
         require(s >= 0, "Every candidate expert must be mapped in two-tier L2");
-        if (l2.ptr(0, e, 0, nullptr, /*require_pinned=*/true) != nullptr) {
+        size_t tail = 0;
+        const uint8_t* g_ptr = l2.ptr(0, e, 0, &tail, /*require_pinned=*/true);
+        if (g_ptr != nullptr) {
             ++pinned_hits;
             if (promo_e < 0) {
                 promo_e = e;
                 promo_slot = s;
             }
         } else {
-            require(l2.ptr(0, e, 0, nullptr, /*require_pinned=*/false) != nullptr,
+            g_ptr = l2.ptr(0, e, 0, &tail, /*require_pinned=*/false);
+            require(g_ptr != nullptr,
                     "Anonymous CPU-L2 slot must still be readable without require_pinned");
             ++anon_hits;
             if (anon_e < 0) anon_e = e;
         }
+        if (tail == static_cast<size_t>(ElasticPinnedL2::kSlabSlots - 1)) {
+            const uint8_t* d_ptr = l2.ptr(0, e, 2, nullptr, /*require_pinned=*/false);
+            require(reinterpret_cast<uintptr_t>(g_ptr) % 64 == 0 &&
+                    reinterpret_cast<uintptr_t>(d_ptr) % 64 == 0,
+                    "Single-alloc slab plane bases must be 64-byte aligned");
+            ++slab_starts_checked;
+        }
     }
+    require(slab_starts_checked == 2,
+            "Both pinned and anonymous slabs must publish exact kSlabSlots tail counts");
     require(pinned_hits == ElasticPinnedL2::kSlabSlots && anon_hits == ElasticPinnedL2::kSlabSlots,
             "Two-tier L2 must split candidate slabs cleanly between pinned and anonymous RAM");
 

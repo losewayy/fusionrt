@@ -121,17 +121,33 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
     // The pool's issuer runs decode packing while the CPU team computes misses.
     // Other phases have that team to themselves and can pack each slice in parallel.
     const bool parallel_pack = phase != ExpertUploadPhase::Decode;
+    constexpr size_t kPipelineChunkBytes = 16 * size_t{1024} * 1024;
+    static_assert(kPipelineChunkBytes <= slot_bytes);
+    size_t total_bytes = 0;
     for (const auto& copy : copies) {
         const auto& src = copy.source;
         if (!copy.destination || !src.values || src.empty() || !src.block_bytes ||
             src.block_bytes > slot_bytes || src.size() % src.block_bytes)
             throw std::invalid_argument("Invalid expert upload span");
+        if (total_bytes <= kPipelineChunkBytes) {
+            total_bytes += std::min(src.size(), kPipelineChunkBytes + 1 - total_bytes);
+        }
     }
+    // Cap bulk Prefill/Restore staging chunks to 16 MiB across >=4 slots so
+    // slot 0 starts PCIe DMA early instead of stalling until 64 MiB is packed.
+    // Single copies larger than 16 MiB expand their chunk up to slot_bytes.
+    const bool pipeline_chunks =
+        (phase == ExpertUploadPhase::Prefill || phase == ExpertUploadPhase::Restore) &&
+        slot_count >= 4 &&
+        total_bytes > kPipelineChunkBytes;
     size_t entry = 0, offset = 0;
     while (entry < copies.size()) {
         std::lock_guard lock(mutex_);
         auto& transfer = stats_.at(static_cast<size_t>(phase));
         auto& slot = acquire(transfer);
+        const size_t chunk_limit = pipeline_chunks
+            ? std::min(slot_bytes, std::max(kPipelineChunkBytes, copies[entry].source.size() - offset))
+            : slot_bytes;
         std::array<void*, max_copies> destinations{};
         std::array<void*, max_copies> sources{};
         std::array<size_t, max_copies> sizes{};
@@ -140,9 +156,9 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
         slot.task_count = 0;
         const auto pack_start = Clock::now();
         uint64_t direct_bytes = 0;
-        while (entry < copies.size() && used < slot_bytes && count < max_copies) {
+        while (entry < copies.size() && used < chunk_limit && count < max_copies) {
             const auto& copy = copies[entry];
-            const size_t remaining = std::min(copy.source.size() - offset, slot_bytes - used);
+            const size_t remaining = std::min(copy.source.size() - offset, chunk_limit - used);
             const size_t len = remaining - remaining % copy.source.block_bytes;
             if (!len) break;  // Leave an incomplete final block for the next slot.
             auto* host = slot.host.get() + used;
@@ -212,6 +228,13 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             }
             FUSIONRT_CUDA_CHECK(cudaEventRecord(slot.ready.get(), stream));
             slot.busy = true;
+            if (pipeline_chunks && entry < copies.size()) {
+                // Flush WDDM user-mode queue so this chunk's H2D starts on PCIe
+                // while CPU workers pack the next staging slot.
+                const auto q_status = cudaStreamQuery(stream);
+                if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+                else FUSIONRT_CUDA_CHECK(q_status);
+            }
         } catch (...) {
             // A later API error cannot cancel work already submitted.
             (void)cudaStreamSynchronize(stream);

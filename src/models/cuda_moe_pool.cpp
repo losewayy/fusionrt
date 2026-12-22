@@ -66,6 +66,29 @@ std::shared_ptr<int32_t> alloc_pinned_ints(size_t count) {
                                     [](int32_t* p) { (void)cuda_host_free(p); });
 }
 
+bool append_l2_ram_upload(std::vector<ExpertUpload>& copies, const CudaMoePool& pool,
+                          int pool_layer, int expert, int dst_slot, int capacity) {
+    if (pool_layer < 0 || dst_slot < 0 || dst_slot >= capacity) return false;
+    const int32_t l2_slot = pool.pinned_l2.slot_of(pool_layer, expert);
+    if (l2_slot < 0 || pool.pinned_l2.is_slot_pinned(l2_slot)) return false;
+    const std::array<const Tensor*, 3> planes{&pool.gpu_gate_up_w, &pool.gpu_up_w, &pool.gpu_down_w};
+    const std::array<size_t, 3> strides{pool.unit_gate, pool.unit_up, pool.unit_down};
+    std::array<const uint8_t*, 3> srcs{};
+    for (size_t p = 0; p < planes.size(); ++p) {
+        if (!strides[p]) continue;
+        srcs[p] = pool.pinned_l2.ptr(pool_layer, expert, p, nullptr, /*require_pinned=*/false);
+        if (!srcs[p]) return false;
+    }
+    for (size_t p = 0; p < planes.size(); ++p) {
+        if (!strides[p]) continue;
+        copies.push_back({
+            const_cast<uint8_t*>(planes[p]->ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * strides[p],
+            PackedWeightSource{std::span<const uint8_t>{srcs[p], strides[p]}, /*file_backed=*/false},
+        });
+    }
+    return true;
+}
+
 void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer, const CudaMoePool& pool,
                                 std::span<const int32_t> expert_ids, int dst_slot_start,
                                 cudaStream_t stream) {
@@ -78,7 +101,8 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
         for (int k = 0; k < n; ++k) {
             const int eid = expert_ids[static_cast<size_t>(k)];
             const int dst_slot = dst_slot_start + k;
-            if (!pool.try_copy_expert_from_pinned_l2(pool_layer, eid, dst_slot, cap, stream)) {
+            if (!pool.try_copy_expert_from_pinned_l2(pool_layer, eid, dst_slot, cap, stream) &&
+                !append_l2_ram_upload(copies, pool, pool_layer, eid, dst_slot, cap)) {
                 pool.append_readonly_upload(copies, layer, eid, dst_slot);
             }
         }
@@ -1110,7 +1134,8 @@ void CudaMoePool::issue_decode_upload() {
     // Phase B: H2D promote new experts into c.slot.
     const int cap = l1_slots + prefetch_slots;
     for (const auto& c : pending_commits) {
-        if (!try_copy_expert_from_pinned_l2(c.pool_layer, c.expert, c.slot, cap, swap_stream)) {
+        if (!try_copy_expert_from_pinned_l2(c.pool_layer, c.expert, c.slot, cap, swap_stream) &&
+            !append_l2_ram_upload(copies, *this, c.pool_layer, c.expert, c.slot, cap)) {
             append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
         }
     }
@@ -1649,6 +1674,18 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     } else {
         std::vector<ExpertUpload> copies;
         std::array<std::vector<ExpertUpload>, 3> by_plane;
+        std::array<PinnedL2Run, 3> l2_runs{};
+        const std::array<Tensor*, 3> planes{&gpu_gate_up_w, &gpu_up_w, &gpu_down_w};
+        const std::array<size_t, 3> strides{unit_gate, unit_up, unit_down};
+        size_t l2_dma_calls = 0;
+        auto flush_l2_plane = [&](size_t p) {
+            auto& run = l2_runs[p];
+            if (!run.bytes) return;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(run.dst, run.src, run.bytes,
+                                                cudaMemcpyHostToDevice, swap_stream));
+            ++l2_dma_calls;
+            run = {};
+        };
         uint8_t* staging_cursor = nullptr;
         for (int s = 0; s < l1_slots; ++s) {
             if (keep_slot[static_cast<size_t>(s)]) continue;
@@ -1661,42 +1698,58 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             const auto ready = shared ? shared->restored_planes(*this, s, gid) : std::array<bool, 3>{};
             const int32_t l2_slot = pinned_l2.slot_of(l, e);
             if (l2_slot >= 0 && pinned_l2.is_slot_pinned(l2_slot)) {
-                if (unit_gate > 0 && !ready[0]) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
-                        pin_l2_ptr(l, e, 0, /*require_pinned=*/true), unit_gate, cudaMemcpyHostToDevice, swap_stream));
-                }
-                if (unit_up > 0 && !ready[1]) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
-                        pin_l2_ptr(l, e, 1, /*require_pinned=*/true), unit_up, cudaMemcpyHostToDevice, swap_stream));
-                }
-                if (unit_down > 0 && !ready[2]) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
-                        pin_l2_ptr(l, e, 2, /*require_pinned=*/true), unit_down, cudaMemcpyHostToDevice, swap_stream));
+                for (size_t p = 0; p < 3; ++p) {
+                    if (!strides[p] || ready[p]) continue;
+                    size_t slab_tail = 0;
+                    uint8_t* dst = planes[p]->ptr<uint8_t>() + static_cast<size_t>(s) * strides[p];
+                    if (const uint8_t* src = pinned_l2.ptr(l, e, p, &slab_tail, /*require_pinned=*/true)) {
+                        auto& run = l2_runs[p];
+                        if (run.can_extend(dst, src)) {
+                            run.bytes += strides[p];
+                            --run.remaining_slots;
+                        } else {
+                            flush_l2_plane(p);
+                            run = {dst, src, strides[p], slab_tail};
+                        }
+                    } else if (readonly_cache && layer.expert_store) {
+                        by_plane[p].push_back({dst, layer.expert_store->expert(p, e)});
+                    }
                 }
             } else if (readonly_cache) {
-                if (!layer.expert_store) continue;
-                if (unit_gate && !ready[0])
-                    by_plane[0].push_back({gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
-                                           layer.expert_store->expert(0, e)});
-                if (unit_up && !ready[1])
-                    by_plane[1].push_back({gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
-                                           layer.expert_store->expert(1, e)});
-                if (unit_down && !ready[2])
-                    by_plane[2].push_back({gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
-                                           layer.expert_store->expert(2, e)});
+                const bool in_l2_ram = l2_slot >= 0;
+                for (size_t p = 0; p < 3; ++p) {
+                    if (!strides[p] || ready[p]) continue;
+                    uint8_t* dst = planes[p]->ptr<uint8_t>() + static_cast<size_t>(s) * strides[p];
+                    if (in_l2_ram) {
+                        if (const uint8_t* src = pinned_l2.ptr(l, e, p, nullptr, /*require_pinned=*/false)) {
+                            by_plane[p].push_back({dst, PackedWeightSource{
+                                std::span<const uint8_t>{src, strides[p]}, /*file_backed=*/false}});
+                            continue;
+                        }
+                    }
+                    if (layer.expert_store) {
+                        by_plane[p].push_back({dst, layer.expert_store->expert(p, e)});
+                    }
+                }
             } else {
                 copy_single_expert_to_slot(layer, *this, e, s, staging_cursor, swap_stream);
             }
         }
+        for (size_t p = 0; p < 3; ++p) flush_l2_plane(p);
         if (readonly_cache) {
             copies.reserve(by_plane[0].size() + by_plane[1].size() + by_plane[2].size());
             for (auto& plane : by_plane) {
                 copies.insert(copies.end(), plane.begin(), plane.end());
             }
-            readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
+            if (l2_dma_calls > 0 && !copies.empty()) {
+                // Flush WDDM user-mode queue so pinned-L2 H2D overlaps host staging.
+                const auto q_status = cudaStreamQuery(swap_stream);
+                if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
+                else FUSIONRT_CUDA_CHECK(q_status);
+            }
+            if (!copies.empty()) {
+                readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
+            }
         }
     }
     arena.set_resident(target_resident);

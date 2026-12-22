@@ -126,22 +126,27 @@ public:
         AlignedBounceBuffer scales_buf;
 #ifdef _WIN32
         HANDLE event = nullptr;
+        HANDLE event2 = nullptr;
         ThreadScratch() = default;
         ~ThreadScratch() {
             if (event) CloseHandle(event);
+            if (event2) CloseHandle(event2);
         }
         ThreadScratch(const ThreadScratch&) = delete;
         ThreadScratch& operator=(const ThreadScratch&) = delete;
         ThreadScratch(ThreadScratch&& other) noexcept
             : values_buf(std::move(other.values_buf)),
               scales_buf(std::move(other.scales_buf)),
-              event(std::exchange(other.event, nullptr)) {}
+              event(std::exchange(other.event, nullptr)),
+              event2(std::exchange(other.event2, nullptr)) {}
         ThreadScratch& operator=(ThreadScratch&& other) noexcept {
             if (this != &other) {
                 if (event) CloseHandle(event);
+                if (event2) CloseHandle(event2);
                 values_buf = std::move(other.values_buf);
                 scales_buf = std::move(other.scales_buf);
                 event = std::exchange(other.event, nullptr);
+                event2 = std::exchange(other.event2, nullptr);
             }
             return *this;
         }
@@ -152,21 +157,18 @@ public:
     DirectMappedReader(const DirectMappedReader&) = delete;
     DirectMappedReader& operator=(const DirectMappedReader&) = delete;
 
+    static constexpr size_t kMaxChunk = size_t{4} << 20;
+
     const uint8_t* read_view(std::span<const uint8_t> view,
                              AlignedBounceBuffer& buf,
                              ThreadScratch& scratch) {
-        if (view.empty()) return nullptr;
-        auto entry = resolve_entry(view.data(), view.size());
-        if (!entry || entry->failed.load(std::memory_order_relaxed)) return nullptr;
-
-        const auto addr = reinterpret_cast<uintptr_t>(view.data());
-        const uint64_t rel = static_cast<uint64_t>(addr - entry->base);
-        if (rel > entry->span_size || view.size() > entry->span_size - rel) return nullptr;
-        const uint64_t file_offset = entry->map_offset + rel;
-        if (file_offset > entry->file_size || view.size() > entry->file_size - file_offset) return nullptr;
+        std::shared_ptr<FileEntry> entry;
+        uint64_t file_offset = 0;
+        if (!resolve_span(view, entry, file_offset)) return nullptr;
 
 #ifdef _WIN32
         const size_t sector = entry->sector_size;
+        if (sector == 0 || (sector & (sector - 1)) != 0) return nullptr;
         const uint64_t aligned_offset = file_offset & ~static_cast<uint64_t>(sector - 1);
         const size_t prefix = static_cast<size_t>(file_offset - aligned_offset);
         if (view.size() > std::numeric_limits<size_t>::max() - prefix - sector) return nullptr;
@@ -177,7 +179,6 @@ public:
         if (!scratch.event) scratch.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!scratch.event) return nullptr;
 
-        constexpr size_t kMaxChunk = size_t{4} << 20;
         size_t pos = 0;
         while (pos < total_needed) {
             const size_t chunk_aligned = std::min(kMaxChunk, aligned_len - pos);
@@ -234,6 +235,139 @@ public:
 #endif
     }
 
+    // Reads two file-backed spans in parallel using overlapped I/O on Windows
+    // when both sector-aligned reads fit within kMaxChunk. Falls back cleanly
+    // to sequential read_view() for oversized spans or on non-Windows targets.
+    bool read_two_views(std::span<const uint8_t> view_a,
+                        AlignedBounceBuffer& buf_a,
+                        std::span<const uint8_t> view_b,
+                        AlignedBounceBuffer& buf_b,
+                        ThreadScratch& scratch,
+                        const uint8_t*& out_a,
+                        const uint8_t*& out_b) {
+        out_a = nullptr;
+        out_b = nullptr;
+#ifdef _WIN32
+        std::shared_ptr<FileEntry> entry_a;
+        std::shared_ptr<FileEntry> entry_b;
+        uint64_t off_a = 0;
+        uint64_t off_b = 0;
+        if (!resolve_span(view_a, entry_a, off_a) ||
+            !resolve_span(view_b, entry_b, off_b)) {
+            return false;
+        }
+
+        struct PendingSpan {
+            std::shared_ptr<FileEntry> entry;
+            uint64_t aligned_offset = 0;
+            size_t prefix = 0;
+            size_t total_needed = 0;
+            size_t aligned_len = 0;
+            uint8_t* dst = nullptr;
+            OVERLAPPED ov{};
+            bool pending = false;
+        };
+        auto prepare = [](std::shared_ptr<FileEntry> entry,
+                          uint64_t file_offset,
+                          size_t view_size,
+                          PendingSpan& s) -> bool {
+            const size_t sector = entry->sector_size;
+            if (sector == 0 || (sector & (sector - 1)) != 0) return false;
+            const uint64_t aligned_offset = file_offset & ~static_cast<uint64_t>(sector - 1);
+            const size_t prefix = static_cast<size_t>(file_offset - aligned_offset);
+            if (view_size > std::numeric_limits<size_t>::max() - prefix - sector) return false;
+            s.entry = std::move(entry);
+            s.aligned_offset = aligned_offset;
+            s.prefix = prefix;
+            s.total_needed = prefix + view_size;
+            s.aligned_len = (s.total_needed + sector - 1) & ~(sector - 1);
+            return true;
+        };
+
+        PendingSpan a;
+        PendingSpan b;
+        if (!prepare(std::move(entry_a), off_a, view_a.size(), a) ||
+            !prepare(std::move(entry_b), off_b, view_b.size(), b)) {
+            return false;
+        }
+
+        if (a.aligned_len > kMaxChunk || b.aligned_len > kMaxChunk) {
+            out_a = read_view(view_a, buf_a, scratch);
+            if (!out_a) return false;
+            out_b = read_view(view_b, buf_b, scratch);
+            if (!out_b) {
+                out_a = nullptr;
+                return false;
+            }
+            return true;
+        }
+
+        a.dst = buf_a.ensure(a.aligned_len, a.entry->sector_size);
+        b.dst = buf_b.ensure(b.aligned_len, b.entry->sector_size);
+        if (!a.dst || !b.dst) return false;
+        if (!scratch.event) scratch.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!scratch.event2) scratch.event2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!scratch.event || !scratch.event2) return false;
+
+        auto issue = [](PendingSpan& s, HANDLE ev) -> bool {
+            if (!ResetEvent(ev)) return false;
+            s.ov = OVERLAPPED{};
+            s.ov.hEvent = ev;
+            s.ov.Offset = static_cast<DWORD>(s.aligned_offset & 0xffffffffull);
+            s.ov.OffsetHigh = static_cast<DWORD>(s.aligned_offset >> 32);
+            const BOOL res = ReadFile(s.entry->file, s.dst, static_cast<DWORD>(s.aligned_len), nullptr, &s.ov);
+            if (res || GetLastError() == ERROR_IO_PENDING) {
+                s.pending = true;
+                return true;
+            }
+            s.entry->failed.store(true, std::memory_order_relaxed);
+            return false;
+        };
+        auto wait_one = [](PendingSpan& s) -> bool {
+            if (!s.pending) return false;
+            DWORD got = 0;
+            const BOOL done = GetOverlappedResult(s.entry->file, &s.ov, &got, TRUE);
+            s.pending = false;
+            if (!done || got < s.total_needed) {
+                s.entry->failed.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            return true;
+        };
+        auto cancel_and_wait = [](PendingSpan& s) noexcept {
+            if (!s.pending) return;
+            (void)CancelIoEx(s.entry->file, &s.ov);
+            DWORD got = 0;
+            (void)GetOverlappedResult(s.entry->file, &s.ov, &got, TRUE);
+            s.pending = false;
+        };
+
+        if (!issue(a, scratch.event)) return false;
+        if (!issue(b, scratch.event2)) {
+            cancel_and_wait(a);
+            return false;
+        }
+        if (!wait_one(a)) {
+            cancel_and_wait(b);
+            return false;
+        }
+        if (!wait_one(b)) return false;
+
+        out_a = a.dst + a.prefix;
+        out_b = b.dst + b.prefix;
+        return true;
+#else
+        out_a = read_view(view_a, buf_a, scratch);
+        if (!out_a) return false;
+        out_b = read_view(view_b, buf_b, scratch);
+        if (!out_b) {
+            out_a = nullptr;
+            return false;
+        }
+        return true;
+#endif
+    }
+
     // Packs a byte slice [offset, offset + length) of a file-backed
     // PackedWeightSource into `dst` via direct I/O. Returns false without
     // modifying `dst` if the source is not file-backed or direct I/O cannot
@@ -259,18 +393,21 @@ public:
             const size_t first_block = offset / src.block_bytes;
             const size_t blocks = length / src.block_bytes;
             const size_t val_stride = src.values_bytes / total_blocks;
-            const uint8_t* vals = read_view(
-                {src.values + first_block * val_stride, blocks * val_stride},
-                scratch.values_buf, scratch);
-            if (!vals) return false;
+            const std::span<const uint8_t> val_view{src.values + first_block * val_stride, blocks * val_stride};
+            const uint8_t* vals = nullptr;
             const uint8_t* scales = nullptr;
             if (src.scales && src.scales_bytes > 0) {
                 if ((src.scales_bytes % total_blocks) != 0) return false;
                 const size_t scale_stride = src.scales_bytes / total_blocks;
-                scales = read_view(
-                    {src.scales + first_block * scale_stride, blocks * scale_stride},
-                    scratch.scales_buf, scratch);
-                if (!scales) return false;
+                const std::span<const uint8_t> scale_view{src.scales + first_block * scale_stride, blocks * scale_stride};
+                if (!read_two_views(val_view, scratch.values_buf,
+                                    scale_view, scratch.scales_buf,
+                                    scratch, vals, scales)) {
+                    return false;
+                }
+            } else {
+                vals = read_view(val_view, scratch.values_buf, scratch);
+                if (!vals) return false;
             }
             src.encode(vals, scales, src.global, dst, 0, blocks, src.block_bytes);
             return true;
@@ -386,6 +523,21 @@ private:
         }
 #endif
     };
+
+    bool resolve_span(std::span<const uint8_t> view,
+                      std::shared_ptr<FileEntry>& entry,
+                      uint64_t& file_offset) {
+        if (view.empty()) return false;
+        entry = resolve_entry(view.data(), view.size());
+        if (!entry || entry->failed.load(std::memory_order_relaxed)) return false;
+
+        const auto addr = reinterpret_cast<uintptr_t>(view.data());
+        const uint64_t rel = static_cast<uint64_t>(addr - entry->base);
+        if (rel > entry->span_size || view.size() > entry->span_size - rel) return false;
+        file_offset = entry->map_offset + rel;
+        if (file_offset > entry->file_size || view.size() > entry->file_size - file_offset) return false;
+        return true;
+    }
 
     std::shared_ptr<FileEntry> find_cached_locked(uintptr_t addr, size_t len, bool& matched) const {
         matched = false;

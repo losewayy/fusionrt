@@ -102,7 +102,7 @@ struct PinL2Candidate {
 // below the comfort floor.
 class ElasticPinnedL2 {
 public:
-    static constexpr int kSlabSlots = 64;
+    static constexpr int kSlabSlots = 128;
     static constexpr int kTrickleSlabSlots = 16;
     static constexpr int kSwapSpareSlots = 16;
 
