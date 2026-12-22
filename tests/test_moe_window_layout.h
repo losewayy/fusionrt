@@ -13,6 +13,11 @@
 namespace fusionrt::test {
 
 inline void check_moe_window_layout() {
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, -1, true) == 1024);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, false) == 850);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, true) == 70);
+    static_assert(detail::elastic_expert_floor(1024, 850, 128, 70, true) == 128);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, 900, true) == 900);
 #ifdef FUSIONRT_ENABLE_CUDA
     static_assert(prefill_residual_column_bytes(1024, true) == 1023 * sizeof(float));
     static_assert(prefill_residual_column_bytes(2048, true) == 2048 * sizeof(uint16_t));

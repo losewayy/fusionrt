@@ -10,6 +10,13 @@ namespace fusionrt::detail {
 
 inline constexpr int kMoePrefillSweepRows = 24576;
 
+// A planning floor protects prefill bandwidth. At decode time the hard
+// constraint is the prefix that cannot be recovered from host storage.
+constexpr int elastic_expert_floor(int minimum, int planned, int fixed, int host_begin, bool live_pressure) {
+    if (host_begin < 0) return minimum;
+    return std::max({host_begin, fixed, live_pressure ? 0 : planned});
+}
+
 // Retain the largest complete sweeps that fit before KV starts displacing
 // their working set. Once space is tight, replan between individual sweeps.
 constexpr int prefill_phase_rows(int start, int count, int sweep, size_t page_tokens,

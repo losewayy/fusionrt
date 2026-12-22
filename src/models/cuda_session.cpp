@@ -1177,7 +1177,7 @@ void CudaSessionManager::prepare_cuda_graph_memory(CudaContext& ctx, int first_w
         const auto room = memory.expert_room(ctx.device_profile().elastic_vram, true, pending);
         if (!room.yield_bytes) break;
         const int old_slots = pool->l1_slots;
-        pool->yield_elastic_vram(ctx, room.yield_bytes);
+        pool->yield_elastic_vram(ctx, room.yield_bytes, /*live_pressure=*/true);
         if (pool->l1_slots != old_slots) {
             invalidate_graph_();
             ++expert_residency_gen_;

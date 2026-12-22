@@ -80,6 +80,10 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
             need / stride + static_cast<size_t>(need % stride != 0)));
     }
 #endif
+    // Keep the prefill floor as a scheduling constraint, not a single
+    // irrevocable allocation. The WDDM budget can fall after loading.
+    prefill_floor_slots = physical_floor;
+    if (physical_floor < min_slots && min_slots < max_slots) physical_floor = 0;
     auto make_bank = [&](size_t cell_bytes) -> std::unique_ptr<VmmElasticKv> {
         VmmElasticKv::Config cfg{};
         cfg.cell_bytes = cell_bytes;
@@ -121,6 +125,7 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
 
     std::clog << "MoE VMM elastic banks: max_l1_slots=" << max_l1_slots
               << " min_l1_slots=" << min_l1_slots
+              << " prefill_floor=" << prefill_floor_slots
               << " physical_floor=" << physical_floor
               << " backed_bytes=" << elastic_vram_bytes()
               << " kv_floor_bytes=" << elastic_kv_floor_bytes << '\n';
@@ -133,6 +138,7 @@ void CudaMoePool::release_vmm_banks() {
     vmm_down.reset();
     max_l1_slots = 0;
     min_l1_slots = 0;
+    prefill_floor_slots = 0;
     elastic_kv_floor_bytes = 0;
 }
 
@@ -182,17 +188,21 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
     return yield_elastic_vram(ctx, need);
 }
 
-size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes) {
+static int reclaim_floor(const CudaMoePool& pool, bool live_pressure) {
+    const int host_begin = pool.disjoint_l2 || pool.prefetch ? -1 : pool.host_copy_begin;
+    return detail::elastic_expert_floor(pool.min_l1_slots, pool.prefill_floor_slots,
+                                        pool.vmm_gate->config().fixed_cells, host_begin, live_pressure);
+}
+
+size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live_pressure) {
     if (!bytes || !has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     // Only use the extra band when the mapped loader retained a host copy.
     // The prefix may have been retired after upload; do not evict that prefix.
-    int floor = min_l1_slots;
-    if (host_copy_begin >= 0 && !disjoint_l2 && !prefetch)
-        floor = std::max(vmm_gate->config().fixed_cells, host_copy_begin);
+    const int floor = reclaim_floor(*this, live_pressure);
     const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);
     if (l1_slots <= min_safe) return 0;
     const auto before_bytes = elastic_vram_bytes();
-    const auto available = elastic_shrinkable_bytes(/*allocation_failed=*/true);
+    const auto available = elastic_shrinkable_bytes(/*allocation_failed=*/true, live_pressure);
     if (!available) return 0;
     const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(available, bytes));
     if (new_slots >= l1_slots) return 0;
@@ -282,12 +292,9 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     return added_bytes;
 }
 
-size_t CudaMoePool::elastic_shrinkable_bytes(bool allocation_failed) const {
+size_t CudaMoePool::elastic_shrinkable_bytes(bool allocation_failed, bool live_pressure) const {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
-    int floor = min_l1_slots;
-    if (allocation_failed && host_copy_begin >= 0 && !disjoint_l2 && !prefetch) {
-        floor = std::max(vmm_gate->config().fixed_cells, host_copy_begin);
-    }
+    const int floor = allocation_failed ? reclaim_floor(*this, live_pressure) : min_l1_slots;
     const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);
     if (l1_slots <= min_safe) return 0;
     const size_t floor_bytes = vmm_gate->backing_for_cells(min_safe) + vmm_down->backing_for_cells(min_safe) +
