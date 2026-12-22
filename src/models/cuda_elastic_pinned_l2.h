@@ -53,9 +53,16 @@ struct PinL2TierBudgets {
 // anonymous CPU-only L2 slabs; pinned_bytes is further capped by WDDM NON_LOCAL
 // headroom so CPU-only workers can use free host RAM beyond the DXGI pin cap.
 inline PinL2TierBudgets pin_l2_tier_budgets(size_t available, size_t floor,
+                                            size_t pageable_floor_bytes,
                                             size_t pinned_cap, size_t total_cap) noexcept {
-    const size_t total = pin_l2_budget_bytes(available, floor, total_cap);
-    return {std::min(total, pinned_cap), total};
+    const size_t pinned = pin_l2_budget_bytes(available, floor, pinned_cap);
+    const size_t total = pin_l2_budget_bytes(available, pageable_floor_bytes, total_cap);
+    return {std::min(pinned, total), total};
+}
+
+inline PinL2TierBudgets pin_l2_tier_budgets(size_t available, size_t floor,
+                                            size_t pinned_cap, size_t total_cap) noexcept {
+    return pin_l2_tier_budgets(available, floor, floor, pinned_cap, total_cap);
 }
 
 // A prefetched window may fault its full payload into the working set.

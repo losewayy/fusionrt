@@ -681,6 +681,12 @@ void unified_cost_planner_tests() {
         const auto t7 = pin_l2_tier_budgets(12 * gib, 4 * gib, 0, 6 * gib);
         require(t7.pinned_bytes == 0 && t7.total_bytes == 6 * gib,
                 "Two-tier budget must still allow CPU-L2 when pinned_cap is zero");
+        const auto t8 = pin_l2_tier_budgets(7 * gib, 4 * gib, 2 * gib, 5 * gib, 10 * gib);
+        require(t8.pinned_bytes == 3 * gib && t8.total_bytes == 5 * gib,
+                "Two-tier budget must apply separate pinned and pageable RAM floors");
+        const auto t9 = pin_l2_tier_budgets(3 * gib, 4 * gib, 2 * gib, 5 * gib, 10 * gib);
+        require(t9.pinned_bytes == 0 && t9.total_bytes == 1 * gib,
+                "Two-tier budget must allow pageable CPU-L2 when avail is between pageable and pinned floors");
     }
 
     // 8. Blackwell primary compressed KV: NVFP4 strictly beats K8V4 and K4V4 when VRAM is tight,

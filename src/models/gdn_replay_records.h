@@ -10,6 +10,17 @@
 
 namespace fusionrt {
 
+inline float* alloc_gdn_verify_y_raw(CudaContext& ctx, int rows, int nv, int dk, int dv) {
+    if (dk != 128 || dv != 128 || rows < 1 || rows > 8 || nv <= 0) return nullptr;
+    auto& arena = ctx.scratch_arena();
+    const size_t start = detail::checked_align_up(arena.used(), size_t{256});
+    if (start > arena.capacity()) return nullptr;
+    const size_t row_head_bytes = static_cast<size_t>(rows) * static_cast<size_t>(dv) * sizeof(float);
+    const size_t nv_u = static_cast<size_t>(nv);
+    if (nv_u > (arena.capacity() - start) / row_head_bytes) return nullptr;
+    return static_cast<float*>(arena.alloc(nv_u * row_head_bytes));
+}
+
 // ReplaySSM: verify reads S0 without mutating it and emits compact per-layer records
 // (normalized keys, FP32 deltas, scalar decays, raw conv inputs). After acceptance the
 // committed prefix is folded into the live state in one dispatch per layer, so neither a full
@@ -53,12 +64,8 @@ struct GdnReplay {
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(c.head_k_dim));
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
-        if (!y_raw_scratch && c.head_k_dim == 128 && c.head_v_dim == 128 && rows >= 1 && rows <= 8) {
-            const size_t y_raw_bytes = static_cast<size_t>(rows) * c.num_v_heads * c.head_v_dim * sizeof(float);
-            const size_t start = detail::checked_align_up(arena.used(), size_t{256});
-            if (start <= arena.capacity() && y_raw_bytes <= arena.capacity() - start) {
-                y_raw_scratch = static_cast<float*>(arena.alloc(y_raw_bytes));
-            }
+        if (!y_raw_scratch) {
+            y_raw_scratch = alloc_gdn_verify_y_raw(ctx, rows, c.num_v_heads, c.head_k_dim, c.head_v_dim);
         }
         cuda_ops::gdn_verify_record_f32(inputs[0], strides[0], inputs[1], strides[1],
             inputs[2], strides[2], inputs[3], strides[3],

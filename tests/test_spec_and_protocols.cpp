@@ -1585,7 +1585,8 @@ void test_review_input_validation() {
     cli::SpeculativeArgs speculative;
     if (!speculative.parse("--spec-ngram", "4")) throw std::runtime_error("Missing --spec-ngram");
     speculative.validate(true);
-    const ServeSpeculation lookup{speculative.ngram};
+    ServeSpeculation lookup;
+    lookup.ngram = speculative.ngram;
     const InputEmbedding image{};
     const auto lookup_text = lookup.for_inputs({});
     const auto lookup_image = lookup.for_inputs({&image, 1});
@@ -1598,7 +1599,10 @@ void test_review_input_validation() {
     reject([&] { speculative.validate(false); });
     speculative.validate(true);
     FusionModel draft(HybridModelConfig{});
-    const ServeSpeculation companion{speculative.ngram, &draft, speculative.draft_tokens};
+    ServeSpeculation companion;
+    companion.ngram = speculative.ngram;
+    companion.draft = &draft;
+    companion.draft_tokens = speculative.draft_tokens;
     const auto draft_text = companion.for_inputs({});
     const auto draft_image = companion.for_inputs({&image, 1});
     if (draft_text.draft_model != &draft || draft_text.draft_tokens != 6 ||

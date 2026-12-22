@@ -9,6 +9,7 @@
 #define FUSIONRT_CODEC_INLINE __device__ __forceinline__
 #define FUSIONRT_CODEBOOK(type, name, count) static __device__ const type name[count] = {
 #else
+#include <array>
 #define FUSIONRT_CODEC_INLINE inline
 #define FUSIONRT_CODEBOOK(type, name, count) inline constexpr type name[count] = {
 #endif
@@ -48,13 +49,15 @@ FUSIONRT_CODEC_INLINE float half(const uint8_t* p) {
     return half_bits(le16(p));
 }
 
-FUSIONRT_CODEC_INLINE float float_bits(uint32_t bits) {
 #ifdef __CUDACC__
+FUSIONRT_CODEC_INLINE float float_bits(uint32_t bits) {
     return __uint_as_float(bits);
-#else
-    return std::bit_cast<float>(bits);
-#endif
 }
+#else
+constexpr float float_bits(uint32_t bits) noexcept {
+    return std::bit_cast<float>(bits);
+}
+#endif
 
 template<DType Format>
 FUSIONRT_CODEC_INLINE float fp8_value(uint8_t encoded) {
@@ -77,13 +80,26 @@ FUSIONRT_CODEC_INLINE float fp8_value(uint8_t encoded) {
     return float_bits(sign | ((127u + exp - bias) << 23) | (mant << (23 - mantissa_bits)));
 }
 
+#ifdef __CUDACC__
 FUSIONRT_CODEC_INLINE float nvfp4_scale(uint8_t encoded) {
+#else
+constexpr float nvfp4_scale(uint8_t encoded) noexcept {
+#endif
     // The FP4 grid stores twice the E2M1 value, so halve the scale.
     const unsigned u = encoded & 127u;
     if (encoded == 127u) return 0.f; // Match ggml's unsigned scale decoder.
     const unsigned exp = u >> 3, mant = u & 7;
     return exp ? float_bits(((exp + 119) << 23) | (mant << 20)) : mant * (1.f / 1024);
 }
+
+#ifndef __CUDACC__
+// 256-entry UE4M3 scale LUT matching nvfp4_scale(uint8_t) bit-for-bit.
+inline constexpr std::array<float, 256> kNvfp4ScaleLut = []() constexpr {
+    std::array<float, 256> table{};
+    for (unsigned i = 0; i < 256u; ++i) table[i] = nvfp4_scale(static_cast<uint8_t>(i));
+    return table;
+}();
+#endif
 
 FUSIONRT_CODEC_INLINE float e8m0_half(uint8_t exponent) {
     const uint32_t bits = exponent < 2 ? 0x00200000u << exponent :

@@ -1561,22 +1561,22 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
     }
     const auto& gpu = ctx.info();
     if (gpu.shared_mem_per_block_optin >= 96 * 1024) {
-        constexpr int hd = 512, nq = 8, nkv = 2, stride = nq * hd + 64;
+        constexpr int hd = 512, split_nq = 8, split_nkv = 2, stride = split_nq * hd + 64;
         const int rows = 16 * ((gpu.multi_processor_count + 1) / 2) + 1;
         const int prefix = rows + 17, total = prefix + rows;
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
         const auto q = upload_random({total, stride}, 0.5f);
-        const auto k = upload_random({total, nkv * hd}, 0.5f);
-        const auto v = upload_random({total, nkv * hd}, 0.25f);
-        const auto out = arena.alloc_tensor({rows, nq * hd}, DType::F32);
+        const auto k = upload_random({total, split_nkv * hd}, 0.5f);
+        const auto v = upload_random({total, split_nkv * hd}, 0.25f);
+        const auto split_out = arena.alloc_tensor({rows, split_nq * hd}, DType::F32);
         auto persistent = ctx.weight_arena().scoped_rewind();
-        const auto cache = make_cuda_kv_view(ctx.weight_arena(), DType::F16, total, nkv, hd);
+        const auto cache = make_cuda_kv_view(ctx.weight_arena(), DType::F16, total, split_nkv, hd);
         CudaKvPool pool;
         CudaKvPool::Table pages;
         pool.ensure(ctx, std::span(&cache, 1), pages, 0, total);
         cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
-            nullptr, nullptr, nullptr, nullptr, total, nq, nkv, hd, 0, 0, total, 10000.0f, 1e-6f,
-            true, ctx.stream(), stride, nkv * hd, nkv * hd, nullptr, cache.dtype, cache);
+            nullptr, nullptr, nullptr, nullptr, total, split_nq, split_nkv, hd, 0, 0, total, 10000.0f, 1e-6f,
+            true, ctx.stream(), stride, split_nkv * hd, split_nkv * hd, nullptr, cache.dtype, cache);
         const float* query = q.ptr<float>() + prefix * stride;
         auto range = HostTensor::create({rows, 2}, DType::I32);
         auto* spans = range.data<int32_t>();
@@ -1587,15 +1587,15 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         }
         const auto mask = ctx.upload(range, false);
         auto check_split = [&](int window, const int* bounds) {
-            cuda_ops::gqa_prefill_online_f32(query, stride, cache, out.ptr<float>(), rows, nq, nkv, hd,
+            cuda_ops::gqa_prefill_online_f32(query, stride, cache, split_out.ptr<float>(), rows, split_nq, split_nkv, hd,
                 prefix, scale, ctx.stream(), window, bounds);
-            const auto expected = read(out);
-            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream()));
+            const auto expected = read(split_out);
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(split_out.ptr(), 0, split_out.nbytes(), ctx.stream()));
             const auto used = arena.used();
-            if (!cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, query, stride, cache, out.ptr<float>(),
-                rows, nq, nkv, prefix, scale, window, bounds) || arena.used() != used)
+            if (!cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, query, stride, cache, split_out.ptr<float>(),
+                rows, split_nq, split_nkv, prefix, scale, window, bounds) || arena.used() != used)
                 throw std::runtime_error("HD512 split prefill did not launch or did not release its scratch");
-            expect_close(read(out), {expected.begin(), expected.end()}, 1e-4, 1e-3, "HD512 F16 split prefill");
+            expect_close(read(split_out), {expected.begin(), expected.end()}, 1e-4, 1e-3, "HD512 F16 split prefill");
         };
         check_split(0, nullptr);
         check_split(std::max(rows + 3, 128), nullptr);

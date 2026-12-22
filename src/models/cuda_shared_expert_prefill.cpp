@@ -1202,16 +1202,7 @@ void CudaExpertPrefillPhase::finish() {
     }
     for (size_t i = 0; i < opened_; ++i) {
         try {
-            (void)pools_[i]->pinned_l2.trim_if_pressured();
-#ifdef _WIN32
-            auto& pool = *pools_[i];
-            if (pool.restored_tail_begin_ > 0 && pool.host_copy_begin >= 0 &&
-                pool.has_elastic_vmm() && !pool.prefetch &&
-                elastic_host::host_memory_healthy()) {
-                pool.restored_tail_begin_ = std::min(pool.restored_tail_begin_,
-                                                     std::max(1, pool.host_copy_begin));
-            }
-#endif
+            pools_[i]->reclaim_after_prefill();
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }

@@ -109,9 +109,8 @@ void ElasticPinnedL2::start(int device_id,
     floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
     anon_floor_bytes_ = std::min(floor_bytes_, compute_pageable_l2_floor_bytes(ram_reserve_mib));
     const size_t total_cap = total_budget_cap_bytes == 0 ? pinned_budget_cap_bytes : total_budget_cap_bytes;
-    const size_t pinned_avail_budget = pin_l2_budget_bytes(avail, floor_bytes_, pinned_budget_cap_bytes);
-    const size_t total_avail_budget = pin_l2_budget_bytes(avail, anon_floor_bytes_, total_cap);
-    const PinL2TierBudgets tiers{std::min(pinned_avail_budget, total_avail_budget), total_avail_budget};
+    const PinL2TierBudgets tiers = pin_l2_tier_budgets(
+        avail, floor_bytes_, anon_floor_bytes_, pinned_budget_cap_bytes, total_cap);
     if (tiers.total_bytes < unit) {
         std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
                   << " floor_mib=" << (floor_bytes_ >> 20)

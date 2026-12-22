@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -44,22 +43,6 @@ constexpr std::array<float, 16> kNvfp4Fp4Lut = []() constexpr {
     return table;
 }();
 
-constexpr float nvfp4_scale_lut_entry(uint8_t encoded) {
-    // Exact match to codec_detail::nvfp4_scale in weight_codec.h.
-    if (encoded == 127u) return 0.f;
-    const unsigned u = encoded & 127u;
-    const unsigned exp = u >> 3;
-    const unsigned mant = u & 7u;
-    return exp ? std::bit_cast<float>(((exp + 119u) << 23) | (mant << 20))
-               : static_cast<float>(mant) * (1.f / 1024.f);
-}
-
-constexpr std::array<float, 256> kNvfp4ScaleLut = []() constexpr {
-    std::array<float, 256> table{};
-    for (int i = 0; i < 256; ++i) table[static_cast<size_t>(i)] = nvfp4_scale_lut_entry(static_cast<uint8_t>(i));
-    return table;
-}();
-
 template <bool HasScale>
 inline void decode_nvfp4_row(const uint8_t* src, float* dst, int cols, float out_scale) {
     constexpr int block = static_cast<int>(dtype_block_size(DType::NVFP4));
@@ -67,7 +50,7 @@ inline void decode_nvfp4_row(const uint8_t* src, float* dst, int cols, float out
     static_assert(block == 64 && block_bytes == 36);
     for (int i = 0; i < cols; i += block) {
         for (int g = 0; g < 4; ++g) {
-            const float s = kNvfp4ScaleLut[src[g]];
+            const float s = codec_detail::kNvfp4ScaleLut[src[g]];
             const uint8_t* const p = src + 4 + g * 8;
             float* const out = dst + i + g * 16;
             for (int l = 0; l < 8; ++l) {

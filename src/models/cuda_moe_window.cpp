@@ -190,6 +190,7 @@ void CudaMoeWindow::enter_resident(CudaContext& ctx) {
 }
 
 bool CudaMoeWindow::ensure_ring(CudaContext& ctx) {
+    (void)ctx;
     if (ring_) return true;
     const CudaDeviceGuard guard(driver_, std::nothrow);
     const int windows = std::max(1, plan_.windows);
@@ -288,6 +289,7 @@ void CudaMoeWindow::fill_pinned_map(LayerState& state, std::span<const int> sele
 void CudaMoeWindow::enqueue_zero_copy_upload(CudaContext& ctx, LayerState& state,
                                              const CudaSparseMoELayer& layer, int slots, int window,
                                              bool borrowed) {
+    (void)ctx;
     const CudaDeviceGuard guard(driver_, std::nothrow);
     const int E = layer.cfg.num_experts;
     const size_t map_bytes = align_up(static_cast<size_t>(E) * sizeof(int32_t));
@@ -496,6 +498,7 @@ void CudaMoeWindow::fill_stream_packet(CudaContext& ctx, const CudaSparseMoELaye
 }
 
 void CudaMoeWindow::enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes, bool borrowed) {
+    (void)ctx;
     auto* device = prefill_window_base(window, borrowed);
     // The window's previous compute must finish before the copy stream overwrites it.
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[window], 0));

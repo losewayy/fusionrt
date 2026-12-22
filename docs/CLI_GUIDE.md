@@ -18,7 +18,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
-| **弹性主机锁页二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；双层弹性主机 L2 按实时可用内存锁定热专家并走 Direct I/O，配合 L1↔L2 换出回收，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0` 或 `--no-pin-l2` |
+| **弹性主机二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；双层弹性主机 L2（不可分页 DMA 锁页 slab + 仅用于补齐真实冷专家的可分页 CPU-L2 层）按实时可用内存分配并走 Direct I/O，配合 L1↔L2 换出回收；两层均受 `--ram-reserve-mib` 下限约束，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
@@ -50,7 +50,7 @@ fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 26
 fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --kv-dtype nvfp4 --max-seq 262144
 ```
 
-在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用 FP8 分组预填与解码加速，基础文本、视觉、工具调用及[多轮缓存回放](#多轮-agent-缓存回归)均已通过；配合 RadixArk DFlash 2 在短上下文与 14K 上下文下实测均快于自回归解码，但 256K 满长任务质量和与原版 Qwen4 的长任务对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
+在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用融合平面 `ChannelFp8` Gate+Up+激活 / BF16 down-projection Tensor Core 预填、紧致行 PLE `PrefetchVirtualMemory` 去重预取与硬件 FP8 解码加速，基础文本、视觉、工具调用及[多轮缓存回放](#多轮-agent-缓存回归)均已通过；配合 RadixArk DFlash 2 在短上下文与 14K 上下文下实测均快于自回归解码，但 256K 满长任务质量和与原版 Qwen4 的长任务对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
 
 ---
 
@@ -331,11 +331,11 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
 | `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
-| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的双层弹性主机锁页 L2 缓存（Direct I/O 直读权重，配合 L1↔L2 换出回收，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收 |
+| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的双层弹性主机 L2 缓存（不可分页 DMA 锁页 slab + 面向冷专家的可分页 CPU-L2 层，Direct I/O 直读权重，配合 L1↔L2 换出回收，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收，两层均受 `--ram-reserve-mib` 预留下限约束 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
 | `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹，summary 行含路由熵 `H`、`unique_experts` 与 `expert_coverage` | 仅离线采样用，开启会关闭连续合批。采集热度表务必配合采样解码（`run` 传 `--temp 1.0`，`serve` 请求带 `temperature 1.0`）：默认 greedy（temp 0）会循环复读，制造假高命中率误导 `--moe-route-profile` 排布；temp 0 时 CLI 会打印提示 |
 
-对于同一模型，所有 CUDA 专家池共享一份 `--pin-l2` 额度。加载器同时考虑物理内存预留量和可查询的 WDDM 共享内存预算。剩余额度为零时跳过专家锁页缓存，模型仍可按需读取权重。
+对于同一模型，所有 CUDA 专家池共享一份 `--pin-l2` 额度。加载器同时考虑物理内存预留量和可查询的 WDDM 共享内存预算。双层弹性主机 L2 分别设置预留下限：不可分页 DMA 锁页 slab 下限为总内存的 `1/6`（裁剪至 `3–6 GiB`），独立的可分页 CPU-L2 层下限为总内存的 `1/12`（裁剪至 `2–3 GiB`），仅用于按冷优先多池切分补齐真实冷专家；`--ram-reserve-mib` 同时作为这两层的预留下限。剩余额度为零时跳过专家 L2 缓存，模型仍可按需读取权重。
 
 CUDA 的 MoE 共享双窗口预填会预读未锁页的冷专家。当前专家池完成锁页预热后，如果可用物理内存扣除预留量仍够容纳一个完整窗口，后续层可直接复用文件映射中的原始权重。首层、需要转换编码的权重以及内存余量不足时沿用原上传路径。
 

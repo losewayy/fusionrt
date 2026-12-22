@@ -959,13 +959,13 @@ inline void test_nvfp4_safetensors_loader() {
     }
     {
         const auto compact = map_nvfp4_triplet(checkpoint, triplet, Nvfp4ScaleStorage::PerProjection);
-        const auto source = compact.source();
-        std::vector<uint8_t> blocks(source.size());
-        source.pack(blocks.data(), 0, blocks.size());
+        const auto compact_source = compact.source();
+        std::vector<uint8_t> compact_blocks(compact_source.size());
+        compact_source.pack(compact_blocks.data(), 0, compact_blocks.size());
         check(compact.desc.dtype == DType::NVFP4 && compact.global == global, "compact expert has one projection scale");
         for (int64_t i = 0; i < rows * cols; ++i) {
             const float value = WeightCodec<DType::NVFP4>::value(
-                blocks.data() + (i / 64) * source.block_bytes, static_cast<int>(i % 64));
+                compact_blocks.data() + (i / 64) * compact_source.block_bytes, static_cast<int>(i % 64));
             check(value * compact.global == decoded.data<float>()[i], "sidecar scale preserves the reference weights");
         }
     }

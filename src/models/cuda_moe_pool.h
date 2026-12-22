@@ -306,6 +306,7 @@ struct CudaMoePool {
     void record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints, cudaStream_t stream);
     void end_prefill(CudaContext& ctx, bool shared_phase_finish = false);
     void finish_prefill_sync(CudaContext& ctx);
+    void reclaim_after_prefill();
 
 private:
     void stage_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&,

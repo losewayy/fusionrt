@@ -1781,6 +1781,10 @@ void CudaMoePool::end_prefill(CudaContext& ctx, bool shared_phase_finish) {
     if (shared_phase_finish) return;
     finish_prefill_sync(ctx);
     elastic_host::reclaim_after_inference_phase();
+    reclaim_after_prefill();
+}
+
+void CudaMoePool::reclaim_after_prefill() {
     (void)pinned_l2.trim_if_pressured();
 #ifdef _WIN32
     if (restored_tail_begin_ > 0 && host_copy_begin >= 0 && has_elastic_vmm() &&

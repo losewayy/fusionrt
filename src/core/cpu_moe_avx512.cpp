@@ -1,8 +1,6 @@
 #include "cpu_moe_x86_repack.h"
 #include "moe_silu.h"
 
-#include <bit>
-
 namespace fusionrt {
 namespace {
 
@@ -91,29 +89,7 @@ CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype) {
 
 namespace {
 
-// 256-entry UE4M3 LUT matching codec_detail::nvfp4_scale(uint8_t) bit-for-bit.
-// Adapted from Basalt (MIT License, Copyright (c) 2026 Jesús Gulfo) nvfp4_avx512.cpp.
-struct Nvfp4ScaleLut {
-    float v[256];
-    constexpr Nvfp4ScaleLut() : v{} {
-        for (unsigned enc = 0; enc < 256u; ++enc) {
-            if (enc == 127u) {
-                v[enc] = 0.0f;
-            } else {
-                const unsigned u = enc & 127u;
-                const unsigned exp = u >> 3;
-                const unsigned mant = u & 7u;
-                if (exp == 0u) {
-                    v[enc] = static_cast<float>(mant) * (1.0f / 1024.0f);
-                } else {
-                    v[enc] = std::bit_cast<float>(((exp + 119u) << 23) | (mant << 20));
-                }
-            }
-        }
-    }
-};
-constexpr Nvfp4ScaleLut kNvfp4ScaleLut{};
-
+// Uses shared 256-entry UE4M3 LUT codec_detail::kNvfp4ScaleLut (weight_codec.h).
 template<int Rows>
 void avx512_mapped_nvfp4_rows_impl(const uint8_t* weight, const uint8_t* scales, float global,
                                    const CpuQ8Small* const* inputs, int cols, float* out) {
@@ -134,8 +110,8 @@ void avx512_mapped_nvfp4_rows_impl(const uint8_t* weight, const uint8_t* scales,
         const auto sign_mask = _mm512_movepi8_mask(codes);
         const auto abs_codes = _mm512_abs_epi8(codes);
         const auto ws4 = _mm_mul_ps(
-            _mm_setr_ps(kNvfp4ScaleLut.v[scales[0]], kNvfp4ScaleLut.v[scales[1]],
-                        kNvfp4ScaleLut.v[scales[2]], kNvfp4ScaleLut.v[scales[3]]),
+            _mm_setr_ps(codec_detail::kNvfp4ScaleLut[scales[0]], codec_detail::kNvfp4ScaleLut[scales[1]],
+                        codec_detail::kNvfp4ScaleLut[scales[2]], codec_detail::kNvfp4ScaleLut[scales[3]]),
             g_vec);
         const auto ws16 = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
         const int base = block * 2;
@@ -224,8 +200,8 @@ inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* 
                 sign_k[k] = _mm512_movepi8_mask(codes);
                 aw[k] = _mm512_abs_epi8(codes);
                 const auto ws4 = _mm_setr_ps(
-                    kNvfp4ScaleLut.v[blk[0]], kNvfp4ScaleLut.v[blk[1]],
-                    kNvfp4ScaleLut.v[blk[2]], kNvfp4ScaleLut.v[blk[3]]);
+                    codec_detail::kNvfp4ScaleLut[blk[0]], codec_detail::kNvfp4ScaleLut[blk[1]],
+                    codec_detail::kNvfp4ScaleLut[blk[2]], codec_detail::kNvfp4ScaleLut[blk[3]]);
                 ws[k] = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
             } else {
                 const auto packed = _mm512_cvtepu8_epi16(load_bytes(w_ptrs[k] + b * 32));
@@ -236,8 +212,8 @@ inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* 
                 aw[k] = _mm512_abs_epi8(codes);
                 const uint8_t* sc4 = s_ptrs[k] + b * 4;
                 const auto ws4 = _mm_setr_ps(
-                    kNvfp4ScaleLut.v[sc4[0]], kNvfp4ScaleLut.v[sc4[1]],
-                    kNvfp4ScaleLut.v[sc4[2]], kNvfp4ScaleLut.v[sc4[3]]);
+                    codec_detail::kNvfp4ScaleLut[sc4[0]], codec_detail::kNvfp4ScaleLut[sc4[1]],
+                    codec_detail::kNvfp4ScaleLut[sc4[2]], codec_detail::kNvfp4ScaleLut[sc4[3]]);
                 ws[k] = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
             }
         }

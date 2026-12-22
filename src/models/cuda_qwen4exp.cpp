@@ -502,15 +502,7 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
 
     const auto& output_weight = L.o_proj;
     const auto dtype = output_weight.dtype;
-    float* y_raw = nullptr;
-    if (verify && replay && dk == 128 && dv == 128 && M >= 1 && M <= 8) {
-        auto& arena = ctx.scratch_arena();
-        const size_t y_raw_bytes = static_cast<size_t>(M) * v_dim * sizeof(float);
-        const size_t start = detail::checked_align_up(arena.used(), size_t{256});
-        if (start <= arena.capacity() && y_raw_bytes <= arena.capacity() - start) {
-            y_raw = static_cast<float*>(arena.alloc(y_raw_bytes));
-        }
-    }
+    float* y_raw = (verify && replay) ? alloc_gdn_verify_y_raw(ctx, M, nv, dk, dv) : nullptr;
     // Only fuse into the same native Q8_1 consumer dispatch_linear would use.
     const bool can_pack_base = use_fused && ctx.info().sm_major >= 8 &&
         cuda_ops::gdn_can_pack_output(M, dk, dv, bf16_state) && !output_weight.hadamard_block &&
