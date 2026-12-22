@@ -194,6 +194,11 @@ public:
     void clear_bench_graph(Bench&);
 
 private:
+    void execute_prefill_phase(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
+                               LayerTrace*, OpTrace*, bool compute_logits, bool checkpoint_pages,
+                               std::span<const InputEmbedding>, const std::atomic_bool*, PrefillReplay*,
+                               bool allow_row_prune, int prefix_anchor_tokens, bool* rows_pruned,
+                               int rope_offset, DraftProvider*, CudaPrefillProgress*);
     struct PrefillWorkspace {
         int rows;
         size_t grouped_bytes;

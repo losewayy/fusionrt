@@ -258,7 +258,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
     }
     sessions_->promote_cuda_expert_slabs(
-        ctx, sessions_->elastic_kv_lookahead_tokens(start_pos + prompt_len, requested_tokens),
+        ctx, sessions_->elastic_kv_lookahead_tokens(
+            start_pos + sessions_->elastic_prefill_rows(start_pos, prompt_len), requested_tokens),
         weights_->borrowable_experts(), use_graph && max_new_tokens > 1);
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) {

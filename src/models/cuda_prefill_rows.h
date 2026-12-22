@@ -19,6 +19,14 @@ struct CudaPrefillRows {
     size_t hidden_copies;
 };
 
+// Checkpoints and the final chunk can be narrower than the planned frame.
+// Those partial tiles use FP32 even when the full frame supports BF16.
+inline constexpr size_t prefill_residual_column_bytes(size_t rows, bool bf16) {
+    if (!bf16) return rows * sizeof(float);
+    const size_t tail = std::min(rows, size_t{kMoePrefillLayerTileRows - 1});
+    return std::max(rows * sizeof(uint16_t), tail * sizeof(float));
+}
+
 inline constexpr CudaPrefillRows cuda_prefill_rows(size_t rows, bool layered_prefill) {
     const auto tile = layered_prefill ? std::min(rows, size_t{kMoePrefillLayerTileRows}) : rows;
     if (layered_prefill && rows > kMoePrefillUntiledRows) return {tile, tile, 1};

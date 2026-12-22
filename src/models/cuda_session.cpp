@@ -5,6 +5,8 @@
 #include "cuda_memory_budget.h"
 #include "cuda_weights.h"
 #include "../core/moe_residency.h"
+#include "../core/moe_elastic_budget.h"
+#include "fusionrt/cost_model.h"
 #include "../core/spec_cost.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -1117,6 +1119,28 @@ bool CudaSessionManager::has_elastic_vmm_pools() const {
     return std::ranges::any_of(weights_.moe_pools(), [](const auto& pool) {
         return pool && pool->has_elastic_vmm();
     });
+}
+
+int CudaSessionManager::elastic_prefill_rows(int start, int count) const {
+    constexpr int sweep = detail::kMoePrefillSweepRows + kMoePrefillUbatchMax;
+    if (count <= sweep || !has_elastic_vmm_pools()) return count;
+    // Estimate contiguous bank room for the widest sweep plus two full
+    // expert windows. The borrow planner still admits the actual layout.
+    size_t floor = SIZE_MAX, room = 0;
+    for (const auto& pool : weights_.moe_pools()) {
+        if (!pool || !pool->has_elastic_vmm()) continue;
+        floor = std::min(floor, pool->elastic_kv_floor_bytes);
+        const auto stride = std::max({pool->unit_gate, pool->unit_up, pool->unit_down});
+        if (!stride) continue;
+        const auto scratch = (cuda_prefill_scratch_budget(sweep) + stride - 1) / stride;
+        const size_t keep = 2 * static_cast<size_t>(pool->E) + scratch;
+        const size_t slots = pool->max_l1_slots;
+        room += (slots - std::min(slots, keep)) * pool->slot_weight_bytes();
+    }
+    const int block = weights_.config().qwen4exp.qsa_block_tokens;
+    const auto side = extra_qsa_bytes(block > 0 ? 1 + (start + count - 1) / block : 0);
+    const auto budget = floor + (room - std::min(room, side));
+    return detail::prefill_phase_rows(start, count, sweep, kKvPageTokens, cuda_kv_page_bytes(), budget);
 }
 
 size_t CudaSessionManager::elastic_kv_lookahead_pages() const {

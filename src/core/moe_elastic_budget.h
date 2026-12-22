@@ -8,6 +8,21 @@
 
 namespace fusionrt::detail {
 
+inline constexpr int kMoePrefillSweepRows = 24576;
+
+// Retain the largest complete sweeps that fit before KV starts displacing
+// their working set. Once space is tight, replan between individual sweeps.
+constexpr int prefill_phase_rows(int start, int count, int sweep, size_t page_tokens,
+                                 size_t page_bytes, size_t kv_room) {
+    if (sweep <= 0 || count <= sweep || !page_bytes || !page_tokens) return count;
+    const size_t end = static_cast<size_t>(start) + count;
+    const size_t pages = kv_room / page_bytes;
+    if (pages >= (end - 1) / page_tokens + 1) return count;
+    const size_t limit = pages * page_tokens;
+    const int available = limit > static_cast<size_t>(start) ? static_cast<int>(limit - start) : 0;
+    return std::max(sweep, available / sweep * sweep);
+}
+
 struct ElasticPoolState {
     int max_slots = 0;
     int min_slots = 0;

@@ -8,6 +8,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -25,7 +26,8 @@ public:
     static std::unique_ptr<CudaSharedExpertPrefill> plan(
         CudaContext&, std::span<const std::shared_ptr<CudaMoePool>>,
         std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace,
-        size_t extra_scratch_bytes = 0, size_t extra_aux_scratch_bytes = 0);
+        size_t extra_scratch_bytes = 0, size_t extra_aux_scratch_bytes = 0,
+        std::optional<size_t> compact_pending = std::nullopt);
     ~CudaSharedExpertPrefill();
 
     void start(int tokens = 0, bool allow_hybrid_share = true);
@@ -126,7 +128,8 @@ private:
     size_t aux_bank_ = 0;
     std::array<size_t, 3> plane_bytes_{};
     std::vector<Layer> layers_;
-    std::array<Window, 2> windows_;
+    std::vector<Window> windows_{2};
+    std::unique_ptr<void, decltype(&cudaFree)> temporary_{nullptr, cudaFree};
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
         copy_{nullptr, cudaStreamDestroy};
     std::thread issuer_;
@@ -160,7 +163,8 @@ public:
 
     bool enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
                size_t grouped_workspace, bool require_shared = false, size_t extra_scratch_bytes = 0,
-               size_t extra_aux_scratch_bytes = 0, bool allow_hybrid_share = true);
+               size_t extra_aux_scratch_bytes = 0, bool allow_hybrid_share = true,
+               std::optional<size_t> compact_pending = std::nullopt);
     void begin_chunk(bool has_next);
     void finish();
     void* borrowed_scratch() const { return shared_ ? shared_->borrowed_scratch() : nullptr; }

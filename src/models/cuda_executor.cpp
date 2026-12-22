@@ -16,6 +16,7 @@
 #include "cuda_memory_budget.h"
 #include "../cuda/sequence/flash_attention.h"
 #include "../core/moe_residency.h"
+#include "../core/moe_elastic_budget.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
 #include "fusionrt/sampler.h"
@@ -479,6 +480,45 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
                                          int prefix_anchor_tokens, bool* rows_pruned, int rope_offset,
                                          DraftProvider* draft, CudaPrefillProgress* progress) {
+    // Admission covers the whole turn. Map KV and side state only through
+    // this phase, and release all borrowed expert windows before growing.
+    if (use_fused && !capture_mtp_hidden_ && !sizing_workspace_ && !layer_trace && !op_trace &&
+        !replay && !ctx.moe_route_trace && inputs_embeds.empty() && !rope_offset &&
+        !weights_.loop_plan().enabled()) {
+        while (count > 0) {
+            int rows = sessions_.elastic_prefill_rows(start_pos, count);
+            if (rows >= count) break;
+            if (save_prefix_checkpoints && prefix_anchor_tokens > start_pos + rows &&
+                prefix_anchor_tokens - start_pos - rows < kWindowPrefillRows / 2)
+                rows = std::min(count, prefix_anchor_tokens - start_pos);
+            if (rows == count) break;
+            const bool anchor = save_prefix_checkpoints && prefix_anchor_tokens > start_pos &&
+                                prefix_anchor_tokens <= start_pos + rows;
+            const bool skip = draft && draft->window_size() > 0 && count - rows >= draft->window_size();
+            execute_prefill_phase(ctx, token_ids, rows, start_pos, use_fused, nullptr, nullptr, false,
+                                  anchor, {}, cancel, nullptr, false, prefix_anchor_tokens, nullptr,
+                                  0, skip ? nullptr : draft, progress);
+            if (skip) draft->skip_prefill(start_pos, rows, {token_ids, static_cast<size_t>(rows)});
+            weights_.finish_moe_async_step(ctx, true);
+            start_pos += rows;
+            token_ids += rows;
+            count -= rows;
+            if (anchor && start_pos == prefix_anchor_tokens)
+                save_prefix_checkpoint(ctx, start_pos, nullptr, true);
+        }
+    }
+    execute_prefill_phase(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, compute_logits,
+                          save_prefix_checkpoints, inputs_embeds, cancel, replay, allow_row_prune,
+                          prefix_anchor_tokens, rows_pruned, rope_offset, draft, progress);
+}
+
+void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_ids, int count,
+                                        int start_pos, bool use_fused, LayerTrace* layer_trace,
+                                        OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
+                                        std::span<const InputEmbedding> inputs_embeds,
+                                        const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
+                                        int prefix_anchor_tokens, bool* rows_pruned, int rope_offset,
+                                        DraftProvider* draft, CudaPrefillProgress* progress) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -681,7 +721,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         (inputs_embeds.empty() || (image_window && !gemma_images && image_end == end))) {
         // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
         // execute in a single cold-expert sweep instead of streaming cold weights once per 4K chunk.
-        const int max_single_rows = std::min({count, weights_.config().dense.max_seq_len, 24576});
+        const int max_single_rows = std::min({count, weights_.config().dense.max_seq_len, detail::kMoePrefillSweepRows});
         const int baseline_rows = (count <= max_single_rows) ? count : ((count + 1) / 2 <= max_single_rows ? (count + 1) / 2 : max_single_rows);
         // A wider sweep changes only the storage lifetime across layers. Keep
         // the exact 1024-row trunk tiles and all checkpoint boundaries. If the
@@ -689,7 +729,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         const bool has_mmq_moe = std::ranges::any_of(weights_.moe_layers(), [](const auto& ml) {
             return ml.gpu_gate_up_w.data != nullptr && !cuda_ops::native_fp4_moe(ml.gpu_gate_up_w.dtype);
         });
-        const auto try_sweep_impl = [&](int target_rows, bool include_qsa_dequant, bool include_moe_chunk) {
+        const auto try_sweep_impl = [&](int target_rows, bool include_qsa_dequant, bool include_moe_chunk,
+                                        bool compact = false) {
             const auto& d = weights_.config().dense;
             const auto& g = weights_.config().gdn;
             const auto physical = cuda_prefill_rows(static_cast<size_t>(target_rows), true);
@@ -702,9 +743,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const bool use_bf16_res_hc = !rope_offset && weights_.config().qwen4exp.enabled() && !qwen4_prefill::active &&
                 !layer_trace && use_fused && !capture_mtp_hidden_ && ctx.info().sm_major >= 8 &&
                 target_rows >= kMoePrefillLayerTileRows;
-            const size_t res_hc_elem_bytes = use_bf16_res_hc ? sizeof(uint16_t) : sizeof(float);
             const size_t res_hc_bytes = detail::checked_align_up(
-                residual_streams * static_cast<size_t>(d.hidden_size) * static_cast<size_t>(target_rows) * res_hc_elem_bytes,
+                residual_streams * static_cast<size_t>(d.hidden_size) *
+                    prefill_residual_column_bytes(target_rows, use_bf16_res_hc),
                 size_t{256});
             const size_t carry_bytes =
                 (physical.hidden_copies * d.hidden_size + ple_w + residual_streams + 1) *
@@ -767,7 +808,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const bool rows_ok = grouped_rows_fit(target_rows, 0);
             if (rows_ok && prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
                                                     need_scratch, res_hc_bytes,
-                                                    allow_adaptive_share && target_rows <= kMoePrefillUntiledRows) &&
+                                                    allow_adaptive_share && target_rows <= kMoePrefillUntiledRows,
+                                                    compact ? std::optional{draft_bytes} : std::nullopt) &&
                 prefill_pool_guard.borrowed_scratch() != nullptr) {
                 // Only the final unreserved tile after an explicit checkpoint
                 // can share this sweep. Leave the live logits row untouched.
@@ -816,6 +858,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                     try_sweep_impl(target, false, false)) break;
                 const int step = std::max(tile, ((target / 4) / tile) * tile);
                 target -= step;
+            }
+        }
+        if (!pool_entered && sessions_.has_elastic_vmm_pools() && inputs_embeds.empty() && !rope_offset) {
+            // Before falling back to eager rows, trade overlap for fewer
+            // full scans of the expert bank. Keep the same physical tiles.
+            for (int rows = kMoePrefillUbatchMax; rows > capacity && rows >= kWindowPrefillRows; rows /= 2) {
+                if (rows <= count && try_sweep_impl(rows, false, false, true)) break;
             }
         }
     }

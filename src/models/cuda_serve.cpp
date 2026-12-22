@@ -200,7 +200,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             }
             sessions_->adjust_elasticity(ctx);
             sessions_->promote_cuda_expert_slabs(
-                ctx, sessions_->elastic_kv_lookahead_tokens(stats.prompt_tokens, stats.prompt_tokens + turn.max_new_tokens),
+                ctx, sessions_->elastic_kv_lookahead_tokens(
+                    sessions_->elastic_prefill_rows(0, stats.prompt_tokens), stats.prompt_tokens + turn.max_new_tokens),
                 weights_->borrowable_experts());
             if (turn.reuse()) {
                 turn.pos = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,

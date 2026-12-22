@@ -73,14 +73,15 @@ struct MoeBorrowLayout {
     size_t total_borrowed_bytes = 0;
 };
 
-// Pack transient prefill buffers (optional scratch, optional aux, and two
+// Pack transient prefill buffers (optional scratch, optional aux, and one or two
 // 3-plane cold-expert windows) into the tails of one or more resident L1 pools
 // by actual byte capacity. Supports unequal per-plane strides and multi-pool
 // mixed-quant layouts while keeping at least 1 slot retained in every pool.
 template<class ColdBytesFn>
 inline std::optional<MoeBorrowLayout> plan_moe_borrow_layout(
     std::span<const MoeBorrowPool> pools, size_t scratch_bytes, size_t aux_bytes,
-    size_t alignment, ColdBytesFn&& cold_bytes_fn) {
+    size_t alignment, ColdBytesFn&& cold_bytes_fn, size_t windows = 2) {
+    if (windows != 1 && windows != 2) return std::nullopt;
     if (pools.empty() || !alignment || (alignment & (alignment - 1)) != 0) return std::nullopt;
     const auto align_up = [alignment](size_t n) noexcept -> size_t {
         if (!n) return 0;
@@ -132,7 +133,7 @@ inline std::optional<MoeBorrowLayout> plan_moe_borrow_layout(
         }
         std::vector<Item> win_items;
         win_items.reserve(6);
-        for (size_t w = 0; w < 2; ++w) {
+        for (size_t w = 0; w < windows; ++w) {
             for (size_t p = 0; p < 3; ++p) {
                 if (need[p]) win_items.push_back({Item::Kind::Window, w, p, need[p], -1, false});
             }

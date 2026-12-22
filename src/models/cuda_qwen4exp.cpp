@@ -1197,7 +1197,7 @@ void execute_qwen4exp_trunk_cuda(
     const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
     const bool alias_nextn = nextn_out != nullptr && !verify;
     const bool use_bf16_res = !loop_enabled && bf16_res_hc && alias_nextn && !verify && !layer_trace &&
-        !all_logits && !group && !use_graph && M >= 1024;
+        !all_logits && !group && !use_graph && M >= kMoePrefillLayerTileRows;
     auto res_hc = alias_nextn
         ? Tensor::make_contiguous({M, hc_dim}, use_bf16_res ? DType::BF16 : DType::F32, Backend::CUDA, nextn_out)
         : cuda_scratch(ctx, {M, hc_dim});

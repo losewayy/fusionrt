@@ -3,6 +3,9 @@
 #include "../src/core/moe_elastic_budget.h"
 #include "../src/core/moe_window_layout.h"
 #include "../src/cuda/qwen4_prefill_policy.h"
+#include "../src/models/cuda_prefill_rows.h"
+#include "fusionrt/cost_model.h"
+#include "fusionrt/cuda/kv_view.h"
 
 #include <stdexcept>
 #include <vector>
@@ -10,6 +13,35 @@
 namespace fusionrt::test {
 
 inline void check_moe_window_layout() {
+#ifdef FUSIONRT_ENABLE_CUDA
+    static_assert(prefill_residual_column_bytes(1024, true) == 1023 * sizeof(float));
+    static_assert(prefill_residual_column_bytes(2048, true) == 2048 * sizeof(uint16_t));
+    static_assert(prefill_residual_column_bytes(8192, false) == 8192 * sizeof(float));
+#endif
+    static_assert(detail::prefill_phase_rows(0, 1024, 256, 64, 10, 160) == 1024);
+    static_assert(detail::prefill_phase_rows(0, 1025, 256, 64, 10, 159) == 768);
+    static_assert(detail::prefill_phase_rows(511, 600, 256, 64, 10, 160) == 512);
+    static_assert(detail::prefill_phase_rows(1024, 400, 256, 64, 10, 160) == 256);
+    static_assert(detail::prefill_phase_rows(1024, 33, 256, 64, 10, 0) == 33);
+    static_assert(detail::prefill_phase_rows(0, 1024, 256, 64, 0, 0) == 1024);
+
+    // Sweep every end position, including unaligned cached prefixes. Losing
+    // even the last byte of a KV page must not cause a stall or an overrun.
+    constexpr int sweep = detail::kMoePrefillSweepRows + kMoePrefillUbatchMax;
+    constexpr size_t page_bytes = 4096;
+    for (int end = 0; end <= (1 << 20); ++end) {
+        const int start = (end / kKvPageTokens) % kKvPageTokens;
+        const int count = end - start;
+        const size_t full = ((end + kKvPageTokens - 1) / kKvPageTokens) * page_bytes;
+        const auto phase = [&](size_t room) {
+            return detail::prefill_phase_rows(start, count, sweep, kKvPageTokens, page_bytes, room);
+        };
+        const int minimum = std::min(sweep, count);
+        const int partial = phase(full ? full - 1 : 0);
+        if (phase(full) != count || phase(0) != minimum || partial < minimum || partial > count ||
+            (count > sweep && (partial == count || partial % sweep != 0)))
+            throw std::runtime_error("Elastic prefill lost progress or crossed a KV page boundary");
+    }
     constexpr size_t unit = 589824;
     using Triple = std::array<size_t, 3>;
     constexpr Triple stride{unit, unit, unit};
@@ -52,13 +84,13 @@ inline void check_moe_window_layout() {
 
     auto verify_borrow_layout = [](std::span<const detail::MoeBorrowPool> pools,
                                    const detail::MoeBorrowLayout& layout,
-                                   size_t alignment, const std::array<size_t, 3>& expected_min_need) {
+                                   size_t alignment, const std::array<size_t, 3>& expected_min_need, size_t windows = 2) {
         if (layout.retained.size() != pools.size())
             throw std::runtime_error("Borrow layout retained size mismatch");
         std::vector<detail::MoeBorrowSlice> all;
         if (layout.scratch.valid()) all.push_back(layout.scratch);
         if (layout.aux.valid()) all.push_back(layout.aux);
-        for (size_t w = 0; w < 2; ++w)
+        for (size_t w = 0; w < windows; ++w)
             for (size_t p = 0; p < 3; ++p) {
                 if (expected_min_need[p] && (!layout.windows[w][p].valid() ||
                     layout.windows[w][p].bytes < expected_min_need[p]))
@@ -96,6 +128,17 @@ inline void check_moe_window_layout() {
         if (!layout || layout->scratch.bank != 0 || layout->aux.bank != 1)
             throw std::runtime_error("NVFP4 borrow layout did not preserve bank 0/1 preference");
         verify_borrow_layout(nv, *layout, 256, cold(layout->retained));
+    }
+
+    {
+        const std::array<detail::MoeBorrowPool, 1> tight{{{10, 3 * unit, stride}}};
+        const auto cold = [&](std::span<const size_t>) -> Triple { return {6 * unit, 6 * unit, 6 * unit}; };
+        if (detail::plan_moe_borrow_layout(tight, unit, unit, 256, cold))
+            throw std::runtime_error("Double window overcommitted the expert banks");
+        const auto plan = detail::plan_moe_borrow_layout(tight, unit, unit, 256, cold, 1);
+        if (!plan || plan->windows[1][0].valid())
+            throw std::runtime_error("Compact window unavailable or allocated a second upload");
+        verify_borrow_layout(tight, *plan, 256, cold(plan->retained), 1);
     }
 
     // 2. Single-pool unequal-stride (Clover IQ3_XXS/IQ3_XXS/IQ3_S): succeeds where plan_moe_windows rejects.
