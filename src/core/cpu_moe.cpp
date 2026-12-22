@@ -790,6 +790,14 @@ CpuMoeBlockNvfp4DownChunk cpu_moe_block_nvfp4_down_chunk(CpuMoeMode mode) {
     return nullptr;
 }
 
+CpuMoeMappedFp8::Dot cpu_moe_scalar_mapped_fp8_dot() {
+    return [](const uint8_t* row, const float* scale, const float* input, int cols, bool block_packed) {
+        if (block_packed) return codec_dot<WeightCodec<DType::F8_E4M3_SCALED>>(row, input, cols);
+        const float s = codec_detail::float_bits(codec_detail::le32(reinterpret_cast<const uint8_t*>(scale)));
+        return codec_dot<WeightCodec<DType::F8_E4M3>>(row, input, cols) * s;
+    };
+}
+
 CpuMoeMappedFp8::Dot cpu_moe_mapped_fp8_dot(CpuMoeMode mode) {
     if (mode == CpuMoeMode::Scalar) return nullptr;
 #ifdef FUSIONRT_CPU_MOE_AVX512
@@ -798,7 +806,9 @@ CpuMoeMappedFp8::Dot cpu_moe_mapped_fp8_dot(CpuMoeMode mode) {
 #ifdef FUSIONRT_CPU_MOE_AVX2
     if (use_avx2()) return cpu_moe_avx2_mapped_fp8_dot();
 #endif
-    return nullptr;
+    // ChannelFp8 keeps values and scales in separate planes even on a CPU
+    // without SIMD. Falling through to generic block strides misreads L2.
+    return cpu_moe_scalar_mapped_fp8_dot();
 }
 
 CpuMoeMappedFp8::Rows cpu_moe_mapped_fp8_rows(CpuMoeMode mode) {

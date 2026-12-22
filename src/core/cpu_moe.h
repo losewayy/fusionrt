@@ -153,8 +153,8 @@ CpuMoeMappedNvfp4::GateUpChunk cpu_moe_ranked_gate_up(CpuMoeMode mode);
 CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode);
 
 // Read-only ChannelFp8 projections indexed by checkpoint expert ID
-// (block_packed == false, 128B contiguous row stride + separate FP32 scales)
-// or block-packed F8_E4M3_SCALED slabs from pinned_l2 (block_packed == true,
+// or staged in L2 (block_packed == false, cols bytes per row + separate FP32 scales)
+// or legacy block-packed F8_E4M3_SCALED rows (block_packed == true,
 // 132B per 128-element block with the row scale stored at offset +128).
 struct CpuMoeMappedFp8 {
     using Dot = float (*)(const uint8_t* w, const float* row_scale,
@@ -184,6 +184,7 @@ struct CpuMoeMappedFp8 {
     explicit operator bool() const { return dot != nullptr; }
 };
 
+CpuMoeMappedFp8::Dot cpu_moe_scalar_mapped_fp8_dot();
 CpuMoeMappedFp8::Dot cpu_moe_mapped_fp8_dot(CpuMoeMode mode);
 CpuMoeMappedFp8::Rows cpu_moe_mapped_fp8_rows(CpuMoeMode mode);
 CpuMoeMappedFp8::GateUpChunk cpu_moe_mapped_fp8_gate_up_chunk(CpuMoeMode mode);

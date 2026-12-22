@@ -273,8 +273,8 @@ inline void test_nvfp4_safetensors_loader() {
         catch (const std::runtime_error&) { rejected = true; }
         check(rejected, "FP8 mismatched source shape");
     }
-#if defined(__x86_64__) || defined(_M_X64)
     {
+#if defined(__x86_64__) || defined(_M_X64)
         auto cpu_has_avx2 = []() {
 #if defined(_MSC_VER)
             int regs[4];
@@ -305,6 +305,7 @@ inline void test_nvfp4_safetensors_loader() {
 #endif
         };
 
+#endif
         auto check_all_fp8_codes = [&](const char* label, CpuMoeMappedFp8::Dot dot_fn) {
             constexpr int kCols = 128;
             alignas(64) std::array<uint8_t, kCols> raw_row{};
@@ -358,6 +359,8 @@ inline void test_nvfp4_safetensors_loader() {
             }
         };
 
+        check_all_fp8_codes("Scalar FP8", cpu_moe_scalar_mapped_fp8_dot());
+#if defined(__x86_64__) || defined(_M_X64)
         if (cpu_has_avx512()) {
             const auto d512 = cpu_moe_avx512_mapped_fp8_dot();
             check(d512 != nullptr, "AVX-512 FP8 dot available");
@@ -652,7 +655,8 @@ inline void test_nvfp4_safetensors_loader() {
             check_all_fp8_codes("AVX2 FP8", d2);
         }
 
-        if (cpu_has_avx512() || cpu_has_avx2()) {
+#endif
+        {
             // Dual-layout + mixed pinned_l2 hit/miss consistency test for ChannelFp8.
             constexpr int64_t fp8_h = 256, fp8_i = 128;
             const auto make_fp8_raw = [&](int64_t r, int64_t c, uint32_t seed) {
@@ -867,11 +871,19 @@ inline void test_nvfp4_safetensors_loader() {
                     check(rel_l2(out_staged, out_ref) < 1e-5, "ChannelFp8 staged planar rel_l2 < 1e-5");
                     check(rel_l2(out_mmap, out_ref) < 1e-5, "ChannelFp8 mmap rel_l2 < 1e-5");
                     check(rel_l2(out_mixed, out_ref) < 1e-5, "ChannelFp8 mixed pinned_l2 rel_l2 < 1e-5");
+                    const CpuMoeMappedFp8 portable{fp8_f32.gate, fp8_f32.up, fp8_f32.down,
+                                                   cpu_moe_scalar_mapped_fp8_dot()};
+                    std::fill(out_mixed.begin(), out_mixed.end(), 0.0f);
+                    const int c_portable = cpu_moe_accumulate_layer(
+                        &fp8_workers, ws_mixed, bank.plane(0), bank.plane(1), bank.plane(2),
+                        rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_mixed.data(),
+                        CpuMoeMode::ParallelF32, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &mixed_l2, {}, {}, portable);
+                    check(c_portable == c_ref && rel_l2(out_mixed, out_ref) < 1e-5,
+                          "Portable ChannelFp8 dot preserves planar L2 and mmap layouts");
                 }
             }
         }
     }
-#endif
     const auto triplets = find_nvfp4_triplets(checkpoint);
     check(triplets.size() == 3, "expected ordinary, packed and sharded NVFP4 triplets");
     const auto& triplet = triplets[0];
