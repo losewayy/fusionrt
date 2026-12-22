@@ -125,6 +125,9 @@ KvDiskCache::Key CudaSessionManager::disk_key(bool fused) const {
         // A different recurrence or expert reduction must not inherit old
         // prompt state. Leave the file format and all other models unchanged.
         mix(qwen4_prefill::kRankedRecipe);
+        // Older mixed-format prompts accumulated hot and cold sums separately.
+        if (qwen4_prefill::ranked_prompt(weights_.moe_pools()) == qwen4_prefill::RankedPrompt::ChunksOnly)
+            mix(qwen4_prefill::kMixedRows);
         for (const auto& pool : weights_.moe_pools())
             mix(pool && pool->async_ring && pool->async_ring->device_ranks());
     }

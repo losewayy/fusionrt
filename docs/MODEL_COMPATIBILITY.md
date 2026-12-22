@@ -103,6 +103,8 @@ The FP8 path requires E4M3 weights, one finite positive FP32 multiplier per outp
 
 For short mixed-device calls (1–8 rows), the read-only expert cache can retain each router rank until the final sum. This requires separate planar gate and up matrices, SiLU, the AVX-512 VNNI CPU chunks and a direct slot map. CPU and CUDA use the same FP32 accumulation order and activation. On the 12 GB RTX 5070 Ti Laptop, a 45-position Swift replay produced bit-identical logits with FP8 promotion enabled and disabled. This check covers changes in expert placement; other CPU backends and long prefill use different kernels.
 
+Short fused text prompts outside the shared prefill window use chunks of up to eight rows when every mixed expert pool has rank storage. This keeps expert sums in router order as GPU residency changes. It can increase prefill latency and change generated text relative to earlier builds. The disk cache uses a separate key for this path. Image inputs and large shared-window sweeps retain their existing execution paths.
+
 On an RTX 5070 Ti Laptop with 12 GB VRAM, serving passed a text calculation, a two-color image check, a tool call with an integer argument, a 14-request synthetic agent replay (128 log records, two images, cancellation and retry), and a basic RadixArk DFlash 2 smoke check (`3/3`). These checks establish basic functionality. Full 256K context and long-task quality comparison against original Qwen4 remain unverified for this checkpoint.
 
 ---

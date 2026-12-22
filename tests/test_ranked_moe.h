@@ -6,6 +6,7 @@
 #include "../src/core/moe_silu.h"
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/cuda/matmul/ranked_moe.h"
+#include "../src/cuda/qwen4_prefill_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -315,7 +316,30 @@ inline void channel_fp8(CudaContext& ctx) {
     }
 }
 
+inline void check_prompt_pools() {
+    using qwen4_prefill::RankedPrompt;
+    using qwen4_prefill::ranked_prompt;
+    struct Ring {
+        bool ready = true;
+        bool device_ranks() const { return ready; }
+    } first, second;
+    struct Pool { DType dtype_gate; bool preserve_ranks; Ring* async_ring; };
+    Pool native{DType::NVFP4, true, &first}, channel{DType::F8_E4M3_SCALED, true, &second};
+    std::vector<Pool*> pools;
+    check(ranked_prompt(pools) == RankedPrompt::Disabled, "Empty prompt pools");
+    pools.push_back(&native);
+    check(ranked_prompt(pools) == RankedPrompt::NativeFp4, "Native prompt sweep");
+    pools.push_back(&channel);
+    check(ranked_prompt(pools) == RankedPrompt::ChunksOnly, "Mixed prompt must retain router ranks");
+    first.ready = false;
+    check(ranked_prompt(pools) == RankedPrompt::Disabled, "Missing rank storage");
+    first.ready = true;
+    channel.preserve_ranks = false;
+    check(ranked_prompt(pools) == RankedPrompt::Disabled, "Unranked expert pool");
+}
+
 inline void run(CudaContext& ctx) {
+    check_prompt_pools();
     channel_fp8(ctx);
     check(cpu_moe_ranked_gate_up(CpuMoeMode::ParallelF32) == nullptr, "Incompatible CPU arithmetic");
     for (float v : {-100.f, -90.f, -88.75f, -80.f, -78.f, -9.f, -2.f, -0.125f, 0.f, 1.f, 7.f, 23.f}) {

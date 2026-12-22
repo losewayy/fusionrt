@@ -18,6 +18,22 @@ inline constexpr int kCheckpointRows = 16;
 inline constexpr int kMixedRows = 8;
 inline constexpr uint64_t kRankedRecipe = 0x46525443524b3032ULL;
 
+// Short chunks need a rank workspace in every pool. The wider sweep and
+// checkpoint-tail fast paths still require the native NVFP4 layout.
+enum class RankedPrompt { Disabled, ChunksOnly, NativeFp4 };
+
+template<class Pools>
+RankedPrompt ranked_prompt(const Pools& pools) {
+    if (pools.empty()) return RankedPrompt::Disabled;
+    auto mode = RankedPrompt::NativeFp4;
+    for (const auto& pool : pools) {
+        if (!pool || !pool->preserve_ranks || !pool->async_ring || !pool->async_ring->device_ranks())
+            return RankedPrompt::Disabled;
+        if (pool->dtype_gate != DType::NVFP4) mode = RankedPrompt::ChunksOnly;
+    }
+    return mode;
+}
+
 // Do not cross an explicit checkpoint or consume the final logit row.
 // If possible, split a width+1 remainder into two non-scalar groups.
 inline constexpr int replay_rows(int remaining, int width, int to_anchor) noexcept {

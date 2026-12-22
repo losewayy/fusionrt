@@ -470,14 +470,6 @@ void replace_image_embeddings(CudaContext& ctx, const Tensor& dest, int begin, i
 
 namespace {
 constexpr int kWindowPrefillRows = kMoePrefillLayerTileRows;
-
-bool ranked_prompt_ready(const CudaModelWeights& weights) {
-    const auto& pools = weights.moe_pools();
-    return !pools.empty() && std::ranges::all_of(pools, [](const auto& pool) {
-        return pool && pool->dtype_gate == DType::NVFP4 && pool->preserve_ranks &&
-               pool->async_ring && pool->async_ring->device_ranks();
-    });
-}
 }  // namespace
 
 void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token_ids, int count,
@@ -572,9 +564,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const bool allow_prefill_windows = !loop_enabled &&
         (count >= kWindowPrefillRows || image_window || shared_text_window) &&
         !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed));
+    const auto ranked_mode = qwen4_prefill::ranked_prompt(pools);
     const bool ranked_chunks = !loop_enabled && layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
         !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
-        ranked_prompt_ready(weights_);
+        ranked_mode != qwen4_prefill::RankedPrompt::Disabled;
     const bool group_prompt = !loop_enabled && ranked_chunks && !capture_mtp_hidden_ && !pa.enabled &&
         capacity >= 2 * CudaPromptGroup::tile && (!draft || draft->window_size() >= count) &&
         CudaPromptGroup::supported(ctx, weights_);
@@ -683,7 +676,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // A ranked sweep also needs grouped projection and residual storage. The
     // eager row limit alone can fit the input while the live tensors overflow.
     if (layered && !ordered_layers.empty() &&
-        (count > capacity || (ranked_prompt_ready(weights_) && !sizing_workspace_)) && !capture_mtp_hidden_ &&
+        (count > capacity || (ranked_mode == qwen4_prefill::RankedPrompt::NativeFp4 && !sizing_workspace_)) && !capture_mtp_hidden_ &&
         !layer_trace && !op_trace && !replay &&
         (inputs_embeds.empty() || (image_window && !gemma_images && image_end == end))) {
         // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
@@ -1178,7 +1171,8 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
     const bool canonical = !loop_enabled && weights_.config().qwen4exp.enabled() && ctx.kv_dtype() != DType::F32 &&
         use_fused && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset &&
         (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
-         static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));
+         static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows &&
+         qwen4_prefill::ranked_prompt(weights_.moe_pools()) == qwen4_prefill::RankedPrompt::NativeFp4));
     const int bulk = canonical ? qwen4_prefill::aligned_prefix(start_pos, count) : count;
     // Every prompt row is already known. The same batched replay can
     // advance the target with or without an attached draft model.
