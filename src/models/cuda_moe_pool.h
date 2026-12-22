@@ -284,6 +284,7 @@ struct CudaMoePool {
     // Prefill and decode never share an upload phase. A decode job owns the
     // pending commit list until its DMA completion event has been recorded.
     bool decode_upload_queued_ = false;
+    bool prefill_sync_pending_ = false;
     int restored_tail_begin_ = 0;
     bool decode_upload_submitted(bool wait);
     void issue_decode_upload();
@@ -303,7 +304,8 @@ struct CudaMoePool {
     bool prepare_prefill_layer(int pool_layer, cudaStream_t stream, int& out_parity, bool prefetch_next, bool has_more_chunks);
     void record_prefill_layer_done(int parity, cudaStream_t stream);
     void record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints, cudaStream_t stream);
-    void end_prefill(CudaContext& ctx);
+    void end_prefill(CudaContext& ctx, bool shared_phase_finish = false);
+    void finish_prefill_sync(CudaContext& ctx);
 
 private:
     void stage_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&,

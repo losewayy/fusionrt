@@ -11,6 +11,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_elastic_pinned_l2.h"
 #include "../src/models/cuda_moe_pool.h"
+#include "../src/models/cuda_shared_expert_prefill.h"
 #include "../src/models/cuda_resident_upload.h"
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/models/expert_store.h"
@@ -1617,6 +1618,161 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, quarantine demotion, and trim\n";
 }
 
+static void test_shared_prefill_finish_and_non_donor_preservation(CudaContext& ctx) {
+    auto require = [](bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    };
+    const auto rewind = ctx.scratch_arena().scoped_rewind();
+    constexpr int kHidden = 256;
+    constexpr int kInter = 256;
+    constexpr int kExperts = 2;
+    constexpr int kPoolALayers = 4;
+    constexpr int kPoolBLayers = 3;
+    constexpr int kPoolASlots = 6;  // donor: double window (4 slots) + 2 retained
+    constexpr int kPoolBSlots = 4;  // non-donor: cannot fit double window (4 slots) with >=1 retained, but enters single-window borrower (2 <= floor(4*0.6))
+
+    auto make_store = [&](DType dt, int seed) {
+        HostTensor gu({kExperts, 2 * kInter, kHidden}, dt);
+        HostTensor dn({kExperts, kHidden, kInter}, dt);
+        std::memset(gu.storage.data(), seed, gu.storage.size());
+        std::memset(dn.storage.data(), seed + 1, dn.storage.size());
+        return std::make_shared<ExpertStore>(std::move(gu), HostTensor{}, std::move(dn));
+    };
+
+    auto cache = std::make_shared<CudaExpertCache>(ctx);
+    std::vector<CudaSparseMoELayer> ordered_layers;
+    ordered_layers.reserve(kPoolALayers + kPoolBLayers);
+
+    auto pool_a = std::make_shared<CudaMoePool>();
+    auto pool_b = std::make_shared<CudaMoePool>();
+    std::array<std::shared_ptr<CudaMoePool>, 2> pools{pool_a, pool_b};
+
+    auto init_pool = [&](const std::shared_ptr<CudaMoePool>& pool, DType dt, int num_layers, int slots,
+                         int first_model_layer, int seed_base) {
+        const auto probe_store = make_store(dt, seed_base);
+        pool->E = kExperts;
+        pool->l1_slots = slots;
+        pool->dtype_gate = dt;
+        pool->dtype_down = dt;
+        pool->unit_gate = probe_store->expert_bytes(0);
+        pool->unit_up = 0;
+        pool->unit_down = probe_store->expert_bytes(2);
+        pool->readonly_cache = cache;
+        pool->fprof_seeded = false;
+        pool->has_decoded_ = false;
+        pool->gpu_gate_up_w = ctx.scratch_arena().alloc_tensor({slots, 2 * kInter, kHidden}, dt);
+        pool->gpu_down_w = ctx.scratch_arena().alloc_tensor({slots, kHidden, kInter}, dt);
+        pool->arena = GlobalExpertArena(GlobalExpertArena::Config{
+            .num_layers = num_layers,
+            .experts_per_layer = kExperts,
+            .l1_slots = slots,
+        });
+        std::vector<int32_t> initial_resident;
+        initial_resident.reserve(static_cast<size_t>(slots));
+        for (int s = 0; s < slots; ++s) initial_resident.push_back(s);
+        require(pool->arena.set_resident(initial_resident), "Failed to seed test pool arena");
+
+        pool->layers.resize(static_cast<size_t>(num_layers));
+        for (int pl = 0; pl < num_layers; ++pl) {
+            CudaSparseMoELayer layer;
+            layer.cfg.hidden_size = kHidden;
+            layer.cfg.intermediate_size = kInter;
+            layer.cfg.num_experts = kExperts;
+            layer.cfg.gpu_resident_experts = slots;
+            layer.cfg.top_k = 1;
+            layer.model_layer_index = first_model_layer + pl;
+            layer.pool_layer_index = pl;
+            layer.global_pool = pool;
+            layer.expert_store = (pl == 0) ? probe_store : make_store(dt, seed_base + pl * 2);
+            layer.gpu_gate_up_w = pool->gpu_gate_up_w;
+            layer.gpu_down_w = pool->gpu_down_w;
+            layer.expert_to_slot.resize(kExperts, -1);
+            for (int e = 0; e < kExperts; ++e) {
+                layer.expert_to_slot[static_cast<size_t>(e)] =
+                    pool->arena.l1_slot(GlobalExpertArena::global_id(pl, e, kExperts));
+            }
+            layer.d_expert_to_slot = ctx.scratch_arena().alloc_tensor({kExperts}, DType::I32);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer.d_expert_to_slot.ptr(), layer.expert_to_slot.data(),
+                                                kExperts * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+            ordered_layers.push_back(std::move(layer));
+            pool->layers[static_cast<size_t>(pl)].layer = &ordered_layers.back();
+            pool->layers[static_cast<size_t>(pl)].model_moe_index = first_model_layer + pl;
+            pool->layers[static_cast<size_t>(pl)].E = kExperts;
+        }
+        pool->init_cuda_resources(ctx);
+    };
+
+    init_pool(pool_a, DType::Q4_K, kPoolALayers, kPoolASlots, 0, 1);
+    init_pool(pool_b, DType::Q4_K, kPoolBLayers, kPoolBSlots, kPoolALayers, 20);
+    ctx.synchronize();
+
+    // Make pool_b's unmapped expert (layer=2, expert=1) much hotter than its resident tail slots.
+    const std::array<double, kExperts> heat_l0{10.0, 1.0};
+    const std::array<double, kExperts> heat_l1{1.0, 1.0};
+    const std::array<double, kExperts> heat_l2{1.0, 100.0};
+    pool_b->arena.set_heat(0, heat_l0);
+    pool_b->arena.set_heat(1, heat_l1);
+    pool_b->arena.set_heat(2, heat_l2);
+    std::vector<int32_t> expected_b_slots(kPoolBSlots, -1);
+    for (int s = 0; s < kPoolBSlots; ++s) expected_b_slots[static_cast<size_t>(s)] = pool_b->arena.slot_expert(s);
+
+    const size_t avail_scratch = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
+        ? ctx.scratch_arena().capacity() - ctx.scratch_arena().used()
+        : 0;
+    const size_t grouped_ws = std::min<size_t>(16u << 20, avail_scratch / 2);
+
+    {
+        CudaExpertPrefillPhase phase(ctx, pools);
+        const bool shared = phase.enter(kMoePrefillLayerTileRows, true, ordered_layers, grouped_ws,
+                                        /*require_shared=*/true, 0, 0, /*allow_hybrid_share=*/false);
+        require(shared, "Shared prefill plan must succeed with donor pool_a and non-donor pool_b");
+        require(pool_a->prefill_active && pool_b->prefill_active,
+                "Both pools must enter prefill_active under shared phase");
+        require(pool_b->shared_prefill != nullptr, "pool_b must attach shared_prefill");
+        require(pool_a->shared_prefill->retained_slots(*pool_a) < pool_a->l1_slots,
+                "pool_a must be chosen as donor pool");
+        require(pool_b->shared_prefill->retained_slots(*pool_b) == pool_b->l1_slots,
+                "pool_b must remain an untouched non-donor pool");
+        require(pool_b->borrower.active() && pool_b->borrower.plan().borrow_begin < pool_b->l1_slots,
+                "Test must exercise pool_b borrower.begin < l1_slots clamping path");
+        // Simulate cold-start recorded routes on non-donor pool_b.
+        pool_b->prefill_warmed = true;
+        phase.finish();
+    }
+
+    require(!pool_a->prefill_active && !pool_a->prefill_restore_failed && !pool_a->prefill_warmed,
+            "pool_a must be cleanly restored after CudaExpertPrefillPhase::finish()");
+    require(!pool_b->prefill_active && !pool_b->prefill_restore_failed && !pool_b->prefill_warmed,
+            "pool_b must be cleanly restored after CudaExpertPrefillPhase::finish()");
+    for (int s = 0; s < kPoolBSlots; ++s) {
+        require(pool_b->arena.slot_expert(s) == expected_b_slots[static_cast<size_t>(s)],
+                "Untouched non-donor pool_b must keep every L1 slot intact across shared prefill finish");
+    }
+    for (int pl = 0; pl < kPoolBLayers; ++pl) {
+        const auto& layer = ordered_layers[static_cast<size_t>(kPoolALayers + pl)];
+        for (int e = 0; e < kExperts; ++e) {
+            require(layer.expert_to_slot[static_cast<size_t>(e)] ==
+                        pool_b->arena.l1_slot(GlobalExpertArena::global_id(pl, e, kExperts)),
+                    "pool_b layer expert_to_slot must match preserved arena residency");
+        }
+    }
+
+    // Verify deferred end_prefill(..., true) + finish_prefill_sync() two-phase lifecycle directly.
+    pool_b->begin_prefill(ctx, kMoePrefillLayerTileRows, nullptr);
+    require(pool_b->prefill_active, "pool_b standalone begin_prefill must activate prefill");
+    pool_b->end_prefill(ctx, /*shared_phase_finish=*/true);
+    require(pool_b->prefill_active, "end_prefill(..., true) must defer clearing prefill_active until finish_prefill_sync");
+    pool_b->finish_prefill_sync(ctx);
+    require(!pool_b->prefill_active && !pool_b->prefill_restore_failed && !pool_b->prefill_warmed,
+            "finish_prefill_sync must finalize restore flags");
+    pool_b->finish_prefill_sync(ctx);  // idempotent no-op
+
+    ctx.synchronize();
+    pool_a->release_cuda_resources();
+    pool_b->release_cuda_resources();
+    std::cout << "  [PASS] Shared prefill phase finish, deferred sync, and non-donor slot preservation\n";
+}
+
 void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
     test_moe_residual_order(ctx);
     test_resident_upload_plan(ctx);
@@ -2026,6 +2182,7 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         expect_close(std::vector<float>(h2.data<float>(), h2.data<float>() + mc.hidden_size), ref, 1e-4, 1e-4, "MoE GPU-resident vs CPU-offload parity");
     }
     test_elastic_two_tier_l2_and_swap_recycling();
+    test_shared_prefill_finish_and_non_donor_preservation(ctx);
 }
 #endif
 

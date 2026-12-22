@@ -1323,7 +1323,7 @@ void CudaMoePool::record_prefill_routes_async(int pool_layer, const int32_t* d_t
     prefill_warmed = true;
 }
 
-void CudaMoePool::end_prefill(CudaContext& ctx) {
+void CudaMoePool::end_prefill(CudaContext& ctx, bool shared_phase_finish) {
     if (!prefill_active) return;
     auto* shared = std::exchange(shared_prefill, nullptr);
     if (shared) prefill_restore_failed = true;
@@ -1376,7 +1376,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     prefill_route_counts_device = nullptr;
     const auto leave = borrower.leave_prefill();
     const int borrow_begin = shared
-        ? std::min(leave.restored.begin, shared->retained_slots(*this))
+        ? shared->retained_slots(*this)
         : leave.restored.begin;
     const size_t n = layers.size();
 
@@ -1771,19 +1771,15 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
                                                 cudaMemcpyHostToDevice, swap_stream));
         }
     }
-    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
     // During a full sweep the borrowed range is rebuilt from host weights.
     // Evicting the untouched head can make a later CPU miss fault on disk
     // unless ElasticPinnedL2 is active to absorb recycled victims.
     restored_tail_begin_ = (readonly_cache && !disjoint_l2 && preserve_ranks && fprof_seeded &&
                             !pinned_l2.active() &&
                             borrow_begin > 0 && borrow_begin < l1_slots) ? borrow_begin : 0;
-    prefill_restore_failed = false;
-    prefill_active = false;
-    prefill_warmed = false;
-    if (!has_decoded_ && !fprof_seeded) decode_ticks = 0;
-    ring_queued_layer = -1;
-    ring_queued_parity = -1;
+    prefill_sync_pending_ = true;
+    if (shared_phase_finish) return;
+    finish_prefill_sync(ctx);
     elastic_host::reclaim_after_inference_phase();
     (void)pinned_l2.trim_if_pressured();
 #ifdef _WIN32
@@ -1792,6 +1788,18 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         restored_tail_begin_ = std::min(restored_tail_begin_, std::max(1, host_copy_begin));
     }
 #endif
+}
+
+void CudaMoePool::finish_prefill_sync(CudaContext& ctx) {
+    if (!prefill_sync_pending_) return;
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    prefill_sync_pending_ = false;
+    prefill_restore_failed = false;
+    prefill_active = false;
+    prefill_warmed = false;
+    if (!has_decoded_ && !fprof_seeded) decode_ticks = 0;
+    ring_queued_layer = -1;
+    ring_queued_parity = -1;
     if (!fprof_seeded && !has_decoded_) {
         promote_cold_start_from_prefill(ctx);
     }

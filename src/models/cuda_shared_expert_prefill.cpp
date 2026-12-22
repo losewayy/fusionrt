@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -1169,25 +1170,63 @@ void CudaExpertPrefillPhase::finish() {
     if (!opened_) return;
     const char* profile = std::getenv("FUSIONRT_PREFILL_PROFILE");
     const bool measure = profile && profile[0] == '1';
-    const auto start = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = measure ? Clock::now() : Clock::time_point{};
     std::exception_ptr failure;
     try {
         if (shared_) shared_->finish();
     } catch (...) {
         failure = std::current_exception();
     }
+    const auto t_shared = measure ? Clock::now() : Clock::time_point{};
     for (size_t i = 0; i < opened_; ++i) {
         try {
-            pools_[i]->end_prefill(ctx_);
+            pools_[i]->end_prefill(ctx_, /*shared_phase_finish=*/true);
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }
     }
+    const auto t_restore = measure ? Clock::now() : Clock::time_point{};
+    for (size_t i = 0; i < opened_; ++i) {
+        try {
+            pools_[i]->finish_prefill_sync(ctx_);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    const auto t_sync = measure ? Clock::now() : Clock::time_point{};
+    try {
+        elastic_host::reclaim_after_inference_phase();
+    } catch (...) {
+        if (!failure) failure = std::current_exception();
+    }
+    for (size_t i = 0; i < opened_; ++i) {
+        try {
+            (void)pools_[i]->pinned_l2.trim_if_pressured();
+#ifdef _WIN32
+            auto& pool = *pools_[i];
+            if (pool.restored_tail_begin_ > 0 && pool.host_copy_begin >= 0 &&
+                pool.has_elastic_vmm() && !pool.prefetch &&
+                elastic_host::host_memory_healthy()) {
+                pool.restored_tail_begin_ = std::min(pool.restored_tail_begin_,
+                                                     std::max(1, pool.host_copy_begin));
+            }
+#endif
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    const auto t_end = measure ? Clock::now() : Clock::time_point{};
     opened_ = 0;
     if (failure) std::rethrow_exception(failure);
     if (measure) {
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::cerr << "[PP_GUARD end] " << ms << "ms\n";
+        auto ms = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::cerr << "[PP_GUARD end] " << ms(t0, t_end) << "ms (shared=" << ms(t0, t_shared)
+                  << " restore=" << ms(t_shared, t_restore)
+                  << " sync=" << ms(t_restore, t_sync)
+                  << " reclaim=" << ms(t_sync, t_end) << ")\n";
     }
 }
 

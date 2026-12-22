@@ -399,7 +399,6 @@ template <bool FromParts>
 __global__ void __launch_bounds__(256)
 k_dflash2_topk_batch(const float* __restrict__ in_vals, const int32_t* __restrict__ in_ids,
                      int n, int k, float* __restrict__ out_vals, int32_t* __restrict__ out_ids) {
-    pdl_launch_dependents();
     pdl_wait();
     constexpr int kWarps = 8;
     __shared__ float s_vals[kWarps * 32];
@@ -454,6 +453,7 @@ k_dflash2_topk_batch(const float* __restrict__ in_vals, const int32_t* __restric
         if (lane == best_lane && cursor < kThreadCap) ++cursor;
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     // Warp 0 merges the 8 warps' top-k (8 * k <= 256 entries) using iterative warp argmax.
     if (warp == 0) {
