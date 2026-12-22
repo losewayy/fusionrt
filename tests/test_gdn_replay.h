@@ -28,9 +28,10 @@ inline void test_draft_commit_order(CudaContext& ctx) {
         if (scratch != frame.ptr()) throw std::runtime_error("Draft replay scratch aliased graph storage");
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(scratch, 0, frame.nbytes(), ctx.stream()));
     }};
+    DraftPhaseProfile phases;
     for (int i = 1; i <= 8; ++i) {
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(src.ptr(), i, src.nbytes(), ctx.stream()));
-        run_draft_graph(ctx, graph, frame, &commit);
+        run_draft_graph(ctx, graph, frame, &commit, i % 2 ? nullptr : &phases);
         if (calls != i || arena.used() != used || arena.base() != base ||
             cudaStreamQuery(ctx.aux_stream()) != cudaSuccess)
             throw std::runtime_error("Draft replay did not join or restore scratch");
@@ -39,8 +40,10 @@ inline void test_draft_commit_order(CudaContext& ctx) {
             if (static_cast<int>(byte) != i) throw std::runtime_error("Stale draft graph input");
     }
     ++commit.scratch_bytes;
-    run_draft_graph(ctx, graph, frame, &commit);
+    run_draft_graph(ctx, graph, frame, &commit, &phases);
     if (calls != 8) throw std::runtime_error("Draft overlap exceeded retired frame");
+    if (phases.graphs != 5 || phases.folds != 4 || phases.sync_host_ms > phases.graph_host_ms)
+        throw std::runtime_error("Draft profiling mixed folded and standalone replay");
     struct ReplayError {};
     commit = {frame.nbytes(), [] { throw ReplayError{}; }};
     try {

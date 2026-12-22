@@ -137,7 +137,8 @@ public:
                                   int limit, float temperature, std::mt19937_64&, const DraftCommit*,
                                   int top_k, float top_p, float min_p, float presence_penalty,
                                   const uint8_t* presence_mask,
-                                  float repeat_penalty, std::span<const int32_t> repeat_history) override;
+                                  float repeat_penalty, std::span<const int32_t> repeat_history,
+                                  DraftPhaseProfile* phases) override;
 
 private:
     void release_prefill_observed() noexcept {
@@ -736,7 +737,8 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                                            float temperature, std::mt19937_64& rng, const DraftCommit* pending,
                                            int top_k, float top_p, float min_p, float presence_penalty,
                                            const uint8_t* presence_mask,
-                                           float repeat_penalty, std::span<const int32_t> repeat_history) {
+                                           float repeat_penalty, std::span<const int32_t> repeat_history,
+                                           DraftPhaseProfile* phases) {
     if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
         throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -790,8 +792,14 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_meta_.ptr(), meta_vals, sizeof(meta_vals),
                                                 cudaMemcpyHostToDevice, stream));
         }
+        using Clock = DraftPhaseProfile::Clock;
+        const auto anchor_start = phases ? Clock::now() : Clock::time_point{};
         const bool uploaded_anchor = target_.upload_token_rows(
             ctx, std::span<const int32_t>(&anchor, 1), d_x_.ptr<float>(), 1.0f);
+        if (phases && uploaded_anchor) {
+            ++phases->anchors;
+            phases->anchor_host_ms += DraftPhaseProfile::ms(anchor_start, Clock::now());
+        }
         const bool embed_anchor_on_gpu = !uploaded_anchor;
 
         // The graph and its scratch addresses do not depend on the target's
@@ -840,7 +848,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             }
         }
         if (gpu_select && propose_graph_.valid()) {
-            run_draft_graph(ctx, propose_graph_, observed_, observed_rows_ == 0 ? pending : nullptr);
+            run_draft_graph(ctx, propose_graph_, observed_, observed_rows_ == 0 ? pending : nullptr, phases);
         } else {
             emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, stochastic_gpu, use_shortlist, logits, eff_mask, eff_repeat);
             if (gpu_select) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -8,6 +8,7 @@ namespace fusionrt {
 
 class CudaContext;
 struct CudaPrefixImage;
+struct DraftPhaseProfile;
 
 // Optional independent work on the target stream. A provider may submit it
 // once on the calling thread during propose(); the caller drains any remainder.
@@ -60,7 +61,8 @@ public:
                                            float min_p = 0.0f, float presence_penalty = 0.0f,
                                            const uint8_t* presence_mask = nullptr,
                                            float repeat_penalty = 1.0f,
-                                           std::span<const int32_t> repeat_history = {}) = 0;
+                                           std::span<const int32_t> repeat_history = {},
+                                           DraftPhaseProfile* phases = nullptr) = 0;
 };
 
 }  // namespace fusionrt

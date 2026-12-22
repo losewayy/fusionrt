@@ -1,6 +1,7 @@
 #include "adaptive_draft.h"
 #include "fusionrt/models.h"
 #include "cuda_dflash2.h"
+#include "cuda_draft_commit.h"
 #include "cuda_executor.h"
 #include "cuda_presence_mask.h"
 #include "cuda_prefill_progress.h"
@@ -384,6 +385,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
         ~SpecProfileScope() { ctx.spec_profile.enabled = prev; }
     } spec_profile_scope{ctx, spec_prof};
+    std::optional<DraftPhaseProfile> phases;
+    if (spec_prof && provider && speculative) phases.emplace();
     if (stats) {
         route_counters.counters.reset();
         // Decode commits advance the ring. Snapshot prompt coverage before the first step.
@@ -856,7 +859,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                                   options.sampling.top_k, options.sampling.top_p,
                                                   options.sampling.min_p, options.sampling.presence_penalty,
                                                   presence_mask.device_ptr(),
-                                                  options.sampling.repeat_penalty, df_repeat);
+                                                  options.sampling.repeat_penalty, df_repeat,
+                                                  phases && ctx.spec_profile.draft_capture_calls ? &*phases : nullptr);
                     const auto& hits = route_counters.counters;
                     const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
                     path.resize(window.proposals(path, hot, stochastic));
@@ -1307,6 +1311,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                       "[SPEC_PROFILE] draft calls=%d steady_ms=%.3f capture_calls=%d\n",
                       sp.draft_calls, draft_steady_ms, sp.draft_capture_calls);
         std::clog << buf;
+        if (phases && sp.draft_calls) {
+            const auto& p = *phases;
+            std::snprintf(buf, sizeof(buf),
+                          "[SPEC_PROFILE] draft_phases anchors=%d graphs=%d folds=%d anchor_host_ms=%.3f "
+                          "graph_host_ms=%.3f sync_host_ms=%.3f graph_stream_ms=%.3f fold_stream_ms=%.3f\n",
+                          p.anchors, p.graphs, p.folds, p.anchor_host_ms, p.graph_host_ms,
+                          p.sync_host_ms, p.graph_stream_ms, p.fold_stream_ms);
+            std::clog << buf;
+        }
         for (int i = 0; i < sp.num_pools; ++i) {
             const auto& p = sp.pools[static_cast<size_t>(i)];
             const double unit_kib = static_cast<double>(p.slot_weight_bytes) / 1024.0;

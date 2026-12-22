@@ -395,6 +395,8 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
   - `FUSIONRT_SPEC_PROFILE=1`：默认关闭。解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池和验证宽度统计。正式计速前请移除。
+    - DFlash 2 的 `draft_phases` 跳过首次提议，时间单位为毫秒，按请求累计。锚点上传的主机耗时除以 `anchors`，图回放的主机耗时和设备流跨度分别除以 `graphs`，与草稿并行的目标状态更新跨度除以 `folds`。各项仅在对应计数为正时有意义。
+    - `graph_host_ms` 已包含等待主流完成的 `sync_host_ms`。设备端的 `graph_stream_ms` 和 `fold_stream_ms` 可以重叠，包含流上的排队与调度影响。以上分项用于定位等待，不能相加或视作纯内核耗时。
     - 异步专家工作按发起阶段归属。最后一块预填可能在首次解码时才回收，仍排除在这里的池和宽度统计之外。核对等待时，比较各池 `wait_ms` 之和与各宽度 `wait_ms_per_step × (calls + cap)` 之和，留出打印舍入误差。
     - 按验证宽度分别读数。`cap` 是新捕获次数，`calls` 不含新捕获，`graph` 是其中使用图回放的次数。判断某个宽度是否回退到 Eager，要看该宽度的 `graph/calls`（要求 `calls > 0`）。同一请求可以混用两条路径。
     - `mean_ms` 是每次非新捕获验证耗时，`mean_tok` 是对应的平均交付量。`wait_ms_per_step` 按 `calls + cap` 平摊 GPU 等待冷专家的时间，这段等待发生在验证期间，不要再加到验证耗时上。完整解码速度还受草稿、采样和首次捕获影响。
