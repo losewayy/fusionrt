@@ -28,10 +28,12 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
         const auto& d = plane.front().desc;
         if (plane.size() != static_cast<size_t>(experts) || d.ndim != 2 || !d.nbytes())
             throw std::invalid_argument("Invalid encoded expert plane");
+        bool plane_fp8 = true;
         for (const auto& expert : plane) {
+            const bool fp8 = expert.layout == MappedWeightLayout::ChannelFp8;
             if (!expert.values.is_file_backed() ||
                 (!expert.block_scales.bytes().empty() && !expert.block_scales.is_file_backed()) ||
-                !expert.encode || expert.desc.ndim != 2 || expert.desc.dtype != d.dtype ||
+                (!expert.encode && !fp8) || expert.desc.ndim != 2 || expert.desc.dtype != d.dtype ||
                 expert.desc.shape != d.shape || !expert.desc.is_contiguous() ||
                 expert.desc.hadamard_block || expert.desc.byte_offset)
                 throw std::invalid_argument("Encoded experts must have immutable backing and a common layout");
@@ -44,7 +46,6 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
                     throw std::invalid_argument("Invalid ModelOpt NVFP4 expert views");
             }
             modelopt &= native;
-            const bool fp8 = expert.layout == MappedWeightLayout::ChannelFp8;
             if (fp8) {
                 const auto count = static_cast<size_t>(expert.desc.numel());
                 if (d.dtype != DType::F8_E4M3_SCALED || (d.shape[1] % 128) != 0 ||
@@ -53,10 +54,11 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
                     expert.block_scales.bytes().size() != static_cast<size_t>(d.shape[0]) * sizeof(float))
                     throw std::invalid_argument("Invalid ChannelFp8 expert views");
             }
+            plane_fp8 &= fp8;
             ch_fp8 &= fp8;
         }
         planes_[p].desc = Tensor::make_contiguous({experts, d.shape[0], d.shape[1]}, d.dtype, Backend::CPU);
-        sizes_[p] = d.nbytes();
+        sizes_[p] = plane_fp8 ? channel_fp8_planar_bytes(d.shape[0], d.shape[1]) : d.nbytes();
     }
     modelopt_nvfp4_ = modelopt;
     channel_fp8_ = ch_fp8;

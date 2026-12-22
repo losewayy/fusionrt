@@ -381,6 +381,26 @@ public:
             offset > src.bytes || length > src.bytes - offset) {
             return false;
         }
+        if (src.planar_concat) {
+            if (offset != 0 || length != src.bytes || src.values_bytes == 0 ||
+                src.values_bytes > src.bytes || src.scales_bytes > src.bytes - src.values_bytes) {
+                return false;
+            }
+            const uint8_t* vals = nullptr;
+            const uint8_t* scales = nullptr;
+            if (src.scales && src.scales_bytes > 0) {
+                if (!read_two_views({src.values, src.values_bytes}, scratch.values_buf,
+                                    {src.scales, src.scales_bytes}, scratch.scales_buf,
+                                    scratch, vals, scales)) {
+                    return false;
+                }
+            } else {
+                vals = read_view({src.values, src.values_bytes}, scratch.values_buf, scratch);
+                if (!vals) return false;
+            }
+            src.pack_from(vals, scales, dst, 0, src.bytes);
+            return true;
+        }
         if (src.encode) {
             if (src.block_bytes == 0 || (src.bytes % src.block_bytes) != 0 ||
                 (offset % src.block_bytes) != 0 || (length % src.block_bytes) != 0) {
@@ -425,7 +445,7 @@ public:
                                  ThreadScratch& scratch, bool reuse_resident = false) {
         // A shared prefill sweep may have just read these immutable bytes.
         // Encoded sources have separate value/scale spans, so keep direct I/O.
-        if (reuse_resident && src.file_backed && !src.encode && src.values &&
+        if (reuse_resident && src.file_backed && !src.encode && !src.planar_concat && src.values &&
             offset <= src.bytes && length <= src.bytes - offset &&
             resident_pages({src.values + offset, length}, scratch.values_buf)) {
             src.pack(dst, offset, length);

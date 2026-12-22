@@ -248,22 +248,9 @@ MappedQuantizedMatrix map_channel_fp8(const SafetensorsCheckpoint& checkpoint, c
             throw std::runtime_error("Invalid FP8 channel scale: " + weight);
     }
     auto desc = Tensor::make_contiguous({rows, cols}, type, Backend::CPU);
-    auto encode = [](const uint8_t* v, const uint8_t* s, float, uint8_t* dst,
-                     size_t first, size_t count, size_t stride) noexcept {
-        // One 128-byte weight payload (four codes per warp lane) plus a
-        // lossless copy of the channel multiplier per independently read block.
-        constexpr size_t codes = dtype_block_size(DType::F8_E4M3_SCALED);
-        constexpr size_t bytes = dtype_type_size(DType::F8_E4M3_SCALED);
-        static_assert(bytes == codes + sizeof(float));
-        const size_t blocks = stride / bytes;
-        v += first * blocks * codes;
-        for (size_t r = first; r < first + count; ++r)
-            for (size_t b = 0; b < blocks; ++b, dst += bytes, v += codes) {
-                std::memcpy(dst, v, codes);
-                std::memcpy(dst + codes, s + r * sizeof(float), sizeof(float));
-            }
-    };
-    return {std::move(desc), std::move(values), std::move(scales), 1.f, encode,
+    // PackedWeightSource transfers ChannelFp8 atomically via planar_concat:
+    // [values: rows * cols][scales: float[rows]][zero pad to 128B].
+    return {std::move(desc), std::move(values), std::move(scales), 1.f, nullptr,
             MappedWeightLayout::ChannelFp8};
 }
 

@@ -2,6 +2,7 @@
 
 #include "../src/core/cpu_moe.h"
 #include "../src/core/ngram_table.h"
+#include "../src/io/direct_mapped_reader.h"
 #include "../src/io/ssd_pager.h"
 #include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
@@ -243,16 +244,30 @@ inline void test_nvfp4_safetensors_loader() {
     {
         const auto matrix = map_channel_fp8(checkpoint, "channels.weight", 2, 256);
         const auto src = matrix.source();
-        using Codec = WeightCodec<DType::F8_E4M3_SCALED>;
-        const size_t row = row_nbytes(matrix.desc.dtype, 256);
-        check(src.file_backed && src.block_bytes == row && src.size() == 2 * row, "FP8 mapped row geometry");
-        std::vector<uint8_t> full(src.size()), part(row);
+        constexpr size_t val_bytes = 2u * 256u;
+        constexpr size_t scl_bytes = 2u * sizeof(float);
+        const size_t expected_total = channel_fp8_planar_bytes(2, 256);
+        check(expected_total == val_bytes + 128u && (expected_total % 128u) == 0,
+              "FP8 planar byte size rounds scale tail to 128B");
+        check(src.file_backed && src.planar_concat && src.encode == nullptr &&
+              src.block_bytes == expected_total && src.size() == expected_total &&
+              src.values_bytes == val_bytes && src.scales_bytes == scl_bytes,
+              "FP8 planar mapped geometry");
+        std::vector<uint8_t> full(src.size(), 0xaau);
         src.pack(full.data(), 0, full.size());
-        src.pack(part.data(), row, row);
-        check(std::memcmp(part.data(), full.data() + row, row) == 0, "FP8 transfer sliced by row");
-        check(Codec::value(full.data(), 0) == multipliers[0] &&
-              Codec::value(part.data(), 0) == multipliers[1] &&
-              Codec::value(part.data() + row / 2, 127) == -2 * multipliers[1], "FP8 exact FP32 channel scales");
+        check(std::memcmp(full.data(), channels.data(), val_bytes) == 0, "FP8 planar values bytes");
+        check(std::memcmp(full.data() + val_bytes, multipliers, scl_bytes) == 0,
+              "FP8 exact FP32 channel scales");
+        check(std::all_of(full.begin() + static_cast<ptrdiff_t>(val_bytes + scl_bytes), full.end(),
+                          [](uint8_t b) { return b == 0; }),
+              "FP8 planar scale tail must be zero-padded");
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        std::vector<uint8_t> direct(src.size(), 0x55u);
+        check(!reader.pack_source(src, direct.data(), 0, src.size() / 2, scratch),
+              "FP8 planar direct I/O must reject partial slices");
+        (void)reader.pack_source_or_fallback(src, direct.data(), 0, src.size(), scratch);
+        check(direct == full, "FP8 planar DirectMappedReader roundtrip");
         bool rejected = false;
         try { (void)map_channel_fp8(checkpoint, "channels.weight", 2, 128); }
         catch (const std::runtime_error&) { rejected = true; }
@@ -429,17 +444,54 @@ inline void test_nvfp4_safetensors_loader() {
                 }
                 const ExpertStore bank(std::move(planes));
                 check(bank.mapped_layout() == MappedWeightLayout::ChannelFp8, "ChannelFp8 ExpertStore layout");
+                const size_t expected_g = channel_fp8_planar_bytes(fused ? 2 * fp8_i : fp8_i, fp8_h);
+                const size_t expected_u = fused ? 0u : channel_fp8_planar_bytes(fp8_i, fp8_h);
+                const size_t expected_d = channel_fp8_planar_bytes(fp8_h, fp8_i);
+                check(bank.expert_bytes(0) == expected_g && bank.expert_bytes(1) == expected_u &&
+                      bank.expert_bytes(2) == expected_d &&
+                      (expected_g % 128u) == 0 && (expected_u % 128u) == 0 && (expected_d % 128u) == 0,
+                      "ChannelFp8 ExpertStore planar sizes are 128B aligned");
                 check(!bank.cpu_mapped_fp8(CpuMoeMode::Scalar), "Scalar mode disables mapped FP8");
                 const auto fp8_f32 = bank.cpu_mapped_fp8(CpuMoeMode::ParallelF32);
                 const auto fp8_q8 = bank.cpu_mapped_fp8(CpuMoeMode::ParallelQ8_1);
                 check(static_cast<bool>(fp8_f32) && static_cast<bool>(fp8_q8),
                       "ParallelF32 and ParallelQ8_1 enable mapped FP8");
 
-                // Pack expert 1 into block-packed pinned_l2 format (132B per 128 elements).
+                // Pack expert 1 into planar ChannelFp8 pinned_l2 format and verify DirectMappedReader parity.
+                DirectMappedReader fp8_reader;
+                DirectMappedReader::ThreadScratch fp8_scratch;
                 const auto pack_matrix = [&](const MappedQuantizedMatrix& m) {
                     const auto src = m.source();
-                    std::vector<uint8_t> buf(src.size());
+                    std::vector<uint8_t> buf(src.size(), 0xaau);
+                    std::vector<uint8_t> direct(src.size(), 0x55u);
                     src.pack(buf.data(), 0, buf.size());
+                    (void)fp8_reader.pack_source_or_fallback(src, direct.data(), 0, src.size(), fp8_scratch);
+                    check(direct == buf, "ChannelFp8 planar DirectMappedReader matches pack()");
+                    const size_t vb = static_cast<size_t>(m.desc.shape[0] * m.desc.shape[1]);
+                    const size_t sb = static_cast<size_t>(m.desc.shape[0]) * sizeof(float);
+                    check(std::memcmp(buf.data(), m.values.bytes().data(), vb) == 0 &&
+                          std::memcmp(buf.data() + vb, m.block_scales.bytes().data(), sb) == 0 &&
+                          std::all_of(buf.begin() + static_cast<ptrdiff_t>(vb + sb), buf.end(),
+                                      [](uint8_t b) { return b == 0; }),
+                          "ChannelFp8 planar slab bytes and zero pad");
+                    return buf;
+                };
+                // Generic 132B/128-elem block-packed reference slabs for Scalar fallback parity check.
+                const auto pack_generic_132 = [&](const MappedQuantizedMatrix& m) {
+                    const int64_t r = m.desc.shape[0];
+                    const int64_t c = m.desc.shape[1];
+                    const int64_t nb = c / 128;
+                    const size_t row_bytes = static_cast<size_t>(nb) * 132u;
+                    std::vector<uint8_t> buf(static_cast<size_t>(r) * row_bytes);
+                    const uint8_t* v = m.values.bytes().data();
+                    const uint8_t* s = m.block_scales.bytes().data();
+                    for (int64_t row = 0; row < r; ++row) {
+                        for (int64_t b = 0; b < nb; ++b) {
+                            uint8_t* dst = buf.data() + static_cast<size_t>(row) * row_bytes + static_cast<size_t>(b) * 132u;
+                            std::memcpy(dst, v + static_cast<size_t>(row * c + b * 128), 128u);
+                            std::memcpy(dst + 128u, s + static_cast<size_t>(row) * sizeof(float), sizeof(float));
+                        }
+                    }
                     return buf;
                 };
                 const auto e1_g = pack_matrix(bank.mapped_expert(0, 1));
@@ -453,6 +505,21 @@ inline void test_nvfp4_safetensors_loader() {
                     1, e1_g.size(), e1_u.size(), e1_d.size(),
                     g_slabs, fused ? std::span<const uint8_t* const>{} : std::span<const uint8_t* const>(u_slabs, 1),
                     d_slabs, e2l2, 3};
+
+                const auto ref_g1 = pack_generic_132(bank.mapped_expert(0, 1));
+                const auto ref_g2 = pack_generic_132(bank.mapped_expert(0, 2));
+                const auto ref_u1 = fused ? std::vector<uint8_t>{} : pack_generic_132(bank.mapped_expert(1, 1));
+                const auto ref_u2 = fused ? std::vector<uint8_t>{} : pack_generic_132(bank.mapped_expert(1, 2));
+                const auto ref_d1 = pack_generic_132(bank.mapped_expert(2, 1));
+                const auto ref_d2 = pack_generic_132(bank.mapped_expert(2, 2));
+                const int32_t ref_e2l2[3] = {-1, 0, 1};
+                const uint8_t* ref_g_slabs[2] = {ref_g1.data(), ref_g2.data()};
+                const uint8_t* ref_u_slabs[2] = {fused ? nullptr : ref_u1.data(), fused ? nullptr : ref_u2.data()};
+                const uint8_t* ref_d_slabs[2] = {ref_d1.data(), ref_d2.data()};
+                const CpuMoeL2Slabs ref_l2{
+                    1, ref_g1.size(), ref_u1.size(), ref_d1.size(),
+                    ref_g_slabs, fused ? std::span<const uint8_t* const>{} : std::span<const uint8_t* const>(ref_u_slabs, 2),
+                    ref_d_slabs, ref_e2l2, 3};
 
                 const int32_t residents[3] = {0, -1, -1};
                 const float g_proj[3] = {1.0f, 0.75f, 1.25f};
@@ -471,15 +538,28 @@ inline void test_nvfp4_safetensors_loader() {
                             xin[static_cast<size_t>(r * fp8_h + c)] =
                                 static_cast<float>(((r * 37 + c * 19) % 251) - 125) / 128.0f;
                     }
-                    CpuMoeWorkspace ws_stage, ws_mmap, ws_mixed;
+                    CpuMoeWorkspace ws_ref, ws_stage, ws_mmap, ws_mixed;
                     CpuMoeL2Slabs stage_slabs;
                     bank.stage_cold(&fp8_workers, ws_stage, rids, 1, residents, {}, stage_slabs);
-                    std::vector<float> out_ref(xin.size(), 0.0f), out_mmap(xin.size(), 0.0f), out_mixed(xin.size(), 0.0f);
+                    if (stage_slabs.expert_to_l2_slot && stage_slabs.expert_to_l2_slot[1] >= 0) {
+                        const auto s1 = static_cast<size_t>(stage_slabs.expert_to_l2_slot[1]);
+                        check(stage_slabs.unit_gate == e1_g.size() &&
+                              stage_slabs.unit_down == e1_d.size() &&
+                              std::memcmp(stage_slabs.gate_slabs[s1], e1_g.data(), e1_g.size()) == 0 &&
+                              std::memcmp(stage_slabs.down_slabs[s1], e1_d.data(), e1_d.size()) == 0,
+                              "ExpertStore::stage_cold packs planar ChannelFp8 slabs");
+                    }
+                    std::vector<float> out_ref(xin.size(), 0.0f), out_staged(xin.size(), 0.0f),
+                        out_mmap(xin.size(), 0.0f), out_mixed(xin.size(), 0.0f);
                     const bool use_geglu = (m_rows % 2 == 0);
                     const int c_ref = cpu_moe_accumulate_layer(
-                        nullptr, ws_stage, bank.plane(0), bank.plane(1), bank.plane(2),
+                        nullptr, ws_ref, bank.plane(0), bank.plane(1), bank.plane(2),
                         rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_ref.data(),
-                        CpuMoeMode::Scalar, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &stage_slabs);
+                        CpuMoeMode::Scalar, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &ref_l2);
+                    const int c_staged = cpu_moe_accumulate_layer(
+                        &fp8_workers, ws_stage, bank.plane(0), bank.plane(1), bank.plane(2),
+                        rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_staged.data(),
+                        CpuMoeMode::ParallelF32, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &stage_slabs, {}, {}, fp8_f32);
                     const int c_mmap = cpu_moe_accumulate_layer(
                         &fp8_workers, ws_mmap, bank.plane(0), bank.plane(1), bank.plane(2),
                         rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_mmap.data(),
@@ -488,7 +568,8 @@ inline void test_nvfp4_safetensors_loader() {
                         &fp8_workers, ws_mixed, bank.plane(0), bank.plane(1), bank.plane(2),
                         rids.data(), rwts.data(), 1, 0, m_rows, kTopK, xin.data(), out_mixed.data(),
                         CpuMoeMode::ParallelQ8_1, use_geglu, g_proj, u_proj, residents, nullptr, nullptr, {}, &mixed_l2, {}, {}, fp8_q8);
-                    check(c_ref == c_mmap && c_ref == c_mixed, "ChannelFp8 cold route counts match");
+                    check(c_ref == c_staged && c_ref == c_mmap && c_ref == c_mixed,
+                          "ChannelFp8 cold route counts match");
                     check(ws_mmap.expert_staging.data.empty() && ws_mixed.expert_staging.data.empty(),
                           "zero-copy ChannelFp8 never allocates expert staging");
                     auto rel_l2 = [&](const std::vector<float>& a, const std::vector<float>& b) {
@@ -500,6 +581,7 @@ inline void test_nvfp4_safetensors_loader() {
                         }
                         return std::sqrt(num / std::max(den, 1e-30));
                     };
+                    check(rel_l2(out_staged, out_ref) < 1e-5, "ChannelFp8 staged planar rel_l2 < 1e-5");
                     check(rel_l2(out_mmap, out_ref) < 1e-5, "ChannelFp8 mmap rel_l2 < 1e-5");
                     check(rel_l2(out_mixed, out_ref) < 1e-5, "ChannelFp8 mixed pinned_l2 rel_l2 < 1e-5");
                 }

@@ -438,7 +438,10 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         const auto& shape = weights.desc.shape;
         if (pooled || readonly_cache) {
             gpu = pooled ? pool_gpu.slice_dim0(0, pool->l1_slots)
-                         : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
+                         : (layer.expert_store
+                                ? Tensor::make_contiguous({resident, shape[1], shape[2]}, weights.desc.dtype,
+                                                          Backend::CUDA, arena.alloc(static_cast<size_t>(resident) * unit, 256))
+                                : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype));
             if (!resident_queued) {
                 std::vector<ExpertUpload> copies;
                 if (readonly_cache) copies.reserve(static_cast<size_t>(resident));
@@ -798,6 +801,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         struct PoolKey {
             DType gu_dt, up_dt, d_dt;
             int64_t gu1, gu2, up1, up2, d1, d2;
+            size_t unit_g, unit_u, unit_d;
             int E;
             bool geglu;
             bool operator==(const PoolKey&) const = default;
@@ -823,6 +827,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 lr.experts_gate_up.desc.shape[1], lr.experts_gate_up.desc.shape[2],
                 has_up ? lr.experts_up.desc.shape[1] : 0, has_up ? lr.experts_up.desc.shape[2] : 0,
                 lr.experts_down.desc.shape[1], lr.experts_down.desc.shape[2],
+                lr.expert_store ? lr.expert_store->expert_bytes(0) : size_t{0},
+                lr.expert_store ? lr.expert_store->expert_bytes(1) : size_t{0},
+                lr.expert_store ? lr.expert_store->expert_bytes(2) : size_t{0},
                 E, !lr.router_scale.bytes().empty()
             };
             PoolBuild* found = nullptr;
@@ -874,18 +881,26 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 if (!p.init_vmm_banks(ctx, b.total_slots, bucket_min_slots, vmm_elastic_kv_floor_bytes,
                                       b.key.gu1, b.key.gu2, b.key.gu_dt,
                                       b.key.up1, b.key.up2, b.key.up_dt,
-                                      b.key.d1, b.key.d2, b.key.d_dt)) {
+                                      b.key.d1, b.key.d2, b.key.d_dt,
+                                      b.key.unit_g, b.key.unit_u, b.key.unit_d)) {
                     throw std::runtime_error("Failed to initialize VMM elastic MoE banks");
                 }
             } else {
-                p.gpu_gate_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.gu1, b.key.gu2}, b.key.gu_dt);
-                p.unit_gate = p.gpu_gate_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+                auto alloc_pool_plane = [&](int64_t d1, int64_t d2, DType dt, size_t unit_override, size_t& out_unit) {
+                    if (unit_override > 0) {
+                        out_unit = unit_override;
+                        void* ptr = resident_arena.alloc(static_cast<size_t>(p.l1_slots) * unit_override, 256);
+                        return Tensor::make_contiguous({p.l1_slots, d1, d2}, dt, Backend::CUDA, ptr);
+                    }
+                    Tensor t = resident_arena.alloc_tensor({p.l1_slots, d1, d2}, dt);
+                    out_unit = t.nbytes() / static_cast<size_t>(p.l1_slots);
+                    return t;
+                };
+                p.gpu_gate_up_w = alloc_pool_plane(b.key.gu1, b.key.gu2, b.key.gu_dt, b.key.unit_g, p.unit_gate);
                 if (b.key.up1 > 0) {
-                    p.gpu_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.up1, b.key.up2}, b.key.up_dt);
-                    p.unit_up = p.gpu_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+                    p.gpu_up_w = alloc_pool_plane(b.key.up1, b.key.up2, b.key.up_dt, b.key.unit_u, p.unit_up);
                 }
-                p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
-                p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
+                p.gpu_down_w = alloc_pool_plane(b.key.d1, b.key.d2, b.key.d_dt, b.key.unit_d, p.unit_down);
             }
             p.d_slot_map = resident_arena.alloc_tensor({static_cast<int64_t>(b.raw_layers.size()) * p.E}, DType::I32);
             p.layers.resize(b.raw_layers.size());

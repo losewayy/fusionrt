@@ -23,6 +23,10 @@ struct Fp8TilePlan {
     int32_t* n_groups;      // [1] count of unique resident slots
 };
 
+__host__ __device__ __forceinline__ size_t channel_fp8_planar_bytes(size_t rows, size_t cols) {
+    return rows * cols + ((rows * sizeof(float) + 127u) & ~size_t{127});
+}
+
 __device__ __forceinline__ size_t fp8_row_bytes(DType fmt, int cols) {
     if (fmt == DType::F8_E4M3_SCALED) {
         return static_cast<size_t>(cols / 128) * 132u;
@@ -102,7 +106,7 @@ k_fp8_moe_plan(const int32_t* __restrict__ topk_idx,
     }
 }
 
-template <DType Fmt, bool Gelu>
+template <DType Fmt, bool Gelu, bool PlanarChannelFp8 = false>
 __global__ void __launch_bounds__(256)
 k_fp8_moe_gate_up(const float* __restrict__ x,
                   const uint8_t* __restrict__ gate_w,
@@ -111,7 +115,9 @@ k_fp8_moe_gate_up(const float* __restrict__ x,
                   const float* __restrict__ up_scale,
                   Fp8TilePlan P,
                   float* __restrict__ H_out,
-                  int hidden, int inter, int top_k) {
+                  int hidden, int inter, int top_k,
+                  size_t gate_stride = 0, size_t up_stride = 0) {
+    static_assert(!PlanarChannelFp8 || Fmt == DType::F8_E4M3_SCALED);
     const int g = blockIdx.y;
     if (g >= *P.n_groups) return;
 
@@ -123,12 +129,38 @@ k_fp8_moe_gate_up(const float* __restrict__ x,
     const int32_t slot = P.group_slot[g];
     const int32_t eid = P.group_expert[g];
     const uint64_t full_mask = P.group_mask[g];
-    const size_t row_bytes = fp8_row_bytes(Fmt, hidden);
-    const size_t gate_row = static_cast<size_t>(up_w ? slot : 2 * slot) * inter + c;
-    const uint8_t* g_row = gate_w + gate_row * row_bytes;
-    const uint8_t* u_row = up_w
-        ? (up_w + gate_row * row_bytes)
-        : (gate_w + (gate_row + static_cast<size_t>(inter)) * row_bytes);
+    const uint8_t* g_row = nullptr;
+    const uint8_t* u_row = nullptr;
+    float g_ch_scale = 1.0f;
+    float u_ch_scale = 1.0f;
+    if constexpr (PlanarChannelFp8) {
+        const size_t g_exp_bytes = gate_stride ? gate_stride
+            : channel_fp8_planar_bytes(static_cast<size_t>(up_w ? inter : 2 * inter), static_cast<size_t>(hidden));
+        const uint8_t* g_expert = gate_w + static_cast<size_t>(slot) * g_exp_bytes;
+        g_row = g_expert + static_cast<size_t>(c) * hidden;
+        if (up_w) {
+            const size_t u_exp_bytes = up_stride ? up_stride
+                : channel_fp8_planar_bytes(static_cast<size_t>(inter), static_cast<size_t>(hidden));
+            const uint8_t* u_expert = up_w + static_cast<size_t>(slot) * u_exp_bytes;
+            u_row = u_expert + static_cast<size_t>(c) * hidden;
+            g_ch_scale = __ldg(reinterpret_cast<const float*>(g_expert + static_cast<size_t>(inter) * hidden) + c);
+            u_ch_scale = __ldg(reinterpret_cast<const float*>(u_expert + static_cast<size_t>(inter) * hidden) + c);
+        } else {
+            u_row = g_expert + static_cast<size_t>(inter + c) * hidden;
+            const float* scales = reinterpret_cast<const float*>(g_expert + static_cast<size_t>(2 * inter) * hidden);
+            g_ch_scale = __ldg(scales + c);
+            u_ch_scale = __ldg(scales + inter + c);
+        }
+    } else {
+        (void)gate_stride;
+        (void)up_stride;
+        const size_t row_bytes = fp8_row_bytes(Fmt, hidden);
+        const size_t gate_row = static_cast<size_t>(up_w ? slot : 2 * slot) * inter + c;
+        g_row = gate_w + gate_row * row_bytes;
+        u_row = up_w
+            ? (up_w + gate_row * row_bytes)
+            : (gate_w + (gate_row + static_cast<size_t>(inter)) * row_bytes);
+    }
 
     const float gs_e = gate_scale ? gate_scale[eid] : 1.0f;
     const float us_e = up_scale ? up_scale[eid] : 1.0f;
@@ -151,7 +183,44 @@ k_fp8_moe_gate_up(const float* __restrict__ x,
         float g_acc[kRouteTile] = {};
         float u_acc[kRouteTile] = {};
 
-        if constexpr (Fmt == DType::F8_E4M3_SCALED) {
+        if constexpr (PlanarChannelFp8) {
+            int base = 0;
+            if (((reinterpret_cast<uintptr_t>(g_row) | reinterpret_cast<uintptr_t>(u_row)) & 15u) == 0u) {
+                for (; base + 512 <= hidden; base += 512) {
+                    const uint4 gq = __ldg(reinterpret_cast<const uint4*>(g_row + base + lane * 16));
+                    const uint4 uq = __ldg(reinterpret_cast<const uint4*>(u_row + base + lane * 16));
+                    const uint32_t gw_u32[4]{gq.x, gq.y, gq.z, gq.w};
+                    const uint32_t uw_u32[4]{uq.x, uq.y, uq.z, uq.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float4 gw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(gw_u32[j]);
+                        const float4 uw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(uw_u32[j]);
+                        const int col = base + lane * 16 + j * 4;
+                        for (int t = 0; t < cnt; ++t) {
+                            const float4 a = __ldg(reinterpret_cast<const float4*>(xp[t] + col));
+                            g_acc[t] = __fadd_rn(g_acc[t], codec_detail::fp8x4_dot(a, gw));
+                            u_acc[t] = __fadd_rn(u_acc[t], codec_detail::fp8x4_dot(a, uw));
+                        }
+                    }
+                }
+            }
+            for (; base + 128 <= hidden; base += 128) {
+                const uint32_t g_word = (reinterpret_cast<uintptr_t>(g_row + base + lane * 4) & 3u) == 0u
+                    ? __ldg(reinterpret_cast<const uint32_t*>(g_row + base + lane * 4))
+                    : codec_detail::le32(g_row + base + lane * 4);
+                const uint32_t u_word = (reinterpret_cast<uintptr_t>(u_row + base + lane * 4) & 3u) == 0u
+                    ? __ldg(reinterpret_cast<const uint32_t*>(u_row + base + lane * 4))
+                    : codec_detail::le32(u_row + base + lane * 4);
+                const float4 gw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(g_word);
+                const float4 uw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(u_word);
+                const int col = base + lane * 4;
+                for (int t = 0; t < cnt; ++t) {
+                    const float4 a = __ldg(reinterpret_cast<const float4*>(xp[t] + col));
+                    g_acc[t] = __fadd_rn(g_acc[t], codec_detail::fp8x4_dot(a, gw));
+                    u_acc[t] = __fadd_rn(u_acc[t], codec_detail::fp8x4_dot(a, uw));
+                }
+            }
+        } else if constexpr (Fmt == DType::F8_E4M3_SCALED) {
             const int n_blocks = hidden / 128;
             for (int blk = 0; blk < n_blocks; ++blk) {
                 const uint8_t* gb = g_row + static_cast<size_t>(blk) * 132u;
@@ -200,6 +269,10 @@ k_fp8_moe_gate_up(const float* __restrict__ x,
             float gv = warp_reduce_sum(g_acc[t]);
             float uv = warp_reduce_sum(u_acc[t]);
             if (lane == 0) {
+                if constexpr (PlanarChannelFp8) {
+                    gv *= g_ch_scale;
+                    uv *= u_ch_scale;
+                }
                 if (gate_scale) gv *= gs_e;
                 if (up_scale) uv *= us_e;
                 H_out[static_cast<size_t>(r_idx[t]) * inter + c] = gated_activation<Gelu>(gv, uv);
@@ -208,14 +281,16 @@ k_fp8_moe_gate_up(const float* __restrict__ x,
     }
 }
 
-template <DType Fmt>
+template <DType Fmt, bool PlanarChannelFp8 = false>
 __global__ void __launch_bounds__(256)
 k_fp8_moe_down(const float* __restrict__ H_in,
                const uint8_t* __restrict__ down_w,
                const float* __restrict__ topk_weight,
                Fp8TilePlan P,
                float* __restrict__ parts,
-               int hidden, int inter) {
+               int hidden, int inter,
+               size_t down_stride = 0) {
+    static_assert(!PlanarChannelFp8 || Fmt == DType::F8_E4M3_SCALED);
     const int g = blockIdx.y;
     if (g >= *P.n_groups) return;
 
@@ -226,8 +301,19 @@ k_fp8_moe_down(const float* __restrict__ H_in,
 
     const int32_t slot = P.group_slot[g];
     const uint64_t full_mask = P.group_mask[g];
-    const size_t row_bytes = fp8_row_bytes(Fmt, inter);
-    const uint8_t* d_row = down_w + (static_cast<size_t>(slot) * hidden + col) * row_bytes;
+    const uint8_t* d_row = nullptr;
+    float d_ch_scale = 1.0f;
+    if constexpr (PlanarChannelFp8) {
+        const size_t d_exp_bytes = down_stride ? down_stride
+            : channel_fp8_planar_bytes(static_cast<size_t>(hidden), static_cast<size_t>(inter));
+        const uint8_t* d_expert = down_w + static_cast<size_t>(slot) * d_exp_bytes;
+        d_row = d_expert + static_cast<size_t>(col) * inter;
+        d_ch_scale = __ldg(reinterpret_cast<const float*>(d_expert + static_cast<size_t>(hidden) * inter) + col);
+    } else {
+        (void)down_stride;
+        const size_t row_bytes = fp8_row_bytes(Fmt, inter);
+        d_row = down_w + (static_cast<size_t>(slot) * hidden + col) * row_bytes;
+    }
 
     uint64_t rem = full_mask;
     while (rem != 0) {
@@ -246,7 +332,35 @@ k_fp8_moe_down(const float* __restrict__ H_in,
 
         float acc[kRouteTile] = {};
 
-        if constexpr (Fmt == DType::F8_E4M3_SCALED) {
+        if constexpr (PlanarChannelFp8) {
+            int base = 0;
+            if ((reinterpret_cast<uintptr_t>(d_row) & 15u) == 0u) {
+                for (; base + 512 <= inter; base += 512) {
+                    const uint4 dq = __ldg(reinterpret_cast<const uint4*>(d_row + base + lane * 16));
+                    const uint32_t dw_u32[4]{dq.x, dq.y, dq.z, dq.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float4 dw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(dw_u32[j]);
+                        const int k = base + lane * 16 + j * 4;
+                        for (int t = 0; t < cnt; ++t) {
+                            const float4 a = __ldg(reinterpret_cast<const float4*>(hp[t] + k));
+                            acc[t] = __fadd_rn(acc[t], codec_detail::fp8x4_dot(a, dw));
+                        }
+                    }
+                }
+            }
+            for (; base + 128 <= inter; base += 128) {
+                const uint32_t d_word = (reinterpret_cast<uintptr_t>(d_row + base + lane * 4) & 3u) == 0u
+                    ? __ldg(reinterpret_cast<const uint32_t*>(d_row + base + lane * 4))
+                    : codec_detail::le32(d_row + base + lane * 4);
+                const float4 dw = codec_detail::fp8x4_to_float4<DType::F8_E4M3>(d_word);
+                const int k = base + lane * 4;
+                for (int t = 0; t < cnt; ++t) {
+                    const float4 a = __ldg(reinterpret_cast<const float4*>(hp[t] + k));
+                    acc[t] = __fadd_rn(acc[t], codec_detail::fp8x4_dot(a, dw));
+                }
+            }
+        } else if constexpr (Fmt == DType::F8_E4M3_SCALED) {
             const int n_blocks = inter / 128;
             for (int blk = 0; blk < n_blocks; ++blk) {
                 const uint8_t* db = d_row + static_cast<size_t>(blk) * 132u;
@@ -283,7 +397,8 @@ k_fp8_moe_down(const float* __restrict__ H_in,
             const float sum = warp_reduce_sum(acc[t]);
             if (lane == 0) {
                 const int r = r_idx[t];
-                parts[static_cast<size_t>(r) * hidden + col] = sum * topk_weight[r];
+                const float scaled = PlanarChannelFp8 ? (sum * d_ch_scale) : sum;
+                parts[static_cast<size_t>(r) * hidden + col] = scaled * topk_weight[r];
             }
         }
     }
@@ -350,10 +465,15 @@ bool try_fp8_moe_tile_decode(
     const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, int rows,
     CudaArena& arena, cudaStream_t stream,
-    bool accumulate_out)
+    bool accumulate_out,
+    bool planar_channel_fp8,
+    size_t gate_stride,
+    size_t up_stride,
+    size_t down_stride)
 {
     if (!gate_w || !down_w || !x || !topk_idx || !topk_weight || !out) return false;
-    if (rows < 2 || rows > 8 || top_k < 1 || top_k > 8) return false;
+    const int min_rows = planar_channel_fp8 ? 1 : 2;
+    if (rows < min_rows || rows > 8 || top_k < 1 || top_k > 8) return false;
     const int n_routes = rows * top_k;
     if (n_routes > kMaxRoutes) return false;
     if (hidden <= 0 || inter <= 0 || num_experts <= 0 || resident <= 0) return false;
@@ -361,6 +481,24 @@ bool try_fp8_moe_tile_decode(
     if (!fp8_tile_supported(gate_type) || !fp8_tile_supported(down_type)) return false;
     if (up_w && up_type != gate_type) return false;
     if (!fp8_k_aligned(gate_type, hidden) || !fp8_k_aligned(down_type, inter)) return false;
+    size_t g_stride = 0;
+    size_t u_stride = 0;
+    size_t d_stride = 0;
+    if (planar_channel_fp8) {
+        if (gate_type != DType::F8_E4M3_SCALED || down_type != DType::F8_E4M3_SCALED) return false;
+        if ((hidden % 128) != 0 || (inter % 128) != 0) return false;
+        const size_t min_g = channel_fp8_planar_bytes(
+            static_cast<size_t>(up_w ? inter : 2 * inter), static_cast<size_t>(hidden));
+        const size_t min_u = up_w
+            ? channel_fp8_planar_bytes(static_cast<size_t>(inter), static_cast<size_t>(hidden)) : 0u;
+        const size_t min_d = channel_fp8_planar_bytes(
+            static_cast<size_t>(hidden), static_cast<size_t>(inter));
+        g_stride = gate_stride ? gate_stride : min_g;
+        u_stride = up_w ? (up_stride ? up_stride : min_u) : 0u;
+        d_stride = down_stride ? down_stride : min_d;
+        if (g_stride < min_g || (up_w && u_stride < min_u) || d_stride < min_d) return false;
+        if ((g_stride & 3u) != 0 || (up_w && (u_stride & 3u) != 0) || (d_stride & 3u) != 0) return false;
+    }
 
     if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
@@ -414,32 +552,47 @@ bool try_fp8_moe_tile_decode(
     const auto* d_ptr = static_cast<const uint8_t*>(down_w);
 
     const dim3 gu_grid(static_cast<unsigned>((inter + 7) / 8), static_cast<unsigned>(max_groups));
-    const auto launch_gu = [&]<DType Fmt>() {
+    if (planar_channel_fp8) {
         if (geglu) {
-            k_fp8_moe_gate_up<Fmt, true><<<gu_grid, 256, 0, stream>>>(
-                x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k);
+            k_fp8_moe_gate_up<DType::F8_E4M3_SCALED, true, true><<<gu_grid, 256, 0, stream>>>(
+                x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k, g_stride, u_stride);
         } else {
-            k_fp8_moe_gate_up<Fmt, false><<<gu_grid, 256, 0, stream>>>(
-                x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k);
+            k_fp8_moe_gate_up<DType::F8_E4M3_SCALED, false, true><<<gu_grid, 256, 0, stream>>>(
+                x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k, g_stride, u_stride);
         }
-    };
-    switch (gate_type) {
-        case DType::F8_E4M3_SCALED: launch_gu.template operator()<DType::F8_E4M3_SCALED>(); break;
-        case DType::F8_E4M3:        launch_gu.template operator()<DType::F8_E4M3>(); break;
-        case DType::F8_E5M2:        launch_gu.template operator()<DType::F8_E5M2>(); break;
-        default: return false;
+    } else {
+        const auto launch_gu = [&]<DType Fmt>() {
+            if (geglu) {
+                k_fp8_moe_gate_up<Fmt, true><<<gu_grid, 256, 0, stream>>>(
+                    x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k);
+            } else {
+                k_fp8_moe_gate_up<Fmt, false><<<gu_grid, 256, 0, stream>>>(
+                    x, g_ptr, u_ptr, gate_scale, up_scale, P, H_buf, hidden, inter, top_k);
+            }
+        };
+        switch (gate_type) {
+            case DType::F8_E4M3_SCALED: launch_gu.template operator()<DType::F8_E4M3_SCALED>(); break;
+            case DType::F8_E4M3:        launch_gu.template operator()<DType::F8_E4M3>(); break;
+            case DType::F8_E5M2:        launch_gu.template operator()<DType::F8_E5M2>(); break;
+            default: return false;
+        }
     }
 
     const dim3 dn_grid(static_cast<unsigned>((hidden + 7) / 8), static_cast<unsigned>(max_groups));
-    const auto launch_dn = [&]<DType Fmt>() {
-        k_fp8_moe_down<Fmt><<<dn_grid, 256, 0, stream>>>(
-            H_buf, d_ptr, topk_weight, P, parts, hidden, inter);
-    };
-    switch (down_type) {
-        case DType::F8_E4M3_SCALED: launch_dn.template operator()<DType::F8_E4M3_SCALED>(); break;
-        case DType::F8_E4M3:        launch_dn.template operator()<DType::F8_E4M3>(); break;
-        case DType::F8_E5M2:        launch_dn.template operator()<DType::F8_E5M2>(); break;
-        default: return false;
+    if (planar_channel_fp8) {
+        k_fp8_moe_down<DType::F8_E4M3_SCALED, true><<<dn_grid, 256, 0, stream>>>(
+            H_buf, d_ptr, topk_weight, P, parts, hidden, inter, d_stride);
+    } else {
+        const auto launch_dn = [&]<DType Fmt>() {
+            k_fp8_moe_down<Fmt><<<dn_grid, 256, 0, stream>>>(
+                H_buf, d_ptr, topk_weight, P, parts, hidden, inter);
+        };
+        switch (down_type) {
+            case DType::F8_E4M3_SCALED: launch_dn.template operator()<DType::F8_E4M3_SCALED>(); break;
+            case DType::F8_E4M3:        launch_dn.template operator()<DType::F8_E4M3>(); break;
+            case DType::F8_E5M2:        launch_dn.template operator()<DType::F8_E5M2>(); break;
+            default: return false;
+        }
     }
 
     const dim3 comb_grid(static_cast<unsigned>(((hidden / 4) + 255) / 256), static_cast<unsigned>(rows));

@@ -57,12 +57,13 @@ void sync_pool_slot_maps(CudaMoePool& pool, CudaContext& ctx, int new_slots) {
 bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots, size_t kv_floor_bytes,
                                  int64_t gu1, int64_t gu2, DType gu_dt,
                                  int64_t up1, int64_t up2, DType up_dt,
-                                 int64_t d1, int64_t d2, DType d_dt) {
+                                 int64_t d1, int64_t d2, DType d_dt,
+                                 size_t unit_g_override, size_t unit_u_override, size_t unit_d_override) {
     release_vmm_banks();
     if (max_slots <= 0 || min_slots <= 0 || min_slots >= max_slots) return false;
-    const size_t g_unit = tensor_slice_bytes(gu1, gu2, gu_dt);
-    const size_t u_unit = up1 > 0 ? tensor_slice_bytes(up1, up2, up_dt) : 0;
-    const size_t d_unit = tensor_slice_bytes(d1, d2, d_dt);
+    const size_t g_unit = unit_g_override ? unit_g_override : tensor_slice_bytes(gu1, gu2, gu_dt);
+    const size_t u_unit = up1 > 0 ? (unit_u_override ? unit_u_override : tensor_slice_bytes(up1, up2, up_dt)) : 0;
+    const size_t d_unit = unit_d_override ? unit_d_override : tensor_slice_bytes(d1, d2, d_dt);
     if (!g_unit || !d_unit) return false;
 
     const int dev = ctx.info().device_id;

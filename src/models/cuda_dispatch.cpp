@@ -1355,6 +1355,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         acc += dt;
     };
     const cuda_ops::MoeProjectionScales projection_scales{gate_scale.ptr<float>(), up_scale.ptr<float>()};
+    const bool is_planar_fp8 =
+        expert_store && expert_store->mapped_layout() == MappedWeightLayout::ChannelFp8;
+    const cuda_ops::MoeExpertStrides planar_strides = is_planar_fp8
+        ? cuda_ops::MoeExpertStrides{
+              expert_store->expert_bytes(0),
+              expert_store->expert_bytes(1),
+              expert_store->expert_bytes(2)}
+        : cuda_ops::MoeExpertStrides{};
     auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
     const bool native_fp4 = cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype);
     const bool group_hot = allow_grouped && use_fused && (M >= batch_min || qwen4_prefill::short_rows(M) || shared_prefill) &&
@@ -1672,6 +1680,27 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 return;
             }
 #endif
+            if (is_planar_fp8) {
+                if (expert_opts.active()) {
+                    throw std::runtime_error("ChannelFp8 planar MoE does not support custom expert options");
+                }
+                for (int row = 0; row < M; row += 8) {
+                    const int chunk = std::min(8, M - row);
+                    const auto hidden_offset = static_cast<size_t>(row) * H;
+                    const auto route_offset = static_cast<size_t>(row) * K;
+                    if (!cuda_ops::try_fp8_moe_tile_decode(
+                            x_norm.ptr<float>() + hidden_offset, indices + route_offset,
+                            gate.ptr(), gate.dtype, up.data ? up.ptr() : nullptr, up.dtype,
+                            down.ptr(), down.dtype, topk_w.ptr<float>() + route_offset,
+                            out.ptr<float>() + hidden_offset, H, I, K, E,
+                            count, first, geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(),
+                            hot_map, chunk, arena, stream, false, true,
+                            planar_strides.gate, planar_strides.up, planar_strides.down)) {
+                        throw std::runtime_error("ChannelFp8 planar MoE tile decode failed");
+                    }
+                }
+                return;
+            }
             if (!expert_opts.active() && use_fused && M >= 2 && M <= 8 &&
                 cuda_ops::try_fp8_moe_tile_decode(
                     x_norm.ptr<float>(), indices, gate.ptr(), gate.dtype,
@@ -1709,14 +1738,23 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 if (shared_prefill) {
                     const int32_t* active_ids = hybrid_gpu_ids.data ? hybrid_gpu_ids.ptr<int32_t>()
                                                                     : topk_idx.ptr<int32_t>();
+                    auto window_bank = shared_prefill->bank(*this, elastic_ring_parity);
+                    if (is_planar_fp8) {
+                        window_bank.streamed_layout = MappedWeightLayout::ChannelFp8;
+                        window_bank.gate_stride = planar_strides.gate;
+                        window_bank.up_stride = planar_strides.up;
+                        window_bank.down_stride = planar_strides.down;
+                    }
                     return cuda_ops::moe_grouped_window_mmq_f32(x_norm.ptr<float>() + row * H,
                         active_ids + row * K, topk_w.ptr<float>() + row * K, gate, up, down,
-                        shared_prefill->bank(*this, elastic_ring_parity), out.ptr<float>() + row * H,
+                        window_bank, out.ptr<float>() + row * H,
                         count, H, I, K, E, geglu, arena, stream, projection_scales);
                 }
                 return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
                     topk_w.ptr<float>() + row * K, hot_map, gate, up, down,
-                    out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first, projection_scales);
+                    out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first, projection_scales,
+                    is_planar_fp8 ? MappedWeightLayout::ChannelFp8 : MappedWeightLayout::Other,
+                    planar_strides);
             };
             // Bound route scratch by the available arena rather than falling back to
             // batch GEMV for the whole prompt when one large allocation does not fit.

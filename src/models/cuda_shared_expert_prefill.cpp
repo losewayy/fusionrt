@@ -308,6 +308,14 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
             layer.gate_scale.data && layer.up_scale.data && cuda_ops::native_fp4_moe(DType::NVFP4) &&
             std::all_of(stride.begin(), stride.end(), [](size_t bytes) { return bytes && bytes % 16 == 0; })) {
             entry.streamed_layout = MappedWeightLayout::ModelOptNvfp4;
+        } else if (layer.expert_store->mapped_layout() == MappedWeightLayout::ChannelFp8 &&
+                   layer.gpu_gate_up_w.dtype == DType::F8_E4M3_SCALED &&
+                   (!layer.gpu_up_w.data || layer.gpu_up_w.dtype == DType::F8_E4M3_SCALED) &&
+                   layer.gpu_down_w.dtype == DType::F8_E4M3_SCALED &&
+                   std::all_of(stride.begin(), stride.end(), [](size_t bytes) { return !bytes || bytes % 128 == 0; })) {
+            // Both resident L1 slots, pinned L2, and streamed window slots share
+            // the planar ChannelFp8 layout regardless of prefer_pinned_l2.
+            entry.streamed_layout = MappedWeightLayout::ChannelFp8;
         }
         entry.host_locations = loc;
         entry.device_locations = device_map;

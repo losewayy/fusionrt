@@ -152,7 +152,8 @@ struct CudaMoePool {
     bool init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots, size_t kv_floor_bytes,
                         int64_t gu1, int64_t gu2, DType gu_dt,
                         int64_t up1, int64_t up2, DType up_dt,
-                        int64_t d1, int64_t d2, DType d_dt);
+                        int64_t d1, int64_t d2, DType d_dt,
+                        size_t unit_g_override = 0, size_t unit_u_override = 0, size_t unit_d_override = 0);
     void release_vmm_banks();
     bool has_elastic_vmm() const { return vmm_gate != nullptr && max_l1_slots > min_l1_slots; }
     size_t elastic_vram_bytes() const;

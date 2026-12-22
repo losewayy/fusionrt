@@ -33,6 +33,19 @@ constexpr int grouped_tile_rows(int rows, int routes, int slots, int hidden, int
 }
 }  // namespace nvfp4_sm120
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr size_t channel_fp8_planar_bytes(size_t rows, size_t cols) noexcept {
+    return rows * cols + ((rows * sizeof(float) + 127u) & ~size_t{127});
+}
+
+struct MoeExpertStrides {
+    size_t gate = 0;  // Optional explicit per-expert bytes (0 = derive from shape/layout)
+    size_t up = 0;
+    size_t down = 0;
+};
+
 // Per-logical-expert location: a nonnegative resident slot, or the bitwise
 // complement of a slot in the streamed bank. Both banks use the same codec;
 // only the temporary bank can retain the original mapped byte layout.
@@ -42,6 +55,9 @@ struct MoeWindowBank {
     const void* up;
     const void* down;
     MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
+    size_t gate_stride = 0;
+    size_t up_stride = 0;
+    size_t down_stride = 0;
 };
 
 struct MoeProjectionScales {
@@ -58,7 +74,9 @@ bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_
                          const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
                          const Tensor& down, float* output, int rows, int hidden, int inter,
                          int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
-                         int first_slot, MoeProjectionScales scales);
+                         int first_slot, MoeProjectionScales scales,
+                         MappedWeightLayout layout = MappedWeightLayout::Other,
+                         MoeExpertStrides strides = {});
 
 bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                                 const Tensor& gate, const Tensor& up, const Tensor& down,
