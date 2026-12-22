@@ -30,28 +30,28 @@ inline std::string fs_path_to_utf8(const std::filesystem::path& path) {
     return std::string(u8.begin(), u8.end());
 }
 
-// Discover a default hardware profile when --profile is omitted and FUSIONRT_DEVICE_PROFILE is unset.
-inline std::string discover_default_profile(const char* argv0 = nullptr) {
-    if (const char* env = std::getenv("FUSIONRT_DEVICE_PROFILE"); env && *env) return {};
-    std::error_code ec;
-    std::vector<std::filesystem::path> candidates;
-    candidates.emplace_back("device_profile.json");
+inline std::string find_device_profile(const std::vector<std::filesystem::path>& dirs, Backend backend) {
+    const auto specific = std::string("device_profile.") + backend_name(backend) + ".json";
+    for (const auto& dir : dirs) {
+        for (const auto* name : {specific.c_str(), "device_profile.json"}) {
+            std::error_code ec;
+            const auto candidate = dir / name;
+            if (std::filesystem::is_regular_file(candidate, ec)) return fs_path_to_utf8(candidate);
+        }
+    }
+    return {};
+}
+
+inline std::string discover_default_profile(const char* argv0, Backend backend) {
+    std::vector<std::filesystem::path> dirs{std::filesystem::path{}};
     if (argv0 && *argv0) {
         const auto exe_dir = utf8_fs_path(argv0).parent_path();
-        if (!exe_dir.empty()) candidates.push_back(exe_dir / "device_profile.json");
+        if (!exe_dir.empty()) dirs.push_back(exe_dir);
     }
     const char* home = std::getenv("USERPROFILE");
     if (!home || !*home) home = std::getenv("HOME");
-    if (home && *home) {
-        candidates.push_back(utf8_fs_path(home) / ".fusionrt" / "device_profile.json");
-    }
-    for (const auto& candidate : candidates) {
-        if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
-            return fs_path_to_utf8(candidate);
-        }
-        ec.clear();
-    }
-    return {};
+    if (home && *home) dirs.push_back(utf8_fs_path(home) / ".fusionrt");
+    return find_device_profile(dirs, backend);
 }
 
 inline int mmproj_precision_rank(std::string_view lower_name) {

@@ -111,6 +111,7 @@ void OpTrace::write(const std::string& path, const std::string& model, const Dev
         JsonObject applied{{"loaded_from_file", profile->loaded_from_file}, {"calibrated", profile->calibrated},
                            {"recommend_cuda_graph", profile->recommend_cuda_graph},
                            {"measured_hbm_bw_gbps", profile->measured_hbm_bw_gbps},
+                           {"cpu_q4_gemv_gbps", profile->cpu_q4_gemv_gbps},
                            {"pcie_h2d_gbps", profile->pcie_h2d_gbps},
                            {"mmq_measurement_count", static_cast<int64_t>(profile->mmq_measurements.size())}};
         if (!profile->generated_at.empty()) applied.emplace("generated_at", profile->generated_at);

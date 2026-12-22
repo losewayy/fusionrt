@@ -206,6 +206,7 @@ struct ProfileSelection {
     std::string path;
     bool disabled = false;
     bool automatic = false;
+    const char* executable = nullptr;
 
     void discover(const char* argv0) {
         if (!path.empty() && disabled)
@@ -213,18 +214,24 @@ struct ProfileSelection {
         if (disabled || !path.empty()) return;
         automatic = true;
         if (const char* env = std::getenv("FUSIONRT_DEVICE_PROFILE"); env && *env) path = env;
-        else path = cli::discover_default_profile(argv0);
+        else executable = argv0;
     }
 
     DeviceProfile load(bool elastic_vram, const DeviceIdentity& device) const {
         DeviceProfile profile;
-        if (!path.empty()) {
+        const auto selected = executable && device.backend
+            ? cli::discover_default_profile(executable, *device.backend) : path;
+        if (!selected.empty()) {
             try {
-                profile = DeviceProfile::load(path, device);
+                profile = DeviceProfile::load(selected, device);
                 if (!profile.device.matches(device))
-                    throw std::runtime_error("device profile does not match the selected device: " + path);
+                    throw std::runtime_error("device profile does not match the selected device: " + selected);
                 if (automatic)
-                    std::clog << "auto-config: using --profile " << path << " (pass --no-profile to disable)\n";
+                    std::clog << "auto-config: using --profile " << selected << " (pass --no-profile to disable)\n";
+                std::clog << "Device profile hbm_gbps=" << profile.measured_hbm_bw_gbps
+                          << " h2d_gbps=" << profile.pcie_h2d_gbps
+                          << " cpu_q4_gemv_gbps=" << profile.cpu_q4_gemv_gbps
+                          << " mmq_measurements=" << profile.mmq_measurements.size() << '\n';
             } catch (const std::exception& error) {
                 if (!automatic) throw;
                 std::clog << "auto-config: ignoring device profile: " << error.what() << '\n';

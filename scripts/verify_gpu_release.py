@@ -93,7 +93,7 @@ def check_engine(engine, baseline, model, profile, report_dir):
             or (measurements and applied.get("mmq_measurement_count") != len(measurements))
             or (expected.get("generated_at") is not None and applied.get("generated_at") != expected["generated_at"])
             or any(not profile_number_matches(applied.get(key), expected[key])
-                   for key in ("measured_hbm_bw_gbps", "pcie_h2d_gbps")
+                   for key in ("measured_hbm_bw_gbps", "pcie_h2d_gbps", "cpu_q4_gemv_gbps")
                    if expected.get(key) is not None)):
         raise RuntimeError("The timed engine did not confirm the requested device profile")
 
@@ -164,13 +164,15 @@ def main():
     run(sys.executable, "-m", "unittest", "test_dit.CudaTests.test_fusionrt_native_scopes",
         cwd=inferpeak / "tests", env={**env, "INFERPEAK_TEST_FUSIONRT_BRIDGE": "1",
                                       "PYTHONPATH": os.pathsep.join((str(inferpeak), env["PYTHONPATH"]))})
-    profile = out / "device_profile.json"
+    profile = out / "device_profile.cuda.json"
     mmq = out / "mmq.json"
     run(build / ("fusionrt" + exe_suffix), "bench", "--suite", "mmq", "--output", mmq)
     run(out / "inferpeak" / ("inferpeak" + exe_suffix), "--backend", "cuda", "--device", "0",
-        "--calibrate", "--mmq-measurements", mmq, "--export-profile", profile, "--json", out / "inferpeak.json")
+        "--calibrate", "--mmq-measurements", mmq, "--profile-dir", out, "--json", out / "inferpeak.json")
     run(sys.executable, "-m", "kernprobe", "validate", out / "inferpeak.json", cwd=kernprobe, env=env)
     check_engine(build / ("fusionrt" + exe_suffix), baseline, model, profile, out)
+    run(sys.executable, "-m", "kernprobe", "roofline", "--profile", profile, "--trace", out / "engine-ops.json",
+        "--backend", "cuda", "--out", out / "engine-roofline.json", cwd=kernprobe, env=env)
     if qwen:
         qwen_args = (sys.executable, bridge / "tests" / "e2e_qwen_image21.py", "--comfyui-dir", host,
                      "--fusionrt-plugin-dir", bridge, "--gguf", qwen[0], "--text-encoder", qwen[1], "--vae", qwen[2])

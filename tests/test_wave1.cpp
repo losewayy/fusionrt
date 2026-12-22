@@ -620,6 +620,24 @@ void test_http_response_pipe_budget() {
     }
 }
 
+void test_profile_discovery() {
+    const test::TestTempDirectory tmp("profile-search");
+    const auto local = tmp.dir / "local";
+    std::filesystem::create_directory(local);
+    const auto cuda = tmp.dir / "device_profile.cuda.json";
+    const auto vk = tmp.dir / "device_profile.vulkan.json";
+    const auto legacy = local / "device_profile.json";
+    std::ofstream(cuda) << "{}";
+    require(cli::find_device_profile({tmp.dir}, Backend::Vulkan).empty(), "Never use a CUDA file for Vulkan");
+    std::ofstream(vk) << "{}";
+    std::ofstream(tmp.dir / "device_profile.json") << "{}";
+    std::ofstream(legacy) << "{}";
+    require(cli::find_device_profile({local, tmp.dir}, Backend::CUDA) == cli::fs_path_to_utf8(legacy),
+            "Directory precedence must survive backend discovery");
+    require(cli::find_device_profile({tmp.dir}, Backend::CUDA) == cli::fs_path_to_utf8(cuda), "Prefer CUDA");
+    require(cli::find_device_profile({tmp.dir}, Backend::Vulkan) == cli::fs_path_to_utf8(vk), "Prefer Vulkan");
+}
+
 void test_auto_mmproj_identity() {
     const auto dir = std::filesystem::path("test-auto-mmproj-identity");
     std::filesystem::create_directory(dir);
@@ -772,6 +790,7 @@ void test_wave1_inputs() {
     test_hf_qwen_tokenizer();
     test_hf_tokenizer_pipelines();
     test_http_response_pipe_budget();
+    test_profile_discovery();
     test_auto_mmproj_identity();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
                           .l2_bytes = 32 * 1024 * 1024};
