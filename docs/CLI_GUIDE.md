@@ -394,7 +394,10 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
   - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
-  - `FUSIONRT_SPEC_PROFILE=1`：默认关闭（零开销）、显式设为 `1` 时启用的投机解码诊断分析器；解码/验证结束后向 `stderr` 输出 `[SPEC_PROFILE]` 的草稿、分池（VRAM/CPU/L2/mmap 命中、去重比、等待耗时、换入字节）和分宽度（`M=1..8`）统计。正式计速前请移除。
+  - `FUSIONRT_SPEC_PROFILE=1`：默认关闭。解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池和验证宽度统计。正式计速前请移除。
+    - 按验证宽度分别读数。`cap` 是新捕获次数，`calls` 不含新捕获，`graph` 是其中使用图回放的次数。判断某个宽度是否回退到 Eager，要看该宽度的 `graph/calls`（要求 `calls > 0`）。同一请求可以混用两条路径。
+    - `mean_ms` 是每次非新捕获验证耗时，`mean_tok` 是对应的平均交付量。`wait_ms_per_step` 按 `calls + cap` 平摊 GPU 等待冷专家的时间，这段等待发生在验证期间，不要再加到验证耗时上。完整解码速度还受草稿、采样和首次捕获影响。
+    - Windows 若报告 `insufficient WDDM headroom`，可把日志中的缺口字节数向上取整到 MiB，用 `--vram-reserve-mib N` 做一次对照。它会减少可供专家常驻的空间。对照时同时记录回放次数、常驻数、接受量、预填时间及请求总耗时。桌面负载会改变缺口，单次测量值不宜作为固定默认值。
   - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：显式设为 `1` 时，配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph（默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
 
 ---
