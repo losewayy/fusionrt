@@ -139,13 +139,17 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
     const auto& pools = weights.moe_pools();
     const auto& layers = weights.moe_layers();
     const auto& trunk = weights.qwen4exp().layers;
-    if (pools.size() != 1 || !pools.front() || layers.empty() || trunk.size() != layers.size() ||
+    if (pools.empty() || layers.empty() || trunk.size() != layers.size() ||
         weights.streams_weights() || ctx.moe_timing || ctx.moe_route_trace ||
         ctx.kv_dtype() == DType::F32)
         return false;
-    const auto& pool = *pools.front();
-    if (pool.dtype_gate != DType::NVFP4 || !ranked_moe::can_allocate(pool, ctx) || pool.prefetch || pool.prefill_active ||
-        pool.prefill_restore_failed || pool.layers.size() != layers.size()) return false;
+    size_t covered = 0;
+    for (const auto& pool : pools) {
+        if (!pool || pool->layers.empty() || !ranked_moe::can_allocate(*pool, ctx) ||
+            pool->prefetch || pool->prefill_active || pool->prefill_restore_failed) return false;
+        covered += pool->layers.size();
+    }
+    if (covered != layers.size()) return false;
     cudaStreamCaptureStatus capture{};
     FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
     if (capture != cudaStreamCaptureStatusNone) return false;
@@ -153,8 +157,12 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto& layer = layers[i];
         const auto& cfg = layer.cfg;
-        if (layer.global_pool.get() != &pool || layer.pool_layer_index != static_cast<int>(i) ||
-            pool.layers[i].layer != &layer || trunk[i].moe_index != static_cast<int>(i) ||
+        if (!layer.global_pool || std::find(pools.begin(), pools.end(), layer.global_pool) == pools.end())
+            return false;
+        const auto& pool = *layer.global_pool;
+        const auto index = static_cast<size_t>(layer.pool_layer_index);
+        if (index >= pool.layers.size() || pool.layers[index].layer != &layer ||
+            pool.layers[index].model_moe_index != static_cast<int>(i) || trunk[i].moe_index != static_cast<int>(i) ||
             cfg.hidden_size != weights.config().dense.hidden_size || cfg.num_experts != pool.E ||
             cfg.top_k != 8 || cfg.gpu_resident_experts >= cfg.num_experts ||
             !layer.d_expert_to_slot.data || !layer.expert_store || !layer.expert_store->has_encoded_planes() ||
@@ -167,8 +175,10 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
             return false;
         // The plan checks pointers and geometry only; the real router tensors
         // are bound after this layer's logits have been computed.
-        if (!ranked_moe::plan(layer, pool, tile, layer.d_expert_to_slot.ptr<int32_t>(),
-                              layer.gate_scale.ptr<float>())) return false;
+        // FP8 has per-channel scales in its planes, so gate_scale may be empty.
+        const float weight_probe = 1.f;
+        if (!ranked_moe::plan(layer, pool, tile, layer.d_expert_to_slot.ptr<int32_t>(), &weight_probe))
+            return false;
     }
     return true;
 }
@@ -180,14 +190,16 @@ int CudaPromptGroup::chunk_rows(int available) {
 
 CudaPromptGroup::CudaPromptGroup(CudaContext& ctx, const CudaModelWeights& weights, int rows,
                                  const std::atomic_bool* cancel)
-    : pool_(*weights.moe_pools().front()), rows_(rows), cancel_(cancel) {
+    : weights_(weights), rows_(rows), cancel_(cancel), misses_(weights.moe_layers().size()) {
     if (rows < 2 * tile || rows > max_rows || rows % tile)
         throw std::logic_error("Invalid grouped prompt width");
     weights.finish_moe_async_step(ctx, true);
-    pool_.drain_swaps(ctx.stream());
-    if (pool_.async_step_in_flight || pool_.swap_in_flight || pool_.prefill_active)
-        throw std::logic_error("Grouped prompt requires a stable expert map");
-    routes_.resize(pool_.layers.size() * rows * pool_.layers.front().layer->cfg.top_k);
+    for (const auto& pool : weights_.moe_pools()) {
+        pool->drain_swaps(ctx.stream());
+        if (pool->async_step_in_flight || pool->swap_in_flight || pool->prefill_active)
+            throw std::logic_error("Grouped prompt requires a stable expert map");
+    }
+    routes_.resize(weights_.moe_layers().size() * rows * weights_.moe_layers().front().cfg.top_k);
 }
 
 // Preserve the provider's original observation/commit width. A wider commit
@@ -220,7 +232,7 @@ void CudaPromptGroup::commit(CudaContext& ctx, DraftProvider& draft, int positio
 }
 
 void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer, Tensor& x) {
-    if (layers_done_ >= pool_.layers.size() || pool_.layers[layers_done_].layer != &layer ||
+    if (layers_done_ >= weights_.moe_layers().size() || &weights_.moe_layers()[layers_done_] != &layer ||
         x.shape[0] != rows_ || x.shape[1] != layer.cfg.hidden_size)
         throw std::logic_error("Grouped prompt layer order or activation shape changed");
     if (cancel_ && cancel_->load(std::memory_order_relaxed)) {
@@ -231,6 +243,7 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     auto rewind = arena.scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = layer.cfg;
+    auto& pool = *layer.global_pool;
     const int h = cfg.hidden_size, k = cfg.top_k;
     const int routes = rows_ * k;
     const auto normalized = [&](const Tensor& scale) {
@@ -286,7 +299,7 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     float* grouped = nullptr;
     for (int row = 0; row < rows_; row += tile) {
         const auto in = input.slice_dim0(row, tile);
-        const auto plan = ranked_moe::plan(layer, pool_, tile, ids.ptr<int32_t>() + row * k,
+        const auto plan = ranked_moe::plan(layer, pool, tile, ids.ptr<int32_t>() + row * k,
                                            weights.ptr<float>() + row * k);
         if (!plan) throw std::logic_error("Grouped prompt lost ranked MoE layout");
         auto& part = parts[row / tile];
@@ -317,11 +330,17 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     ctx.submit_moe_gpu_work();
     constexpr auto mode = CpuMoeMode::ParallelQ8_1;
     auto mapped = layer.expert_store->cpu_mapped_nvfp4(mode);
-    mapped.gate_up_chunk = cpu_moe_ranked_gate_up(mode);
+    CpuMoeMappedFp8 fp8;
+    if (mapped) {
+        mapped.gate_up_chunk = cpu_moe_ranked_gate_up(mode);
+    } else {
+        fp8 = layer.expert_store->cpu_mapped_fp8(mode);
+        fp8.gate_up_chunk = cpu_moe_ranked_fp8_gate_up(mode);
+    }
     CpuMoeL2Slabs l2s{};
     const CpuMoeL2Slabs* l2_ptr = nullptr;
     if (layer.pool_layer_index >= 0 &&
-        pool_.fill_cpu_pinned_l2_slabs(layer.pool_layer_index,
+        pool.fill_cpu_pinned_l2_slabs(layer.pool_layer_index,
                                        std::span<const int32_t>(indices, routes),
                                        layer.expert_to_slot.data(), {}, l2s, /*allow_partial=*/true)) {
         l2_ptr = &l2s;
@@ -329,8 +348,10 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     const int misses = cpu_moe_accumulate_layer(&ctx.cpu_workers(), ctx.cpu_moe_workspace(),
         layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w, indices, scores,
         cfg.gpu_resident_experts, 0, rows_, k, features, ranks, mode, layer.geglu,
-        layer.cpu_gate_scale.data<float>(), layer.cpu_up_scale.data<float>(), layer.expert_to_slot.data(),
-        layer.cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, std::span<float>(ranks, elements));
+        layer.cpu_gate_scale.bytes().empty() ? nullptr : layer.cpu_gate_scale.data<float>(),
+        layer.cpu_up_scale.bytes().empty() ? nullptr : layer.cpu_up_scale.data<float>(),
+        layer.expert_to_slot.data(), layer.cpu_prepared_w.get(), nullptr, {}, l2_ptr,
+        mapped, std::span<float>(ranks, elements), fp8);
     // The reduction reads only nonresident ranks. With a mapped transfer
     // buffer it can skip a full H2D packet. The next layer cannot overwrite
     // these ranks until its input event on this same stream has completed.
@@ -350,8 +371,7 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         row += part.plan.rows;
     }
     std::copy_n(indices, routes, routes_.data() + layers_done_ * routes);
-    ++layers_done_;
-    misses_ += misses;
+    misses_[layers_done_++] = misses;
     if (auto* counters = ctx.moe_route_counters) {
         counters->total += routes;
         counters->cpu += misses;
@@ -360,29 +380,34 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
 }
 
 void CudaPromptGroup::publish() {
-    if (layers_done_ != pool_.layers.size()) throw std::logic_error("Incomplete grouped prompt");
-    // Replay heat and recency in tile-major order. Swaps stay deferred while
-    // the layer-major computation uses the frozen map.
-    const int k = pool_.layers.front().layer->cfg.top_k;
-    const size_t experts = static_cast<size_t>(pool_.E);
-    if (pool_.lifetime_counts.size() != layers_done_ * experts)
-        pool_.lifetime_counts.assign(layers_done_ * experts, 0.);
-    for (int row = 0; row < rows_; row += tile) {
-        pool_.arena.observe_step_decay();
-        ++pool_.lifetime_observations;
-        for (size_t i = 0; i < layers_done_; ++i) {
-            const auto* ids = routes_.data() + (i * rows_ + row) * k;
-            const std::span<const int32_t> batch(ids, tile * k);
-            pool_.arena.observe_layer_routes(static_cast<int>(i), batch);
-            for (auto id : batch)
-                if (id >= 0 && id < pool_.E)
-                    pool_.lifetime_counts[i * experts + static_cast<size_t>(id)] += 1.;
+    if (layers_done_ != weights_.moe_layers().size()) throw std::logic_error("Incomplete grouped prompt");
+    // Each pool replays its own tile-major observations. Routes and misses
+    // were recorded in model order, heat and recency use pool-local indices.
+    const int k = weights_.moe_layers().front().cfg.top_k;
+    for (const auto& owner : weights_.moe_pools()) {
+        auto& pool = *owner;
+        const size_t experts = static_cast<size_t>(pool.E);
+        const auto count = pool.layers.size();
+        if (pool.lifetime_counts.size() != count * experts)
+            pool.lifetime_counts.assign(count * experts, 0.);
+        for (int row = 0; row < rows_; row += tile) {
+            pool.arena.observe_step_decay();
+            ++pool.lifetime_observations;
+            for (size_t i = 0; i < count; ++i) {
+                const auto model = static_cast<size_t>(pool.layers[i].model_moe_index);
+                const auto* ids = routes_.data() + (model * rows_ + row) * k;
+                const std::span<const int32_t> batch(ids, tile * k);
+                pool.arena.observe_layer_routes(static_cast<int>(i), batch);
+                for (auto id : batch)
+                    if (id >= 0 && id < pool.E)
+                        pool.lifetime_counts[i * experts + static_cast<size_t>(id)] += 1.;
+            }
         }
+        pool.has_decoded_ = true;
+        pool.decode_ticks += rows_;
+        pool.window_routes += static_cast<int64_t>(count) * rows_ * k;
+        for (const auto& ref : pool.layers) pool.window_misses += misses_[ref.model_moe_index];
     }
-    pool_.has_decoded_ = true;
-    pool_.decode_ticks += rows_;
-    pool_.window_routes += static_cast<int64_t>(routes_.size());
-    pool_.window_misses += misses_;
 }
 
 }  // namespace fusionrt

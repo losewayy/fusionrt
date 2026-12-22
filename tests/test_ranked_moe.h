@@ -273,10 +273,14 @@ inline void channel_fp8(CudaContext& ctx) {
         auto* scales = reinterpret_cast<float*>(w + h * mid);
         for (int j = 0; j < (i < 2*k ? mid : h); ++j) scales[j] = (1 + (i + j) % 7) * 0.00031f;
     }
-    HostTensor x({rows, h}, DType::F32), ids({rows, k}, DType::I32), slots({k}, DType::I32);
-    HostTensor scales({k}, DType::F32), weights({rows, k}, DType::F32);
-    for (int i = 0; i < rows * h; ++i) x.data<float>()[i] = (i % 43 - 21) * 0.0367f;
-    for (int i = 0; i < rows * k; ++i) ids.data<int32_t>()[i] = i % k;
+    constexpr int batch = 2 * rows;
+    HostTensor x({batch, h}, DType::F32), ids({batch, k}, DType::I32), slots({k}, DType::I32);
+    HostTensor scales({k}, DType::F32), weights({batch, k}, DType::F32);
+    for (int i = 0; i < batch * h; ++i) x.data<float>()[i] = (i % 43 - 21) * 0.0367f;
+    for (int i = 0; i < batch * k; ++i) {
+        ids.data<int32_t>()[i] = (i + i / (rows * k)) % k;
+        weights.data<float>()[i] = i % k ? 0.25f : 0.75f;
+    }
     for (int i = 0; i < k; ++i) {
         slots.data<int32_t>()[i] = k - i - 1;
         scales.data<float>()[i] = 0.73f + i;
@@ -313,6 +317,63 @@ inline void channel_fp8(CudaContext& ctx) {
         }
         check(std::memcmp(cpu.data(), gpu.data(), cpu.size() * sizeof(float)) == 0,
               "Channel FP8 CPU/GPU projection mismatch");
+    }
+
+    // Cross a prompt tile with repeated experts at different rank positions.
+    // FP8 may have no external scales. Compare one mapped CPU batch against
+    // both the split CPU jobs and the original eight-row GPU projections.
+    const auto matrix = [](const uint8_t* src, int r, int c) {
+        MappedQuantizedMatrix m;
+        m.layout = MappedWeightLayout::ChannelFp8;
+        m.values = HostTensor({r, c}, DType::F8_E4M3);
+        m.block_scales = HostTensor({r}, DType::F32);
+        std::memcpy(m.values.storage.data(), src, r * c);
+        std::memcpy(m.block_scales.storage.data(), src + r * c, r * sizeof(float));
+        return m;
+    };
+    std::array<MappedQuantizedMatrix, k> gates, ups, downs;
+    for (int e = 0; e < k; ++e) {
+        const int slot = slots.data<int32_t>()[e];
+        gates[e] = matrix(base + slot * gu, mid, h);
+        ups[e] = matrix(base + (slot + k) * gu, mid, h);
+        downs[e] = matrix(base + 2 * k * gu + slot * dn, h, mid);
+    }
+    constexpr auto mode = CpuMoeMode::ParallelQ8_1;
+    const CpuMoeMappedFp8 mapped{gates, ups, downs, cpu_moe_mapped_fp8_dot(mode),
+                                cpu_moe_mapped_fp8_rows(mode), gate, down};
+    HostTensor gu_desc({k, mid, h}, DType::F8_E4M3_SCALED), dn_desc({k, h, mid}, DType::F8_E4M3_SCALED);
+    CpuWorkers workers(2);
+    CpuMoeWorkspace workspace;
+    std::array<int32_t, k> placement{};
+    placement.fill(-1);
+    auto cpu_batch = [&](int width) {
+        std::vector<float> projections(batch * k * h);
+        for (int row = 0; row < batch; row += width) {
+            auto* dst = projections.data() + row * k * h;
+            const int cold = cpu_moe_accumulate_layer(&workers, workspace, gu_desc, gu_desc, dn_desc,
+                ids.data<int32_t>() + row * k, weights.data<float>() + row * k, 0, 0, width, k,
+                x.data<float>() + row * h, dst, mode, false, nullptr, nullptr, placement.data(), nullptr,
+                nullptr, {}, nullptr, {}, std::span<float>(dst, width * k * h), mapped);
+            check(cold == width * k, "Grouped FP8 lost cold ranks");
+        }
+        return projections;
+    };
+    const auto full = cpu_batch(batch), tiled = cpu_batch(rows);
+    check(std::memcmp(full.data(), tiled.data(), full.size() * sizeof(float)) == 0,
+          "Grouping changed CPU FP8 ranks");
+    for (int row = 0; row < batch; row += rows) {
+        auto& arena = ctx.scratch_arena();
+        auto scope = arena.scoped_rewind();
+        cuda_ops::RankedMoe op{h, mid, k, k, rows, map.ptr<int32_t>(), di.ptr<int32_t>() + row * k,
+            dw.ptr<float>() + row * k, g, g + k * gu, g + 2 * k * gu, nullptr, nullptr, true};
+        check(op.supported(gu, gu, dn), "Planar FP8 requires no external scale");
+        auto* hot = op.project(arena, dx.ptr<float>() + row * h, ctx.stream());
+        std::vector<float> actual(rows * k * h);
+        const auto bytes = actual.size() * sizeof(float);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(actual.data(), hot, bytes, cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        check(std::memcmp(full.data() + row * k * h, actual.data(), bytes) == 0,
+              "Grouped CPU FP8 differs from tiled GPU ranks");
     }
 }
 

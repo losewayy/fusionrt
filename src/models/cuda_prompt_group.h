@@ -67,12 +67,12 @@ public:
     void commit(CudaContext&, DraftProvider&, int position, const DraftObservation&, std::span<const int32_t>);
 
 private:
-    CudaMoePool& pool_;
+    const CudaModelWeights& weights_;
     const int rows_;
     const std::atomic_bool* cancel_;
     std::vector<int32_t> routes_;
     size_t layers_done_ = 0;
-    int misses_ = 0;
+    std::vector<int> misses_;
     Tensor first_tap_;
 };
 
