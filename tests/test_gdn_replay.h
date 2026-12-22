@@ -271,6 +271,75 @@ void test_gdn_replay(CudaContext& ctx) {
         }
     }
     test_gdn_replay_bf16(ctx);
+
+    // Exact Qwen4 verify shape: W=8, nk=16, nv=32, dk=128, dv=128, grouped, aligned strides.
+    // Directly compare split-dv fast path (FP32 and fused Q8_1) against original k_gdn_verify_record.
+    {
+        constexpr int W8 = 8, nk = 16, nv = 32, dk = 128, dv = 128;
+        constexpr int q_dim = nk * dk, v_dim = nv * dv, conv_dim = 2 * q_dim + v_dim;
+        constexpr float eps = 1e-6f;
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(dk));
+        auto mark = ctx.scratch_arena().mark();
+        HostTensor h_cw = rand_f32({conv_dim, 4}, rng, 0.2f);
+        HostTensor h_cb = rand_f32({conv_dim}, rng, 0.05f);
+        HostTensor h_alog = rand_f32({nv}, rng, 0.4f);
+        for (int i = 0; i < nv; ++i) h_alog.data<float>()[i] -= 1.2f;
+        HostTensor h_dtb = rand_f32({nv}, rng, 0.05f);
+        HostTensor h_nw = rand_f32({dv}, rng, 0.5f);
+        HostTensor h_cs0 = rand_f32({conv_dim, 3}, rng, 0.3f);
+        HostTensor h_ss0 = rand_f32({nv, dk, dv}, rng, 0.3f);
+        HostTensor h_qkv = rand_f32({W8, conv_dim}, rng, 0.3f);
+        HostTensor h_z = rand_f32({W8, v_dim}, rng, 0.3f);
+        HostTensor h_a = rand_f32({W8, nv}, rng, 0.2f);
+        HostTensor h_b = rand_f32({W8, nv}, rng, 0.2f);
+
+        Tensor d_cw = ctx.upload(h_cw, false), d_cb = ctx.upload(h_cb, false);
+        Tensor d_alog = ctx.upload(h_alog, false), d_dtb = ctx.upload(h_dtb, false), d_nw = ctx.upload(h_nw, false);
+        Tensor d_cs = ctx.upload(h_cs0, false), d_ss = ctx.upload(h_ss0, false);
+        Tensor d_qkv = ctx.upload(h_qkv, false), d_z = ctx.upload(h_z, false);
+        Tensor d_a = ctx.upload(h_a, false), d_b = ctx.upload(h_b, false);
+
+        CudaGatedDeltaNetLayer layer;
+        layer.cfg.num_k_heads = nk; layer.cfg.num_v_heads = nv;
+        layer.cfg.head_k_dim = dk; layer.cfg.head_v_dim = dv;
+        layer.cfg.tiled_value_heads = false;
+        layer.conv_w = d_cw; layer.conv_bias = d_cb; layer.A_log = d_alog; layer.dt_bias = d_dtb; layer.norm_w = d_nw;
+
+        GdnReplay rep_ref(ctx, {layer}, W8), rep_fast(ctx, {layer}, W8);
+        Tensor out_ref = cuda_scratch(ctx, {W8, v_dim});
+        Tensor out_fast = cuda_scratch(ctx, {W8, v_dim});
+        Tensor y_raw = cuda_scratch(ctx, {W8, v_dim});
+
+        cuda_ops::gdn_verify_record_f32(d_qkv.ptr<float>(), conv_dim, d_z.ptr<float>(), v_dim,
+            d_a.ptr<float>(), nv, d_b.ptr<float>(), nv,
+            d_cw.ptr<float>(), d_cb.ptr<float>(), d_alog.ptr<float>(), d_dtb.ptr<float>(), d_nw.ptr<float>(),
+            d_cs.ptr<float>(), d_ss.ptr<float>(), out_ref.ptr<float>(), rep_ref.view(0),
+            W8, nk, nv, dk, dv, eps, q_scale, false, 4, ctx.stream(), false, false, nullptr, nullptr);
+        cuda_ops::gdn_verify_record_f32(d_qkv.ptr<float>(), conv_dim, d_z.ptr<float>(), v_dim,
+            d_a.ptr<float>(), nv, d_b.ptr<float>(), nv,
+            d_cw.ptr<float>(), d_cb.ptr<float>(), d_alog.ptr<float>(), d_dtb.ptr<float>(), d_nw.ptr<float>(),
+            d_cs.ptr<float>(), d_ss.ptr<float>(), out_fast.ptr<float>(), rep_fast.view(0),
+            W8, nk, nv, dk, dv, eps, q_scale, false, 4, ctx.stream(), false, false, y_raw.ptr<float>(), nullptr);
+
+        auto max_diff = [&](const Tensor& a, const Tensor& b) {
+            HostTensor ha = ctx.download(a), hb = ctx.download(b);
+            float md = 0.0f;
+            for (int64_t i = 0; i < ha.desc.numel(); ++i)
+                md = std::max(md, std::fabs(ha.data<float>()[i] - hb.data<float>()[i]));
+            return md;
+        };
+        const float md_out = max_diff(out_ref, out_fast);
+        const float md_khat = max_diff(rep_ref.layers[0].khat, rep_fast.layers[0].khat);
+        const float md_delta = max_diff(rep_ref.layers[0].delta, rep_fast.layers[0].delta);
+        const float md_alpha = max_diff(rep_ref.layers[0].alpha, rep_fast.layers[0].alpha);
+        const float md_conv = max_diff(rep_ref.layers[0].conv_record, rep_fast.layers[0].conv_record);
+        std::cout << "  split_dv W=8 Qwen4 max_abs: out=" << md_out << " khat=" << md_khat
+                  << " delta=" << md_delta << " alpha=" << md_alpha << " conv=" << md_conv << "\n";
+        if (md_out > 1e-5f || md_khat > 1e-5f || md_delta > 1e-5f || md_alpha > 0.0f || md_conv > 0.0f) {
+            throw std::runtime_error("split_dv W=8 Qwen4 exceeded 1e-5 parity threshold");
+        }
+        ctx.scratch_arena().reset(mark);
+    }
     std::cout << "ReplaySSM fold differential passed (FP32 and BF16).\n";
 }
 

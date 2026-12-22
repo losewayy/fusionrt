@@ -502,15 +502,28 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
 
     const auto& output_weight = L.o_proj;
     const auto dtype = output_weight.dtype;
+    float* y_raw = nullptr;
+    if (verify && replay && dk == 128 && dv == 128 && M >= 1 && M <= 8) {
+        auto& arena = ctx.scratch_arena();
+        const size_t y_raw_bytes = static_cast<size_t>(M) * v_dim * sizeof(float);
+        const size_t start = detail::checked_align_up(arena.used(), size_t{256});
+        if (start <= arena.capacity() && y_raw_bytes <= arena.capacity() - start) {
+            y_raw = static_cast<float*>(arena.alloc(y_raw_bytes));
+        }
+    }
     // Only fuse into the same native Q8_1 consumer dispatch_linear would use.
-    // Replay and verify keep materializing the existing FP32 tensor.
-    const bool can_pack = use_fused && !verify && !replay && ctx.info().sm_major >= 8 &&
+    const bool can_pack_base = use_fused && ctx.info().sm_major >= 8 &&
         cuda_ops::gdn_can_pack_output(M, dk, dv, bf16_state) && !output_weight.hadamard_block &&
         !is_weight_codec_dtype(dtype) && v_dim % dtype_block_size(dtype) == 0;
+    const bool can_pack = can_pack_base && !verify && !replay;
     const auto gemv = can_pack && M == 1 ? decode_gemv(dtype) : nullptr;
     const bool mmq = can_pack && M > 1 && M >= ctx.mmq_crossover_m() && prefill_mmq(dtype);
+    const bool is_fp4_or_mxfp4 = dtype == DType::NVFP4 || dtype == DType::NVFP4_SCALED || dtype == DType::MXFP4;
+    const bool batched = can_pack_base && verify && replay && y_raw && !is_fp4_or_mxfp4 &&
+        !cuda_ops::supports_packed_gemv_q8_1(dtype) && H > 0 &&
+        use_batched_q8_1(ctx, output_weight, M, v_dim, use_fused, verify);
     cuda_ops::GdnOutput gdn_y;
-    if (gemv || mmq) {
+    if (gemv || mmq || batched) {
         gdn_y.q8_1 = static_cast<BlockQ8_1*>(ctx.scratch_arena().alloc(
             static_cast<size_t>(M) * row_nbytes(DType::Q8_1, v_dim)));
     } else {
@@ -519,7 +532,8 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
     pp_inner_time(g_pp_inner.gdn_rec, stream, [&]() {
         if (replay && M > 1) {
             replay->record(ctx, gdn_index, L, state, M, {qkv_p, z_p, a_p, b_p},
-                           {s_qkv, s_z, s_a, s_b}, gdn_y.f32, c.rms_norm_eps);
+                           {s_qkv, s_z, s_a, s_b}, gdn_y.f32, c.rms_norm_eps,
+                           y_raw, gdn_y.q8_1);
         } else if (M == 1) {
             if (use_fused) {
                 float* scratch = nullptr;
@@ -578,6 +592,17 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
         } else if (mmq) {
             cuda_ops::mmq_tuned_q8_1(gdn_y.q8_1, output_weight.ptr(), dtype, attn_out, M, H, v_dim,
                                    stream, ctx.cost_hardware(), &ctx.scratch_arena());
+        } else if (batched) {
+            if (dtype == DType::Q5_KA) {
+                cuda_ops::gemv_batched_q5_ka_q8_1(gdn_y.q8_1, output_weight.ptr(), attn_out, M, H, v_dim,
+                                                  stream, ctx.preferred_gemv_geometry());
+            } else {
+                bool used_mma = false;
+                if (!cuda_ops::gemv_batched_q8_1(gdn_y.q8_1, output_weight.ptr(), dtype, attn_out, M, H, v_dim,
+                                                 stream, {ctx.preferred_gemv_geometry().warps, 1}, false, used_mma)) {
+                    throw std::runtime_error("Fused GDN verify Q8_1 batched GEMV failed to launch");
+                }
+            }
         } else {
             dispatch_linear(ctx, gdn_y.f32, output_weight, attn_out, M, H, v_dim, use_fused, verify);
         }

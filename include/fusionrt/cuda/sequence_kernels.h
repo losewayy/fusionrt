@@ -75,6 +75,8 @@ struct GdnReplayLayerView {
 };
 
 // Width-W (W<=8) verification forward from read-only conv_state/ssm_state.
+// When y_raw_scratch ([W, nv*dv]) is supplied for dk==dv==128, dispatches the
+// split-dv fast path and writes either out (FP32) or out_q8_1 (aligned BlockQ8_1).
 void gdn_verify_record_f32(
     const float* qkv_proj, int qkv_stride, const float* z, int z_stride,
     const float* a, int a_stride, const float* b, int b_stride,
@@ -83,7 +85,7 @@ void gdn_verify_record_f32(
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16 = false,
-    bool sigmoid_output_gate = false);
+    bool sigmoid_output_gate = false, float* y_raw_scratch = nullptr, BlockQ8_1* out_q8_1 = nullptr);
 
 void gdn_replay_fold_f32(
     float* conv_state, float* ssm_state, const GdnReplayLayerView& records,

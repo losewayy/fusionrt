@@ -783,59 +783,160 @@ __global__ void k_gemv_batched_q8_1_indexed(const uint4* __restrict__ x, const W
     }
 }
 
+__device__ __forceinline__ void cp_async_cg16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned smem = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem), "l"(src) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = __ldg(reinterpret_cast<const uint4*>(src));
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+#endif
+}
+
+__device__ __forceinline__ int2 ld_global_cs_int2(const int2* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int2 v;
+    asm("ld.global.cs.v2.s32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_global_cs_u16(const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned v;
+    asm("ld.global.cs.u16 %0, [%1];" : "=r"(v) : "l"(p));
+    return static_cast<uint16_t>(v);
+#else
+    return __ldg(p);
+#endif
+}
+
 // Match the original DP4A lane chains. Tensor cores only compute the
 // integer dots; the order of all FP32 additions stays unchanged.
 template<int K>
-__global__ void k_q4a_verify(const BlockQ8_1* __restrict__ x,
-                             const uint4* __restrict__ weights,
-                             float* __restrict__ y, int M, int N) {
-    static_assert(K == 2048 || K == 4096);
+__global__ void __launch_bounds__(K <= 512 ? 64 : (K <= 1024 ? 128 : 256), K >= 2048 ? 3 : 4)
+k_q4a_verify(const BlockQ8_1* __restrict__ x,
+             const uint4* __restrict__ weights,
+             float* __restrict__ y, int M, int N) {
+    static_assert(K == 512 || K == 1024 || K == 2048 || K == 4096);
     constexpr int groups = K / 32;
-    constexpr int warps = K / 256;
-    constexpr int chains = 32 / warps;
-    constexpr int chunks = (groups / 8) * sizeof(BlockQ4_A) / sizeof(uint4);
-    __shared__ uint4 tile[16][chunks + 1];
+    constexpr int TG = K == 512 ? 16 : 32;
+    constexpr int stages = groups / TG;
+    constexpr int bufs = stages > 1 ? 2 : 1;
+    constexpr int warps = K <= 512 ? 2 : (K <= 1024 ? 4 : 8);
+    constexpr int stage_iters = TG / warps;
+    constexpr int total_chunks = (groups / 8) * (sizeof(BlockQ4_A) / sizeof(uint4));
+    constexpr int stage_chunks = (TG / 8) * (sizeof(BlockQ4_A) / sizeof(uint4));
+    static_assert(sizeof(BlockQ8_1) == 48);
+    static_assert(sizeof(BlockQ4_A) == 144);
+    static_assert(groups == stages * TG);
+    static_assert(TG == stage_iters * warps);
+
+    __shared__ uint4 tile[bufs][16][stage_chunks + 1];
+    // [b_loc][token][word]: 40 B/group (drops s_lo/s_hi), zero LDS.64 bank conflicts.
+    __shared__ uint2 sx_qs[TG][8][4];
+    __shared__ float2 sx_ds[TG][8];
     __shared__ float partial[warps][128];
+
     const int tid = threadIdx.x, lane = tid & 31, sub = tid >> 5;
     const int base = blockIdx.x * 16;
-    for (int i = tid; i < 16 * chunks; i += 32 * warps)
-        mmq_copy_async<16>(&tile[i / chunks][i % chunks], weights + static_cast<int64_t>(base) * chunks + i);
-    asm volatile("cp.async.commit_group;" ::: "memory");
     const int g = lane >> 2, word = lane & 3;
     const int token = min(g, M - 1);
     const int t0 = min(2 * word, M - 1), t1 = min(2 * word + 1, M - 1);
-    float4 v[chains] = {};
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
+
+    auto issue_stage = [&](int stage, int buf) {
+        const int64_t stage_off = static_cast<int64_t>(base) * total_chunks + stage * stage_chunks;
+        for (int i = tid; i < 16 * stage_chunks; i += 32 * warps) {
+            const int r = i / stage_chunks;
+            const int c = i % stage_chunks;
+            cp_async_cg16(&tile[buf][r][c], weights + stage_off + static_cast<int64_t>(r) * total_chunks + c);
+        }
+        cp_async_commit();
+    };
+    auto load_x_stage = [&](int stage) {
+        const int b_base = stage * TG;
+        for (int idx = tid; idx < TG * 8; idx += 32 * warps) {
+            const int b_loc = idx >> 3;
+            const int m = idx & 7;
+            if (m < M) {
+                const uint4* src = reinterpret_cast<const uint4*>(&x[static_cast<int64_t>(m) * groups + b_base + b_loc]);
+                const uint4 qlo = __ldg(src);
+                const uint4 qhi = __ldg(src + 1);
+                const float4 meta = __ldg(reinterpret_cast<const float4*>(src + 2));
+                sx_qs[b_loc][m][0] = make_uint2(qlo.x, qhi.x);
+                sx_qs[b_loc][m][1] = make_uint2(qlo.y, qhi.y);
+                sx_qs[b_loc][m][2] = make_uint2(qlo.z, qhi.z);
+                sx_qs[b_loc][m][3] = make_uint2(qlo.w, qhi.w);
+                sx_ds[b_loc][m] = make_float2(meta.x, meta.w);
+            }
+        }
+    };
+
+    float4 v[stage_iters] = {};
+    issue_stage(0, 0);
+    load_x_stage(0);
+    cp_async_wait<0>();
     __syncthreads();
 
-    // Each warp covers eight blocks of 32 coefficients. Group b and b+32
-    // always belong to the same original lane and hence the same chain.
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int b = i * warps + sub;
-        const auto& a = reinterpret_cast<const BlockQ4_A*>(tile[g])[b / 8];
-        const auto& c = reinterpret_cast<const BlockQ4_A*>(tile[g + 8])[b / 8];
-        const unsigned q0 = a.qs[(sub & 7) * 4 + word], q1 = c.qs[(sub & 7) * 4 + word];
-        const auto& act = x[token * groups + b];
-        int4 dot;
-        constexpr unsigned mask = 0x0f0f0f0fu;
-        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-            : "=r"(dot.x), "=r"(dot.y), "=r"(dot.z), "=r"(dot.w)
-            : "r"(q0 & mask), "r"(q1 & mask), "r"((q0 >> 4) & mask), "r"((q1 >> 4) & mask),
-              "r"(act.qs[word]), "r"(act.qs[word + 4]), "r"(0));
-        const float d0 = half_bits_to_f32(a.d[sub & 7]), d1 = half_bits_to_f32(c.d[sub & 7]);
-        const auto& x0 = x[t0 * groups + b];
-        const auto& x1 = x[t1 * groups + b];
-        auto& acc = v[i % chains];
-        acc.x += d0 * (x0.d * dot.x - 8.f * x0.s_all);
-        acc.y += d0 * (x1.d * dot.y - 8.f * x1.s_all);
-        acc.z += d1 * (x0.d * dot.z - 8.f * x0.s_all);
-        acc.w += d1 * (x1.d * dot.w - 8.f * x1.s_all);
+    // Each stage advances b by TG (32 for K>=1024), so v[i] accumulates the exact
+    // same original DP4A lane chain (b = l, l+32, l+64, ...) sequentially.
+    #pragma unroll 1
+    for (int stage = 0; stage < stages; ++stage) {
+        const int cur = stages > 1 ? (stage & 1) : 0;
+        if constexpr (stages > 1) {
+            if (stage + 1 < stages) issue_stage(stage + 1, cur ^ 1);
+        }
+        #pragma unroll
+        for (int i = 0; i < stage_iters; ++i) {
+            const int b_loc = i * warps + sub;
+            const int blk = b_loc / 8;
+            const int s = b_loc & 7;
+            const auto& a = reinterpret_cast<const BlockQ4_A*>(tile[cur][g])[blk];
+            const auto& c = reinterpret_cast<const BlockQ4_A*>(tile[cur][g + 8])[blk];
+            const unsigned q0 = a.qs[s * 4 + word], q1 = c.qs[s * 4 + word];
+            const uint2 act = sx_qs[b_loc][token][word];
+            int4 dot;
+            constexpr unsigned mask = 0x0f0f0f0fu;
+            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                : "=r"(dot.x), "=r"(dot.y), "=r"(dot.z), "=r"(dot.w)
+                : "r"(q0 & mask), "r"(q1 & mask), "r"((q0 >> 4) & mask), "r"((q1 >> 4) & mask),
+                  "r"(act.x), "r"(act.y), "r"(0));
+            const float d0 = half_bits_to_f32(a.d[s]), d1 = half_bits_to_f32(c.d[s]);
+            const float2 ds0 = sx_ds[b_loc][t0];
+            const float2 ds1 = sx_ds[b_loc][t1];
+            auto& acc = v[i];
+            acc.x += d0 * (ds0.x * dot.x - 8.f * ds0.y);
+            acc.y += d0 * (ds1.x * dot.y - 8.f * ds1.y);
+            acc.z += d1 * (ds0.x * dot.z - 8.f * ds0.y);
+            acc.w += d1 * (ds1.x * dot.w - 8.f * ds1.y);
+        }
+        if constexpr (stages > 1) {
+            if (stage + 1 < stages) {
+                __syncthreads();
+                load_x_stage(stage + 1);
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
     }
-    // Fold the high offsets locally and the remaining offsets across warps.
+    // Fold the high lane offsets locally and the remaining offsets across warps.
     #pragma unroll
-    for (int step = chains / 2; step; step /= 2) {
+    for (int step = stage_iters / 2; step; step /= 2) {
         #pragma unroll
         for (int j = 0; j < step; ++j) {
             v[j].x = __fadd_rn(v[j].x, v[j + step].x);
@@ -849,65 +950,90 @@ __global__ void k_q4a_verify(const BlockQ8_1* __restrict__ x,
     partial[sub][lane + 64] = v[0].z;
     partial[sub][lane + 96] = v[0].w;
     __syncthreads();
-    if (tid >= 128) return;
-    const int m = word * 2 + (sub & 1);
-    if (m >= M) return;
-    float sums[warps / 2];
-    #pragma unroll
-    for (int j = 0; j < warps / 2; ++j)
-        sums[j] = __fadd_rn(partial[j][tid], partial[j + warps / 2][tid]);
-    #pragma unroll
-    for (int step = warps / 4; step; step /= 2) {
+    for (int out_idx = tid; out_idx < 128; out_idx += 32 * warps) {
+        const int out_lane = out_idx & 31;
+        const int out_sub  = out_idx >> 5;
+        const int out_g    = out_lane >> 2;
+        const int out_word = out_lane & 3;
+        const int m = out_word * 2 + (out_sub & 1);
+        if (m >= M) continue;
+        float sums[warps / 2];
         #pragma unroll
-        for (int j = 0; j < step; ++j) sums[j] = __fadd_rn(sums[j], sums[j + step]);
+        for (int j = 0; j < warps / 2; ++j)
+            sums[j] = __fadd_rn(partial[j][out_idx], partial[j + warps / 2][out_idx]);
+        #pragma unroll
+        for (int step = warps / 4; step; step /= 2) {
+            #pragma unroll
+            for (int j = 0; j < step; ++j) sums[j] = __fadd_rn(sums[j], sums[j + step]);
+        }
+        y[static_cast<int64_t>(m) * N + base + out_g + (out_sub >> 1) * 8] = sums[0];
     }
-    y[static_cast<int64_t>(m) * N + base + g + (sub >> 1) * 8] = sums[0];
 }
 
 // Each four-lane team owns one original K lane. Distribute its integer
 // products for four tokens, then reduce-scatter before FP scaling.
-template<int Tiles>
+// BN output rows reuse each activation load in registers and stream cold weights.
+template<int Tiles, int BN = 1>
 __global__ void k_hc_verify_q8(const BlockQ8_1* __restrict__ x, const BlockQ8_A* __restrict__ w,
-                        float* __restrict__ y, int M, int N) {
-    __shared__ float partial[4 * Tiles][32];
-    const int col = blockIdx.x;
+                               float* __restrict__ y, int M, int N) {
+    __shared__ float partial[BN][4 * Tiles][32];
+    const int col_base = blockIdx.x * BN;
     const int lane = threadIdx.x >> 2, part = threadIdx.x & 3;
     const int m = min(part, M - 1);
-    float sums[Tiles] = {};
+    float sums[BN][Tiles] = {};
     #pragma unroll 2
     for (int i = 0; i < 8; ++i) {
         const int g = lane + 32 * i;
-        const auto& block = w[col * 32 + g / 8];
-        const int2 q = __ldg(reinterpret_cast<const int2*>(block.qs) + (g & 7) * 4 + part);
-        const float scale = half_bits_to_f32(block.d[g & 7]);
+        int2 q[BN];
+        float scale[BN];
+        #pragma unroll
+        for (int r = 0; r < BN; ++r) {
+            const auto& block = w[static_cast<int64_t>(col_base + r) * 32 + g / 8];
+            q[r] = ld_global_cs_int2(reinterpret_cast<const int2*>(block.qs) + (g & 7) * 4 + part);
+            scale[r] = half_bits_to_f32(ld_global_cs_u16(&block.d[g & 7]));
+        }
         #pragma unroll
         for (int t = 0; t < Tiles; ++t) {
-            int d[4];
+            int d[BN][4];
+            float xd_m = 0.f;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int row = min(t * 4 + j, M - 1);
                 const auto& a = x[row * 256 + g];
                 const int2 p = __ldg(reinterpret_cast<const int2*>(a.qs) + part);
-                d[j] = __dp4a(q.y, p.y, __dp4a(q.x, p.x, 0));
+                const float xd = __ldg(&a.d);
+                if (j == m) xd_m = xd;
+                #pragma unroll
+                for (int r = 0; r < BN; ++r)
+                    d[r][j] = __dp4a(q[r].y, p.y, __dp4a(q[r].x, p.x, 0));
             }
             // Keep the token whose low bit equals ours, exchange the other.
-            const int lo = (part & 1) ? d[1] : d[0];
-            const int hi = (part & 1) ? d[3] : d[2];
-            const int al = lo + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[0] : d[1], 1);
-            const int ah = hi + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[2] : d[3], 1);
-            const int dot = ((part & 2) ? ah : al) +
-                __shfl_xor_sync(0xffffffffu, (part & 2) ? al : ah, 2);
-            sums[t] += scale * x[min(t * 4 + m, M - 1) * 256 + g].d * dot;
+            #pragma unroll
+            for (int r = 0; r < BN; ++r) {
+                const int lo = (part & 1) ? d[r][1] : d[r][0];
+                const int hi = (part & 1) ? d[r][3] : d[r][2];
+                const int al = lo + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[r][0] : d[r][1], 1);
+                const int ah = hi + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[r][2] : d[r][3], 1);
+                const int dot = ((part & 2) ? ah : al) +
+                    __shfl_xor_sync(0xffffffffu, (part & 2) ? al : ah, 2);
+                sums[r][t] += scale[r] * xd_m * dot;
+            }
         }
     }
     #pragma unroll
-    for (int t = 0; t < Tiles; ++t) partial[4 * t + part][lane] = sums[t];
+    for (int r = 0; r < BN; ++r) {
+        #pragma unroll
+        for (int t = 0; t < Tiles; ++t) partial[r][4 * t + part][lane] = sums[r][t];
+    }
     __syncthreads();
     #pragma unroll
-    for (int t = 0; t < Tiles; ++t) {
-        const int row = 4 * t + threadIdx.x / 32;
-        const float value = warp_reduce_sum(partial[row][threadIdx.x % 32]);
-        if (threadIdx.x % 32 == 0 && row < M) y[row * N + col] = value;
+    for (int r = 0; r < BN; ++r) {
+        #pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            const int row = 4 * t + threadIdx.x / 32;
+            const float value = warp_reduce_sum(partial[r][row][threadIdx.x % 32]);
+            if (threadIdx.x % 32 == 0 && row < M) y[static_cast<int64_t>(row) * N + col_base + r] = value;
+        }
     }
 }
 
@@ -1373,25 +1499,40 @@ bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int 
     if (!cache_activations && M >= 4) {
         const auto* in = static_cast<const BlockQ8_1*>(x);
         // Enough output tiles to amortize staging the weights in shared memory.
-        if (dtype == DType::Q4_A && N % 16 == 0) {
+        if (dtype == DType::Q4_A && N % 16 == 0 && N >= 256) {
             const auto* weights = static_cast<const uint4*>(w);
-            if (K == 2048 && N >= 16 * 256) {
+            if (K == 512) {
+                k_q4a_verify<512><<<N / 16, 64, 0, stream>>>(in, weights, y, M, N);
+                used_mma = true;
+                return true;
+            }
+            if (K == 1024) {
+                k_q4a_verify<1024><<<N / 16, 128, 0, stream>>>(in, weights, y, M, N);
+                used_mma = true;
+                return true;
+            }
+            if (K == 2048) {
                 k_q4a_verify<2048><<<N / 16, 256, 0, stream>>>(in, weights, y, M, N);
                 used_mma = true;
                 return true;
             }
-            if (K == 4096 && N == 2048) {
-                k_q4a_verify<4096><<<N / 16, 512, 0, stream>>>(in, weights, y, M, N);
+            if (K == 4096) {
+                k_q4a_verify<4096><<<N / 16, 256, 0, stream>>>(in, weights, y, M, N);
                 used_mma = true;
                 return true;
             }
         }
-        if (dtype == DType::Q8_A && K == 8192 && N == 260) {
+        if (dtype == DType::Q8_A && K == 8192 && N >= 256) {
             const auto* weights = static_cast<const BlockQ8_A*>(w);
-            if (M == 4) k_hc_verify_q8<1><<<N, 128, 0, stream>>>(in, weights, y, M, N);
-            else k_hc_verify_q8<2><<<N, 128, 0, stream>>>(in, weights, y, M, N);
+            if (M == 4) k_hc_verify_q8<1, 1><<<N, 128, 0, stream>>>(in, weights, y, M, N);
+            else k_hc_verify_q8<2, 1><<<N, 128, 0, stream>>>(in, weights, y, M, N);
             return true;
         }
+    }
+    if (dtype == DType::Q4_A && !cache_activations && M > 1) {
+        cache_activations = true;
+        if (N <= 256) geometry.warps = 2;
+        else if (N <= 512) geometry.warps = 4;
     }
     auto launch = [&]<class W>() {
         launch_batched_q8_1<W>(x, w, y, M, N, K, stream, geometry, cache_activations);
@@ -1537,10 +1678,11 @@ __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, c
     if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
 }
 
-template <int WARPS, bool Grouped = false>
+template <int WARPS, bool Grouped = false, int MaxRows = 8>
 __global__ void k_hc_up_pre_gated_mean_q8_a_packed_multi(
     const BlockQ8_A* __restrict__ w_up, float* __restrict__ out,
     int M, int H, const BlockQ8_1* __restrict__ packed, HcReadRows input) {
+    static_assert(MaxRows >= 1 && MaxRows <= 8);
     if constexpr (Grouped) {
         const int first = blockIdx.y * M;
         packed += first * 8;
@@ -1548,33 +1690,78 @@ __global__ void k_hc_up_pre_gated_mean_q8_a_packed_multi(
         input.residual += first * 4 * H;
         input.inverse_rms += first * 4;
     }
+    __shared__ uint4 s_lo[MaxRows][8];
+    __shared__ uint4 s_hi[MaxRows][8];
+    __shared__ float s_dx[MaxRows][8];
+    __shared__ float s_sig[MaxRows][4][WARPS];
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int h = blockIdx.x * WARPS + warp;
-    if (h >= H) return;
     const int c = lane >> 3;
     const int g = lane & 7;
-    const auto basis = load_dot_weight(w_up[static_cast<int64_t>(c) * H + h], g);
-#pragma unroll 1
-    for (int m = 0; m < M; ++m) {
-        const auto& activation = packed[m * 8 + g];
+
+    // Overlap cooperative 2.25 KiB stripped packed load with cold w_up DRAM fetch.
+    if (tid < M * 8) {
+        const int pm = tid >> 3;
+        const int pg = tid & 7;
+        const auto& activation = packed[pm * 8 + pg];
         const auto* words = reinterpret_cast<const uint4*>(activation.qs);
-        const uint4 lo_q = __ldg(words);
-        const uint4 hi_q = __ldg(words + 1);
-        const float dx = __ldg(&activation.d);
-        float acc = basis.d * dx * static_cast<float>(dot_q8_words(basis.lo, lo_q) + dot_q8_words(basis.hi, hi_q));
-        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
-        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-        float term = 0.0f;
-        if (g == 0) {
-            const float sig = 1.0f / (1.0f + expf(-acc));
-            term = sig * hc_normalized_value(input, m, c, h, 4, H);
+        s_lo[pm][pg] = __ldg(words);
+        s_hi[pm][pg] = __ldg(words + 1);
+        s_dx[pm][pg] = __ldg(&activation.d);
+    }
+    Q8DotWeight basis{};
+    if (h < H) basis = load_dot_weight(w_up[static_cast<int64_t>(c) * H + h], g);
+    __syncthreads();
+
+    float acc[MaxRows] = {};
+    if (h < H) {
+        #pragma unroll
+        for (int m = 0; m < MaxRows; ++m) {
+            if (m < M) {
+                const uint4 lo_q = s_lo[m][g];
+                const uint4 hi_q = s_hi[m][g];
+                const float dx = s_dx[m][g];
+                acc[m] = basis.d * dx * static_cast<float>(dot_q8_words(basis.lo, lo_q) + dot_q8_words(basis.hi, hi_q));
+            }
         }
-        term += __shfl_xor_sync(0xffffffffu, term, 8);
-        term += __shfl_xor_sync(0xffffffffu, term, 16);
-        if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
+        #pragma unroll
+        for (int m = 0; m < MaxRows; ++m) {
+            if (m < M) {
+                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 4);
+                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 2);
+                acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], 1);
+                if (g == 0) s_sig[m][c][warp] = 1.0f / (1.0f + expf(-acc[m]));
+            }
+        }
+    }
+    __syncthreads();
+
+    // Coalesced epilogue across the WARPS contiguous h indices, preserving XOR-8 then XOR-16 order.
+    const int h_out = blockIdx.x * WARPS + tid;
+    if (tid < WARPS && h_out < H) {
+        const float n0 = __ldg(&input.norm[static_cast<int64_t>(0) * H + h_out]);
+        const float n1 = __ldg(&input.norm[static_cast<int64_t>(1) * H + h_out]);
+        const float n2 = __ldg(&input.norm[static_cast<int64_t>(2) * H + h_out]);
+        const float n3 = __ldg(&input.norm[static_cast<int64_t>(3) * H + h_out]);
+        auto read_res = [&](int64_t group) -> float {
+            return input.residual_bf16
+                ? __uint_as_float(static_cast<uint32_t>(__ldg(&input.residual_bf16[group * H + h_out])) << 16)
+                : __ldg(&input.residual[group * H + h_out]);
+        };
+        #pragma unroll
+        for (int m = 0; m < MaxRows; ++m) {
+            if (m < M) {
+                const int64_t g0 = static_cast<int64_t>(m) * 4;
+                const float t0 = s_sig[m][0][tid] * (read_res(g0 + 0) * __ldg(&input.inverse_rms[g0 + 0]) * n0);
+                const float t1 = s_sig[m][1][tid] * (read_res(g0 + 1) * __ldg(&input.inverse_rms[g0 + 1]) * n1);
+                const float t2 = s_sig[m][2][tid] * (read_res(g0 + 2) * __ldg(&input.inverse_rms[g0 + 2]) * n2);
+                const float t3 = s_sig[m][3][tid] * (read_res(g0 + 3) * __ldg(&input.inverse_rms[g0 + 3]) * n3);
+                out[static_cast<int64_t>(m) * H + h_out] = ((t0 + t1) + (t2 + t3)) * 0.25f;
+            }
+        }
     }
 }
 

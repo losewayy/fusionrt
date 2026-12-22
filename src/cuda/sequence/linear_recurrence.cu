@@ -827,7 +827,223 @@ __global__ void k_gdn_verify_record(
     }
 }
 
+constexpr int kVerifyDvSplits = 4;
+constexpr int kVerifyKTiles = 4;
+
+// Split-dv ReplaySSM verify fast path for dk == dv == 128, W in [1, 8].
+// Grid (nv, 4), block 128 (4 warps: wid = kt, lane = d_local in 32-col dv tile).
+// Preloads ssm_state before Phase A so DRAM latency overlaps warp-specialized
+// conv/L2norm (1 CTA barrier). Phase B double-buffers part_kv/part_y (2*W barriers)
+// and emits raw unnormalized y_raw for Stage 2 (k_gdn_prefill_gated_rmsnorm).
+template <bool BF16 = false>
+__global__ void k_gdn_verify_record_split_dv(
+    const float* __restrict__ qkv_proj, int qkv_stride,
+    const float* __restrict__ a, int a_stride,
+    const float* __restrict__ b, int b_stride,
+    const float* __restrict__ conv_w, const float* __restrict__ conv_bias,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ conv_state, const float* __restrict__ ssm_state,
+    float* __restrict__ y_raw, GdnReplayLayerView rec,
+    int W, int nk, int nv, float q_scale, bool tiled_value_heads)
+{
+    constexpr int kDvTile = 128 / kVerifyDvSplits;  // 32
+    constexpr int kLen = 128 / kVerifyKTiles;       // 32
+
+    const int vh = blockIdx.x;
+    if (vh >= nv) return;
+    const int ratio = nv / nk;
+    const int kh = tiled_value_heads ? (vh % nk) : (vh / ratio);
+    const bool write_qk = tiled_value_heads ? (vh < nk) : (vh % ratio == 0);
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kt = wid;
+    const int d_local = lane;
+    const int d = static_cast<int>(blockIdx.y) * kDvTile + d_local;
+    const int k0 = kt * kLen;
+    const int q_dim = nk * 128;
+    const int v_dim = nv * 128;
+    const int conv_dim = 2 * q_dim + v_dim;
+
+    // Issue coalesced ssm_state loads before Phase A so DRAM latency overlaps conv/L2norm.
+    const int64_t s_base = static_cast<int64_t>(vh) * 128 * 128;
+    float s_reg[kLen];
+#pragma unroll
+    for (int i = 0; i < kLen; ++i) {
+        s_reg[i] = gdn_state_load(ssm_state, s_base + (k0 + i) * 128 + d, BF16);
+    }
+
+    extern __shared__ float smem[];
+    float* q_sh = smem;                                       // [W * 128]
+    float* k_sh = q_sh + W * 128;                             // [W * 128]
+    float* v_sh = k_sh + W * 128;                             // [W * 32]
+    float* g_sh = v_sh + W * kDvTile;                         // [W]
+    float* beta_sh = g_sh + W;                                // [W]
+    float* part_kv = beta_sh + W;                             // [2][4][32]
+    float* part_y = part_kv + 2 * kVerifyKTiles * kDvTile;    // [2][4][32]
+
+    // Phase A: warp-specialized conv/L2norm/g/beta with a single CTA barrier.
+    if (wid == 0 || wid == 1) {
+        const bool is_q = (wid == 0);
+        const int base_ch = (is_q ? 0 : q_dim) + kh * 128;
+        float* dst_sh = is_q ? q_sh : k_sh;
+        const float scale_out = is_q ? q_scale : 1.0f;
+        const bool rec_qk = (blockIdx.y == 0) && write_qk;
+        float c0[4], c1[4], c2[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int ch = base_ch + lane + e * 32;
+            const float* cs = conv_state + ch * 3;
+            c0[e] = cs[0];
+            c1[e] = cs[1];
+            c2[e] = cs[2];
+        }
+        for (int t = 0; t < W; ++t) {
+            float val[4];
+            float sq = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int ch = base_ch + lane + e * 32;
+                const float cur = qkv_proj[static_cast<int64_t>(t) * qkv_stride + ch];
+                if (rec_qk) rec.conv_record[t * conv_dim + ch] = cur;
+                const float* cw = conv_w + ch * 4;
+                float acc = c0[e] * cw[0] + c1[e] * cw[1] + c2[e] * cw[2] + cur * cw[3];
+                if (conv_bias) acc += conv_bias[ch];
+                const float v = silu_f(acc);
+                val[e] = v;
+                sq += v * v;
+                c0[e] = c1[e];
+                c1[e] = c2[e];
+                c2[e] = cur;
+            }
+            const float sum = __shfl_sync(0xffffffffu, warp_reduce_sum(sq), 0);
+            const float inv = rsqrtf(sum + 1e-6f) * scale_out;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = lane + e * 32;
+                const float norm_v = val[e] * inv;
+                dst_sh[t * 128 + i] = norm_v;
+                if (!is_q && rec_qk) rec.khat[t * q_dim + kh * 128 + i] = norm_v;
+            }
+        }
+    } else if (wid == 2) {
+        const int ch = 2 * q_dim + vh * 128 + d;
+        const float* cs = conv_state + ch * 3;
+        float c0 = cs[0], c1 = cs[1], c2 = cs[2];
+        const float* cw = conv_w + ch * 4;
+        const float cw0 = cw[0], cw1 = cw[1], cw2 = cw[2], cw3 = cw[3];
+        const float cb = conv_bias ? conv_bias[ch] : 0.0f;
+        for (int t = 0; t < W; ++t) {
+            const float cur = qkv_proj[static_cast<int64_t>(t) * qkv_stride + ch];
+            rec.conv_record[t * conv_dim + ch] = cur;
+            float acc = c0 * cw0 + c1 * cw1 + c2 * cw2 + cur * cw3;
+            if (conv_bias) acc += cb;
+            v_sh[t * kDvTile + lane] = silu_f(acc);
+            c0 = c1;
+            c1 = c2;
+            c2 = cur;
+        }
+    } else if (lane < W) {
+        const float g = expf(-expf(A_log[vh]) * softplus_f(a[static_cast<int64_t>(lane) * a_stride + vh] + dt_bias[vh]));
+        g_sh[lane] = g;
+        beta_sh[lane] = 1.0f / (1.0f + expf(-b[static_cast<int64_t>(lane) * b_stride + vh]));
+        if (blockIdx.y == 0) rec.alpha[lane * nv + vh] = g;
+    }
+    __syncthreads();
+
+    // Phase B: double-buffered K-tile reductions preserving exact p=0..3 summation order.
+    for (int t = 0; t < W; ++t) {
+        const int buf = t & 1;
+        const float g = g_sh[t];
+        const float beta = beta_sh[t];
+        const float* kk = k_sh + t * 128 + k0;
+        const float* qq = q_sh + t * 128 + k0;
+
+        float kv_mem = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLen; ++i) {
+            s_reg[i] *= g;
+            kv_mem += s_reg[i] * kk[i];
+        }
+        part_kv[(buf * kVerifyKTiles + kt) * kDvTile + d_local] = kv_mem;
+        __syncthreads();
+
+        float kv_total = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kVerifyKTiles; ++p) {
+            kv_total += part_kv[(buf * kVerifyKTiles + p) * kDvTile + d_local];
+        }
+        const float delta = (v_sh[t * kDvTile + d_local] - kv_total) * beta;
+        if (kt == 0) rec.delta[t * v_dim + vh * 128 + d] = delta;
+
+        float y = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLen; ++i) {
+            const float updated = s_reg[i] + kk[i] * delta;
+            // The current readout uses FP32, but the next token loads BF16.
+            y += updated * qq[i];
+            if constexpr (BF16)
+                s_reg[i] = __bfloat162float(__float2bfloat16(updated));
+            else
+                s_reg[i] = updated;
+        }
+        part_y[(buf * kVerifyKTiles + kt) * kDvTile + d_local] = y;
+        __syncthreads();
+
+        if (kt == 0) {
+            float y_total = 0.0f;
+#pragma unroll
+            for (int p = 0; p < kVerifyKTiles; ++p) {
+                y_total += part_y[(buf * kVerifyKTiles + p) * kDvTile + d_local];
+            }
+            y_raw[t * v_dim + vh * 128 + d] = y_total;
+        }
+    }
+}
+
 constexpr int kReplayRows = 4;
+constexpr int kReplayVec4RowsPerWarp = 4;
+constexpr int kReplayVec4Warps = 4;
+constexpr int kReplayVec4Rows = kReplayVec4RowsPerWarp * kReplayVec4Warps;
+
+// Vectorized float4 replay fold for FP32 ssm_state when dk % 16 == 0 and dv == 128.
+// Each warp owns 4 key rows and all 32 float4s along dv=128, reading delta once per warp.
+__global__ void k_gdn_replay_fold_vec4(float* __restrict__ ssm_state,
+                                       const float* __restrict__ khat, const float* __restrict__ delta,
+                                       const float* __restrict__ alpha, const int* __restrict__ commit,
+                                       int nk, int nv, int dk, bool tiled_value_heads)
+{
+    const int m = *commit;
+    if (m <= 0) return;
+    const int vh = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kh = tiled_value_heads ? (vh % nk) : (vh / (nv / nk));
+    const int first = static_cast<int>(blockIdx.y) * kReplayVec4Rows + warp * kReplayVec4RowsPerWarp;
+    float* S = ssm_state + static_cast<int64_t>(vh) * dk * 128;
+
+    float4 state[kReplayVec4RowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kReplayVec4RowsPerWarp; ++r) {
+        state[r] = *reinterpret_cast<const float4*>(S + (first + r) * 128 + lane * 4);
+    }
+    for (int t = 0; t < m; ++t) {
+        const float decay = alpha[t * nv + vh];
+        const float4 d = *reinterpret_cast<const float4*>(delta + (static_cast<int64_t>(t) * nv + vh) * 128 + lane * 4);
+        const float* keys = khat + (static_cast<int64_t>(t) * nk + kh) * dk + first;
+#pragma unroll
+        for (int r = 0; r < kReplayVec4RowsPerWarp; ++r) {
+            const float k = keys[r];
+            state[r].x = fmaf(k, d.x, __fmul_rn(state[r].x, decay));
+            state[r].y = fmaf(k, d.y, __fmul_rn(state[r].y, decay));
+            state[r].z = fmaf(k, d.z, __fmul_rn(state[r].z, decay));
+            state[r].w = fmaf(k, d.w, __fmul_rn(state[r].w, decay));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kReplayVec4RowsPerWarp; ++r) {
+        *reinterpret_cast<float4*>(S + (first + r) * 128 + lane * 4) = state[r];
+    }
+}
 
 // Apply the recorded columns in decode order. StateT controls the write-back precision.
 template <class StateT>
@@ -1018,10 +1234,44 @@ void gdn_verify_record_f32(
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16,
-    bool sigmoid_output_gate)
+    bool sigmoid_output_gate, float* y_raw_scratch, BlockQ8_1* out_q8_1)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (W < 1 || W > 8) throw std::invalid_argument("GDN verify record width must be in [1, 8]");
+    if (out_q8_1 && (out || !y_raw_scratch || dk != 128 || dv != 128 ||
+                     reinterpret_cast<uintptr_t>(out_q8_1) % alignof(BlockQ8_1) != 0)) {
+        throw std::invalid_argument("GDN verify Q8_1 output requires split-dv scratch and aligned blocks");
+    }
+    if (y_raw_scratch && dk == 128 && dv == 128) {
+        const size_t smem = (static_cast<size_t>(W) * (128 + 128 + 32 + 2) +
+                             2 * static_cast<size_t>(kVerifyKTiles) * 32 * 2) * sizeof(float);
+        const dim3 grid(num_v_heads, kVerifyDvSplits);
+        if (bf16) {
+            k_gdn_verify_record_split_dv<true><<<grid, 128, smem, stream>>>(
+                qkv_proj, qkv_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, conv_state, ssm_state, y_raw_scratch, records,
+                W, num_k_heads, num_v_heads, q_scale, tiled_value_heads);
+        } else {
+            k_gdn_verify_record_split_dv<false><<<grid, 128, smem, stream>>>(
+                qkv_proj, qkv_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, conv_state, ssm_state, y_raw_scratch, records,
+                W, num_k_heads, num_v_heads, q_scale, tiled_value_heads);
+        }
+        const auto gate_blocks = (static_cast<int64_t>(W) * num_v_heads + kGdnGateWarps - 1) / kGdnGateWarps;
+        auto launch_gate = [&](auto* dst) {
+            const auto addresses = reinterpret_cast<uintptr_t>(y_raw_scratch) | reinterpret_cast<uintptr_t>(z) |
+                                   reinterpret_cast<uintptr_t>(norm_w) | reinterpret_cast<uintptr_t>(dst);
+            auto launch = [&]<bool Aligned>() {
+                k_gdn_prefill_gated_rmsnorm<Aligned><<<static_cast<unsigned>(gate_blocks), kGdnGateWarps * 32, 0, stream>>>(
+                    y_raw_scratch, z, z_stride, norm_w, dst, W, num_v_heads, dv, eps, sigmoid_output_gate);
+            };
+            if (addresses % alignof(float4) == 0 && z_stride % 4 == 0) launch.template operator()<true>();
+            else launch.template operator()<false>();
+        };
+        if (out_q8_1) launch_gate(out_q8_1);
+        else launch_gate(out);
+        return;
+    }
     const bool split_k4 = dk > 64 && (dv % 32 == 0) && dv <= 128;
     const int threads = split_k4
         ? (4 * dv)
@@ -1075,15 +1325,25 @@ void gdn_replay_fold_f32(
     bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
-    const dim3 grid(num_v_heads, (dk + kReplayRows - 1) / kReplayRows);
-    if (bf16)
-        k_gdn_replay_fold<__nv_bfloat16><<<grid, dv, 0, stream>>>(
-            reinterpret_cast<__nv_bfloat16*>(ssm_state), records.khat, records.delta, records.alpha,
-            commit_columns, num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
-    else
-        k_gdn_replay_fold<float><<<grid, dv, 0, stream>>>(
+    const bool vec4 = !bf16 && (dk % kReplayVec4Rows == 0) && (dv == 128) &&
+        (reinterpret_cast<uintptr_t>(ssm_state) % alignof(float4) == 0) &&
+        (reinterpret_cast<uintptr_t>(records.delta) % alignof(float4) == 0);
+    if (vec4) {
+        const dim3 grid(num_v_heads, dk / kReplayVec4Rows);
+        k_gdn_replay_fold_vec4<<<grid, 32 * kReplayVec4Warps, 0, stream>>>(
             ssm_state, records.khat, records.delta, records.alpha, commit_columns,
-            num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
+            num_k_heads, num_v_heads, dk, tiled_value_heads);
+    } else {
+        const dim3 grid(num_v_heads, (dk + kReplayRows - 1) / kReplayRows);
+        if (bf16)
+            k_gdn_replay_fold<__nv_bfloat16><<<grid, dv, 0, stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(ssm_state), records.khat, records.delta, records.alpha,
+                commit_columns, num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
+        else
+            k_gdn_replay_fold<float><<<grid, dv, 0, stream>>>(
+                ssm_state, records.khat, records.delta, records.alpha, commit_columns,
+                num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
+    }
     const int conv_dim = 2 * num_k_heads * dk + num_v_heads * dv;
     k_gdn_replay_conv_tail<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
         conv_state, records.conv_record, commit_columns, conv_dim);

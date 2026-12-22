@@ -248,8 +248,14 @@ void test_wave_d_gated_mmq(CudaContext& ctx) {
     ctx.set_mmq_crossover_m(4);
     std::mt19937_64 rng(502);
     check_repacked_q5(ctx, rng);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 512, 2048);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 1024, 1024);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 2048, 256);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 2048, 512);
     check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 2048, 4096);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 4096, 1024);
     check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 4096, 2048);
+    check_verify_projection<BlockQ8_A>(ctx, DType::Q8_A, 8192, 256);
     check_verify_projection<BlockQ8_A>(ctx, DType::Q8_A, 8192, 260);
     const auto down = make_gated_weight<BlockQ5_K>(ctx, rng, DType::Q5_K, kInput, kInter);
     auto check = [&]<class Block>(DType dtype) {

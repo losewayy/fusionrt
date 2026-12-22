@@ -407,6 +407,23 @@ __global__ void k_hc_post_inject(float* __restrict__ res_hc, const float* __rest
     }
 }
 
+__global__ void k_hc_post_inject_f4(float4* __restrict__ res_hc, const float4* __restrict__ block_out,
+                                    const float* __restrict__ inject, int hc, int H4) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= H4) return;
+    const int row = blockIdx.y;
+    const int m = row / hc;
+    const float w = 2.0f / (1.0f + expf(-__ldg(&inject[row])));
+    float4* dst = res_hc + static_cast<int64_t>(row) * H4 + col;
+    float4 r = *dst;
+    const float4 b = __ldg(&block_out[static_cast<int64_t>(m) * H4 + col]);
+    r.x += b.x * w;
+    r.y += b.y * w;
+    r.z += b.z * w;
+    r.w += b.w * w;
+    *dst = r;
+}
+
 __global__ void k_ple_gate_value(const float* __restrict__ key, const float* __restrict__ query,
                                  const float* __restrict__ value, float* __restrict__ gated,
                                  int hc, int H) {
@@ -509,6 +526,15 @@ void hc_pre_gated_mean_f32(const float* xn, const float* gate, float* out,
 void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inject,
                         int M, int hc, int H, cudaStream_t stream) {
     if (M <= 0) return;
+    if (hc > 0 && H > 0 && H % 4 == 0 && static_cast<int64_t>(M) * hc <= 65535 &&
+        ((reinterpret_cast<uintptr_t>(res_hc) | reinterpret_cast<uintptr_t>(block_out)) & 15u) == 0) {
+        const int H4 = H / 4;
+        const int threads = H4 <= 64 ? 64 : (H4 <= 128 ? 128 : kGRThreads);
+        const dim3 grid(static_cast<unsigned>((H4 + threads - 1) / threads), static_cast<unsigned>(M * hc));
+        k_hc_post_inject_f4<<<grid, threads, 0, stream>>>(
+            reinterpret_cast<float4*>(res_hc), reinterpret_cast<const float4*>(block_out), inject, hc, H4);
+        return;
+    }
     const int64_t total = static_cast<int64_t>(M) * hc * H;
     k_hc_post_inject<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(res_hc, block_out, inject, M, hc, H);
 }
@@ -548,7 +574,7 @@ void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
     if (rows == 0) return;
     if (rows < 0 || rows > 65535 || streams <= 0 || rank <= 0 || rank % 32 != 0 || !down || !packed)
         throw std::invalid_argument("Invalid HC SiLU pack inputs");
-    constexpr int threads = 128;
+    const int threads = rank == 256 ? 64 : 128;
     const dim3 grid((rank - 1) / (4 * threads) + 1, rows);
     auto* out = static_cast<BlockQ8_1*>(packed);
     const float scale = 1.f / static_cast<float>(streams);

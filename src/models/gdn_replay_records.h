@@ -47,9 +47,19 @@ struct GdnReplay {
     // Read-only forward over `rows` verify columns; writes the gated readout and records.
     void record(CudaContext& ctx, size_t index, const CudaGatedDeltaNetLayer& layer,
                 const CudaGdnState& state, int rows, std::array<const float*, 4> inputs,
-                std::array<int, 4> strides, float* out, float eps) const {
+                std::array<int, 4> strides, float* out, float eps,
+                float* y_raw_scratch = nullptr, BlockQ8_1* out_q8_1 = nullptr) const {
         const auto& c = layer.cfg;
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(c.head_k_dim));
+        auto& arena = ctx.scratch_arena();
+        auto rewind = arena.scoped_rewind();
+        if (!y_raw_scratch && c.head_k_dim == 128 && c.head_v_dim == 128 && rows >= 1 && rows <= 8) {
+            const size_t y_raw_bytes = static_cast<size_t>(rows) * c.num_v_heads * c.head_v_dim * sizeof(float);
+            const size_t start = detail::checked_align_up(arena.used(), size_t{256});
+            if (start <= arena.capacity() && y_raw_bytes <= arena.capacity() - start) {
+                y_raw_scratch = static_cast<float*>(arena.alloc(y_raw_bytes));
+            }
+        }
         cuda_ops::gdn_verify_record_f32(inputs[0], strides[0], inputs[1], strides[1],
             inputs[2], strides[2], inputs[3], strides[3],
             layer.conv_w.ptr<float>(), layer.conv_bias.ptr<float>(), layer.A_log.ptr<float>(),
@@ -57,7 +67,8 @@ struct GdnReplay {
             state.convolution.ptr<float>(), state.recurrence.ptr<float>(), out, view(index),
             rows, c.num_k_heads, c.num_v_heads, c.head_k_dim, c.head_v_dim, eps, q_scale,
             c.tiled_value_heads, c.conv_kernel_size, ctx.stream(),
-            state.recurrence.dtype == DType::BF16, c.sigmoid_output_gate);
+            state.recurrence.dtype == DType::BF16, c.sigmoid_output_gate,
+            y_raw_scratch, out_q8_1);
     }
 
     // Fold the first `columns` recorded columns into the live state. columns == 0 is a
