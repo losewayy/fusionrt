@@ -30,6 +30,14 @@ inline size_t compute_pin_l2_floor_bytes(int ram_reserve_mib,
     return std::max(os_watermark_bytes, reserve);
 }
 
+// Lower RAM floor for pageable anonymous CPU-L2 slabs while still honoring any
+// larger explicit user-configured --ram-reserve-mib.
+inline size_t compute_pageable_l2_floor_bytes(int ram_reserve_mib,
+                                              size_t os_watermark_bytes = elastic_host::pageable_l2_floor_bytes()) noexcept {
+    const size_t reserve = ram_reserve_mib > 0 ? (static_cast<size_t>(ram_reserve_mib) << 20) : 0;
+    return std::max(reserve, os_watermark_bytes);
+}
+
 // The loader has already split the global budget. A pool may shrink its
 // share if host memory has fallen since planning, but cannot expand it.
 inline size_t pin_l2_budget_bytes(size_t available, size_t floor, size_t cap) noexcept {
@@ -247,8 +255,9 @@ public:
 
     // Must be called ONLY at quiescent boundaries (after GPU copy streams and
     // CPU MoE workers are synchronized/idle) so no consumer holds slab pointers.
-    // Releases lowest-priority tail slabs back to the OS until free RAM recovers
-    // above floor_bytes_ (or all slabs are freed).
+    // Releases lowest-priority tail slabs back to the OS whenever free RAM dips
+    // below the active tail tier's floor (anon_floor_bytes_ for pageable tails,
+    // floor_bytes_ for pinned tails).
     size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false);
 
 private:
@@ -268,6 +277,7 @@ private:
     size_t unit_up_ = 0;
     size_t unit_down_ = 0;
     size_t floor_bytes_ = 0;
+    size_t anon_floor_bytes_ = 0;
     int target_slots_ = 0;
     int pinned_slots_cap_ = 0;
 

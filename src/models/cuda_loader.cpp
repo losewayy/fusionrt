@@ -1401,31 +1401,40 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // pools so concurrent buckets cannot double-count avail - floor.
             (void)elastic_host::reclaim_if_pressured(/*force=*/true);
             const size_t avail = query_host_available_memory_bytes();
-            const size_t floor_bytes = compute_pin_l2_floor_bytes(cfg_out.moe.ram_reserve_mib);
-            size_t host_total_budget = (avail > floor_bytes) ? (avail - floor_bytes) : 0;
+            const size_t pinned_floor = compute_pin_l2_floor_bytes(cfg_out.moe.ram_reserve_mib);
+            const size_t anon_floor = std::min(pinned_floor, compute_pageable_l2_floor_bytes(cfg_out.moe.ram_reserve_mib));
+            size_t comfort_budget = (avail > pinned_floor) ? (avail - pinned_floor) : 0;
+            size_t cold_extend_budget = (avail > anon_floor) ? (avail - anon_floor) : 0;
             if (cfg_out.moe.pin_l2_gib > 0) {
-                host_total_budget = std::min(host_total_budget, static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30);
+                const size_t user_cap = static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30;
+                comfort_budget = std::min(comfort_budget, user_cap);
+                cold_extend_budget = std::min(cold_extend_budget, user_cap);
             }
-            size_t pinned_budget = host_total_budget;
+            size_t pinned_budget = comfort_budget;
             // On Windows WDDM, cudaHostAlloc consumes DXGI NON_LOCAL (shared GPU)
             // memory; reserve headroom for host KV archival, checkpoints, and staging
             // so pinning L2 experts cannot exhaust WDDM commit on long-context turns.
             // Anonymous CPU-only L2 slabs do not consume DXGI NON_LOCAL headroom.
+            size_t wddm_nonlocal_cap = pinned_budget;
+            bool has_wddm_nonlocal = false;
+            size_t wddm_budget_mib = 0, wddm_used_mib = 0;
             if (const auto nl = query_wddm_nonlocal_memory(ctx.info().device_id)) {
                 const size_t nl_free = nl->budget > nl->usage ? (nl->budget - nl->usage) : 0;
                 // Reserve ~20% (min 2.5 GiB) of WDDM non-local pinned budget for host KV
                 // archival, checkpoints, NVMe staging, and runtime pinned buffers.
                 const size_t reserve = std::max(size_t{2560} << 20, nl->budget / 5);
-                const size_t wddm_nonlocal_cap = nl_free > reserve ? (nl_free - reserve) : 0;
-                pinned_budget = std::min(host_total_budget, wddm_nonlocal_cap);
-                std::clog << "MoE WDDM non-local pinned budget: budget_mib=" << (nl->budget >> 20)
-                          << " used_mib=" << (nl->usage >> 20)
-                          << " cap_mib=" << (wddm_nonlocal_cap >> 20)
-                          << " host_total_mib=" << (host_total_budget >> 20) << '\n';
+                wddm_nonlocal_cap = nl_free > reserve ? (nl_free - reserve) : 0;
+                pinned_budget = std::min(pinned_budget, wddm_nonlocal_cap);
+                has_wddm_nonlocal = true;
+                wddm_budget_mib = nl->budget >> 20;
+                wddm_used_mib = nl->usage >> 20;
             }
-            std::vector<size_t> demands(built_pools.size(), 0);
-            size_t total_demand = 0;
-            for (size_t bi = 0; bi < built_pools.size(); ++bi) {
+            const size_t n_pools = built_pools.size();
+            std::vector<size_t> cold_demands(n_pools, 0);
+            std::vector<size_t> tail_demands(n_pools, 0);
+            size_t total_cold = 0;
+            size_t total_tail = 0;
+            for (size_t bi = 0; bi < n_pools; ++bi) {
                 const auto& p = built_pools[bi];
                 const size_t unit = p->slot_weight_bytes();
                 if (!p->readonly_cache || p->layers.empty() || p->E <= 0 || unit == 0) continue;
@@ -1435,19 +1444,63 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 const size_t tail = static_cast<size_t>(std::max(0, p->l1_slots -
                     compute_pin_l2_borrow_cover(p->l1_slots, p->E, unit,
                         static_cast<size_t>(p->l1_slots) * unit / 2)));
-                demands[bi] = (cold + tail) * unit;
-                total_demand += demands[bi];
+                cold_demands[bi] = cold * unit;
+                tail_demands[bi] = tail * unit;
+                total_cold += cold_demands[bi];
+                total_tail += tail_demands[bi];
             }
-            for (size_t bi = 0; bi < built_pools.size(); ++bi) {
-                if (demands[bi] == 0) continue;
-                size_t pinned_cap = std::min(demands[bi], pinned_budget);
-                size_t total_cap = std::min(demands[bi], host_total_budget);
-                if (built_pools.size() > 1 && total_demand > 0) {
-                    const double share = static_cast<double>(demands[bi]) / static_cast<double>(total_demand);
-                    pinned_cap = std::min(demands[bi], static_cast<size_t>(static_cast<double>(pinned_budget) * share));
-                    total_cap = std::min(demands[bi], static_cast<size_t>(static_cast<double>(host_total_budget) * share));
+            // Only dip into the lower pageable floor [anon_floor, pinned_floor] to
+            // finish covering true cold experts (reaching 0% cold_mmap); never spend
+            // below pinned_floor on redundant L1 borrow-cover tail backups.
+            const size_t host_total_budget = std::max(comfort_budget, std::min(cold_extend_budget, total_cold));
+            pinned_budget = std::min(pinned_budget, host_total_budget);
+            if (has_wddm_nonlocal) {
+                std::clog << "MoE WDDM non-local pinned budget: budget_mib=" << wddm_budget_mib
+                          << " used_mib=" << wddm_used_mib
+                          << " cap_mib=" << (wddm_nonlocal_cap >> 20)
+                          << " pinned_mib=" << (pinned_budget >> 20)
+                          << " host_total_mib=" << (host_total_budget >> 20) << '\n';
+            }
+            // Prioritize 100% of cold experts across all pools before spending
+            // leftover RAM on L1 borrow-cover tails so differing tail ratios
+            // cannot starve one pool into cold_mmap faults.
+            auto split_cold_then_tail = [&](size_t budget, std::vector<size_t>& out_caps) {
+                if (budget == 0) return;
+                if (total_cold > 0) {
+                    if (budget >= total_cold) {
+                        for (size_t bi = 0; bi < n_pools; ++bi) out_caps[bi] = cold_demands[bi];
+                        budget -= total_cold;
+                    } else {
+                        const double share_scale = static_cast<double>(budget) / static_cast<double>(total_cold);
+                        for (size_t bi = 0; bi < n_pools; ++bi) {
+                            if (cold_demands[bi] == 0) continue;
+                            out_caps[bi] = std::min(cold_demands[bi],
+                                static_cast<size_t>(static_cast<double>(cold_demands[bi]) * share_scale));
+                        }
+                        return;
+                    }
                 }
-                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.ram_reserve_mib, pinned_cap, total_cap);
+                if (budget > 0 && total_tail > 0) {
+                    if (budget >= total_tail) {
+                        for (size_t bi = 0; bi < n_pools; ++bi) out_caps[bi] += tail_demands[bi];
+                    } else {
+                        const double share_scale = static_cast<double>(budget) / static_cast<double>(total_tail);
+                        for (size_t bi = 0; bi < n_pools; ++bi) {
+                            if (tail_demands[bi] == 0) continue;
+                            out_caps[bi] += std::min(tail_demands[bi],
+                                static_cast<size_t>(static_cast<double>(tail_demands[bi]) * share_scale));
+                        }
+                    }
+                }
+            };
+            std::vector<size_t> total_caps(n_pools, 0);
+            std::vector<size_t> pinned_caps(n_pools, 0);
+            split_cold_then_tail(host_total_budget, total_caps);
+            split_cold_then_tail(pinned_budget, pinned_caps);
+            for (size_t bi = 0; bi < n_pools; ++bi) {
+                if (total_caps[bi] == 0 && pinned_caps[bi] == 0) continue;
+                pinned_caps[bi] = std::min(pinned_caps[bi], total_caps[bi]);
+                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.ram_reserve_mib, pinned_caps[bi], total_caps[bi]);
             }
         }
         *out_pools = std::move(built_pools);

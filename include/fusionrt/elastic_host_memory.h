@@ -56,6 +56,15 @@ inline size_t free_watermark_bytes() {
     return std::clamp<size_t>(total / 6, size_t{3} << 30, size_t{6} << 30);
 }
 
+// Lower floor for pageable anonymous CPU-L2 slabs: keep at least 1/12 of total
+// RAM (clamped to [2 GiB, 3 GiB]) free. Unlike non-pageable cudaHostAlloc
+// pinned slabs, these pages remain pageable by the OS and tail-trim first.
+inline size_t pageable_l2_floor_bytes() {
+    const size_t total = query_host_total_memory_bytes();
+    if (total == 0) return size_t{2} << 30;
+    return std::clamp<size_t>(total / 12, size_t{2} << 30, size_t{3} << 30);
+}
+
 inline bool under_pressure(size_t extra_margin_bytes = 0) {
     const size_t avail = query_host_available_memory_bytes();
     if (avail == 0) return false;

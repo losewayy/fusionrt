@@ -1579,10 +1579,20 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     spares.clear();
     require(found_dem_dst, "Demotion spare dem_dst must return to swap_free_slots_ after reclaim");
 
-    // Anonymous tail slab must be trimmed first; pinned slab and swap_spare_slab_ remain intact.
+    // Anonymous tail slab uses the lower pageable floor; pinned slab and swap_spare_slab_ remain intact
+    // until free RAM drops further under the pinned floor.
     const size_t floor = compute_pin_l2_floor_bytes(0);
-    if (floor > 0) {
-        l2.trim_if_pressured(floor - 1, /*force_simulated=*/true);
+    const size_t anon_floor = std::min(floor, compute_pageable_l2_floor_bytes(0));
+    if (anon_floor > 0) {
+        if (anon_floor < floor) {
+            const size_t freed_above_anon = l2.trim_if_pressured(anon_floor + 1, /*force_simulated=*/true);
+            require(freed_above_anon == 0 && l2.ready_slots() == kCandExperts,
+                    "trim_if_pressured must not trim anonymous tail slabs above anon_floor");
+            require(!l2.has(0, anon_e) && l2.slot_of(0, kDemVictimE) == anon_slot,
+                    "Anonymous experts must remain mapped when avail is between anon_floor and floor");
+        }
+
+        l2.trim_if_pressured(anon_floor - 1, /*force_simulated=*/true);
         require(l2.ready_slots() == ElasticPinnedL2::kSlabSlots,
                 "trim_if_pressured must free anonymous tail slab before touching pinned slabs");
         require(!l2.has(0, anon_e) && !l2.has(0, kDemVictimE),

@@ -362,6 +362,289 @@ inline void test_nvfp4_safetensors_loader() {
             const auto d512 = cpu_moe_avx512_mapped_fp8_dot();
             check(d512 != nullptr, "AVX-512 FP8 dot available");
             check_all_fp8_codes("AVX-512 FP8", d512);
+
+            auto rel_l2_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double num = 0.0, den = 0.0;
+                for (size_t idx = 0; idx < a.size(); ++idx) {
+                    const double d = static_cast<double>(a[idx]) - static_cast<double>(b[idx]);
+                    num += d * d;
+                    den += static_cast<double>(b[idx]) * static_cast<double>(b[idx]);
+                }
+                return std::sqrt(num / std::max(den, 1e-30));
+            };
+            auto ref_glu = [](float g, float u, bool geglu, float gs, float us) {
+                g *= gs;
+                u *= us;
+                if (geglu)
+                    return (0.5f * g) * (1.0f + std::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g))) * u;
+                return (g / (1.0f + std::exp(-g))) * u;
+            };
+
+            // Direct AVX-512 NT=5..8 tests for ChannelFp8 (both planar mmap and 132B block-packed),
+            // exercising R=2 paired rows, odd R=1 tail rows, and inner streaming prefetch.
+            {
+                const auto fp8_gu = cpu_moe_avx512_mapped_fp8_gate_up_chunk();
+                const auto fp8_dn = cpu_moe_avx512_mapped_fp8_down_chunk();
+                check(fp8_gu != nullptr && fp8_dn != nullptr, "AVX-512 FP8 chunk kernels available");
+                constexpr int kCols = 1152; // 9 FP8 blocks (1152B > 256B prefetch distance)
+                constexpr int kMaxRows = 9; // test even (8) and odd (7) row slices with offset
+                constexpr int kNBlocks = kCols / 128;
+                constexpr size_t kBlkRowStride = static_cast<size_t>(kNBlocks) * 132u;
+                struct Fp8Mat {
+                    std::vector<uint8_t> planar;
+                    std::vector<float> scales;
+                    std::vector<uint8_t> packed;
+                    std::vector<float> deq;
+                };
+                auto make_fp8_mat = [&](int nrows, uint32_t seed) -> Fp8Mat {
+                    std::vector<uint8_t> planar(static_cast<size_t>(nrows) * kCols);
+                    std::vector<float> scales(static_cast<size_t>(nrows));
+                    std::vector<uint8_t> packed(static_cast<size_t>(nrows) * kBlkRowStride);
+                    std::vector<float> deq(static_cast<size_t>(nrows) * kCols);
+                    for (int r = 0; r < nrows; ++r) {
+                        seed = seed * 1664525u + 1013904223u;
+                        scales[static_cast<size_t>(r)] =
+                            0.05f + 0.25f * static_cast<float>((seed >> 24) & 0x3fu) / 63.0f;
+                        for (int c = 0; c < kCols; ++c) {
+                            seed = seed * 1664525u + 1013904223u;
+                            uint8_t b = static_cast<uint8_t>(seed >> 24);
+                            if ((b & 0x7fu) == 0x7fu) b = 0x38;
+                            planar[static_cast<size_t>(r) * kCols + static_cast<size_t>(c)] = b;
+                            deq[static_cast<size_t>(r) * kCols + static_cast<size_t>(c)] =
+                                codec_detail::fp8_value<DType::F8_E4M3>(b) * scales[static_cast<size_t>(r)];
+                        }
+                        for (int b = 0; b < kNBlocks; ++b) {
+                            uint8_t* dst = packed.data() + static_cast<size_t>(r) * kBlkRowStride +
+                                           static_cast<size_t>(b) * 132u;
+                            std::memcpy(dst, planar.data() + static_cast<size_t>(r) * kCols +
+                                             static_cast<size_t>(b) * 128u, 128u);
+                            std::memcpy(dst + 128u, &scales[static_cast<size_t>(r)], sizeof(float));
+                        }
+                    }
+                    return {std::move(planar), std::move(scales), std::move(packed), std::move(deq)};
+                };
+                auto [g_p, g_s, g_b, g_f] = make_fp8_mat(kMaxRows, 101u);
+                auto [u_p, u_s, u_b, u_f] = make_fp8_mat(kMaxRows, 202u);
+                auto [d_p, d_s, d_b, d_f] = make_fp8_mat(kMaxRows, 303u);
+                std::vector<uint8_t> gu_p(g_p.size() + u_p.size());
+                std::copy(g_p.begin(), g_p.end(), gu_p.begin());
+                std::copy(u_p.begin(), u_p.end(), gu_p.begin() + static_cast<ptrdiff_t>(g_p.size()));
+                std::vector<float> gu_s(g_s.size() + u_s.size());
+                std::copy(g_s.begin(), g_s.end(), gu_s.begin());
+                std::copy(u_s.begin(), u_s.end(), gu_s.begin() + static_cast<ptrdiff_t>(g_s.size()));
+                std::vector<uint8_t> gu_b(g_b.size() + u_b.size());
+                std::copy(g_b.begin(), g_b.end(), gu_b.begin());
+                std::copy(u_b.begin(), u_b.end(), gu_b.begin() + static_cast<ptrdiff_t>(g_b.size()));
+
+                std::array<std::vector<float>, 8> xs;
+                std::array<const float*, 8> x_ptrs{};
+                for (int t = 0; t < 8; ++t) {
+                    xs[static_cast<size_t>(t)].resize(kCols);
+                    for (int c = 0; c < kCols; ++c)
+                        xs[static_cast<size_t>(t)][static_cast<size_t>(c)] =
+                            static_cast<float>(((t * 53 + c * 17) % 251) - 125) / 128.0f;
+                    x_ptrs[static_cast<size_t>(t)] = xs[static_cast<size_t>(t)].data();
+                }
+                constexpr float kGs = 0.875f, kUs = 1.125f;
+                for (bool blk : {false, true}) {
+                    for (bool fused : {false, true}) {
+                        const int up_off = fused ? kMaxRows : 0;
+                        const uint8_t* gp = blk ? (fused ? gu_b.data() : g_b.data()) : (fused ? gu_p.data() : g_p.data());
+                        const float* gs = blk ? nullptr : (fused ? gu_s.data() : g_s.data());
+                        const uint8_t* up = blk ? (fused ? gu_b.data() : u_b.data()) : (fused ? gu_p.data() : u_p.data());
+                        const float* us = blk ? nullptr : (fused ? gu_s.data() : u_s.data());
+                        const uint8_t* dp = blk ? d_b.data() : d_p.data();
+                        const float* ds = blk ? nullptr : d_s.data();
+                        for (int nt : {5, 6, 7, 8}) {
+                            for (int row_end : {7, 8}) {
+                                const bool geglu = (nt % 2 == 0);
+                                std::vector<float> got_gu(static_cast<size_t>(nt) * row_end, 0.0f);
+                                std::vector<float> ref_gu(static_cast<size_t>(nt) * row_end, 0.0f);
+                                std::vector<float> got_dn(static_cast<size_t>(nt) * row_end, 0.0f);
+                                std::vector<float> ref_dn(static_cast<size_t>(nt) * row_end, 0.0f);
+                                std::array<float*, 8> gu_ptrs{}, dn_ptrs{};
+                                for (int t = 0; t < nt; ++t) {
+                                    gu_ptrs[static_cast<size_t>(t)] = got_gu.data() + static_cast<size_t>(t) * row_end;
+                                    dn_ptrs[static_cast<size_t>(t)] = got_dn.data() + static_cast<size_t>(t) * row_end;
+                                }
+                                fp8_gu(gp, gs, up, us, x_ptrs.data(), kCols, nt, 0, row_end, up_off, geglu, kGs, kUs,
+                                       gu_ptrs.data(), blk);
+                                fp8_dn(dp, ds, x_ptrs.data(), kCols, nt, 0, row_end, dn_ptrs.data(), blk);
+                                for (int t = 0; t < nt; ++t) {
+                                    for (int r = 0; r < row_end; ++r) {
+                                        double dg = 0.0, du = 0.0, dd = 0.0;
+                                        for (int c = 0; c < kCols; ++c) {
+                                            const double xv = xs[static_cast<size_t>(t)][static_cast<size_t>(c)];
+                                            dg += g_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                            du += u_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                            dd += d_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                        }
+                                        ref_gu[static_cast<size_t>(t) * row_end + r] =
+                                            ref_glu(static_cast<float>(dg), static_cast<float>(du), geglu, kGs, kUs);
+                                        ref_dn[static_cast<size_t>(t) * row_end + r] = static_cast<float>(dd);
+                                    }
+                                }
+                                check(rel_l2_vec(got_gu, ref_gu) < 1e-5,
+                                      "AVX-512 FP8 gate_up NT=" + std::to_string(nt) +
+                                      " rows=" + std::to_string(row_end) + " blk=" + std::to_string(blk ? 1 : 0));
+                                check(rel_l2_vec(got_dn, ref_dn) < 1e-5,
+                                      "AVX-512 FP8 down NT=" + std::to_string(nt) +
+                                      " rows=" + std::to_string(row_end) + " blk=" + std::to_string(blk ? 1 : 0));
+                            }
+                        }
+                    }
+                }
+            }
+
+#ifdef FUSIONRT_CPU_MOE_AVX512
+            // Direct AVX-512 NT=5..8 tests for NVFP4 (both BlockLayout=true 36B fast perm_dup path
+            // and BlockLayout=false planar mmap path), exercising R=2 paired rows, odd R=1 tail rows,
+            // and inner streaming weight/scale prefetch (nb=18 > 16).
+            {
+                const auto blk_gu = cpu_moe_avx512_block_nvfp4_gate_up_chunk();
+                const auto blk_dn = cpu_moe_avx512_block_nvfp4_down_chunk();
+                const auto map_gu = cpu_moe_avx512_mapped_nvfp4_gate_up_chunk();
+                const auto map_dn = cpu_moe_avx512_mapped_nvfp4_down_chunk();
+                check(blk_gu && blk_dn && map_gu && map_dn, "AVX-512 NVFP4 chunk kernels available");
+                constexpr int kCols = 1152; // 18 NVFP4 64-elem blocks (> 16 for weight & scale prefetch)
+                constexpr int kNb = kCols / 64;
+                constexpr int kMaxRows = 9;
+                constexpr size_t kValStride = static_cast<size_t>(kCols / 2);
+                constexpr size_t kSclStride = static_cast<size_t>(kCols / 16);
+                constexpr size_t kBlkStride = static_cast<size_t>(kNb) * 36u;
+                struct Nvfp4Mat {
+                    std::vector<uint8_t> vals;
+                    std::vector<uint8_t> scls;
+                    std::vector<uint8_t> blks;
+                    std::vector<float> deq;
+                };
+                auto make_nvfp4_mat = [&](int nrows, uint32_t seed) -> Nvfp4Mat {
+                    std::vector<uint8_t> vals(static_cast<size_t>(nrows) * kValStride);
+                    std::vector<uint8_t> scls(static_cast<size_t>(nrows) * kSclStride);
+                    std::vector<uint8_t> blks(static_cast<size_t>(nrows) * kBlkStride);
+                    std::vector<float> deq(static_cast<size_t>(nrows) * kCols);
+                    for (int r = 0; r < nrows; ++r) {
+                        for (size_t i = 0; i < kValStride; ++i) {
+                            seed = seed * 1664525u + 1013904223u;
+                            vals[static_cast<size_t>(r) * kValStride + i] = static_cast<uint8_t>(seed >> 24);
+                        }
+                        for (size_t i = 0; i < kSclStride; ++i) {
+                            seed = seed * 1664525u + 1013904223u;
+                            scls[static_cast<size_t>(r) * kSclStride + i] =
+                                static_cast<uint8_t>(0x24u + ((seed >> 24) % 0x30u));
+                        }
+                        const uint8_t* rv = vals.data() + static_cast<size_t>(r) * kValStride;
+                        const uint8_t* rs = scls.data() + static_cast<size_t>(r) * kSclStride;
+                        for (int b = 0; b < kNb; ++b) {
+                            uint8_t* dst = blks.data() + static_cast<size_t>(r) * kBlkStride +
+                                           static_cast<size_t>(b) * 36u;
+                            for (int g = 0; g < 4; ++g) {
+                                dst[g] = rs[b * 4 + g];
+                                const float sc = e4m3(dst[g]);
+                                for (int i = 0; i < 8; ++i) {
+                                    const unsigned shift = 4u * static_cast<unsigned>(i & 1);
+                                    const uint8_t lo = (rv[b * 32 + g * 8 + i / 2] >> shift) & 15u;
+                                    const uint8_t hi = (rv[b * 32 + g * 8 + 4 + i / 2] >> shift) & 15u;
+                                    dst[4 + g * 8 + i] = static_cast<uint8_t>(lo | (hi << 4));
+                                    deq[static_cast<size_t>(r) * kCols + static_cast<size_t>(b * 64 + g * 16 + i)] =
+                                        e2m1(lo) * sc;
+                                    deq[static_cast<size_t>(r) * kCols + static_cast<size_t>(b * 64 + g * 16 + 8 + i)] =
+                                        e2m1(hi) * sc;
+                                }
+                            }
+                        }
+                    }
+                    return {std::move(vals), std::move(scls), std::move(blks), std::move(deq)};
+                };
+                auto [g_v, g_s, g_b, g_f] = make_nvfp4_mat(kMaxRows, 401u);
+                auto [u_v, u_s, u_b, u_f] = make_nvfp4_mat(kMaxRows, 502u);
+                auto [d_v, d_s, d_b, d_f] = make_nvfp4_mat(kMaxRows, 603u);
+                std::vector<uint8_t> gu_v(g_v.size() + u_v.size());
+                std::copy(g_v.begin(), g_v.end(), gu_v.begin());
+                std::copy(u_v.begin(), u_v.end(), gu_v.begin() + static_cast<ptrdiff_t>(g_v.size()));
+                std::vector<uint8_t> gu_s(g_s.size() + u_s.size());
+                std::copy(g_s.begin(), g_s.end(), gu_s.begin());
+                std::copy(u_s.begin(), u_s.end(), gu_s.begin() + static_cast<ptrdiff_t>(g_s.size()));
+
+                std::array<std::vector<CpuQ8Small>, 8> q8s;
+                std::array<std::vector<float>, 8> x_deq;
+                std::array<const CpuQ8Small*, 8> q8_ptrs{};
+                for (int t = 0; t < 8; ++t) {
+                    std::vector<float> xf(kCols);
+                    for (int c = 0; c < kCols; ++c)
+                        xf[static_cast<size_t>(c)] =
+                            static_cast<float>(((t * 41 + c * 23) % 251) - 125) / 64.0f;
+                    q8s[static_cast<size_t>(t)].resize(kCols / 32);
+                    cpu_moe_quantize_q8_small(xf.data(), q8s[static_cast<size_t>(t)].data(), kCols);
+                    q8_ptrs[static_cast<size_t>(t)] = q8s[static_cast<size_t>(t)].data();
+                    x_deq[static_cast<size_t>(t)].resize(kCols);
+                    for (int c = 0; c < kCols; ++c) {
+                        const auto& blk = q8s[static_cast<size_t>(t)][static_cast<size_t>(c / 32)];
+                        x_deq[static_cast<size_t>(t)][static_cast<size_t>(c)] =
+                            static_cast<float>(blk.values[c % 32]) * blk.scale;
+                    }
+                }
+                constexpr float kGGlob = 0.75f, kUGlob = 1.25f, kDGlob = 0.5f;
+                constexpr float kGs = 0.875f, kUs = 1.125f;
+                for (int nt : {5, 6, 7, 8}) {
+                    for (int row_end : {7, 8}) {
+                        const bool geglu = (nt % 2 == 1);
+                        std::vector<float> got_bgu(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> got_bdn(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> got_mgu_sep(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> got_mgu_fus(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> got_mdn(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> ref_bgu(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> ref_bdn(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> ref_mgu(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::vector<float> ref_mdn(static_cast<size_t>(nt) * row_end, 0.0f);
+                        std::array<float*, 8> p_bgu{}, p_bdn{}, p_ms{}, p_mf{}, p_mdn{};
+                        for (int t = 0; t < nt; ++t) {
+                            const size_t off = static_cast<size_t>(t) * row_end;
+                            p_bgu[static_cast<size_t>(t)] = got_bgu.data() + off;
+                            p_bdn[static_cast<size_t>(t)] = got_bdn.data() + off;
+                            p_ms[static_cast<size_t>(t)] = got_mgu_sep.data() + off;
+                            p_mf[static_cast<size_t>(t)] = got_mgu_fus.data() + off;
+                            p_mdn[static_cast<size_t>(t)] = got_mdn.data() + off;
+                        }
+                        blk_gu(g_b.data(), u_b.data(), q8_ptrs.data(), kCols, nt, 0, row_end, geglu, kGs, kUs, p_bgu.data());
+                        blk_dn(d_b.data(), q8_ptrs.data(), kCols, nt, 0, row_end, p_bdn.data());
+                        map_gu(g_v.data(), g_s.data(), kGGlob, u_v.data(), u_s.data(), kUGlob,
+                               q8_ptrs.data(), kCols, nt, 0, row_end, 0, geglu, kGs, kUs, p_ms.data());
+                        map_gu(gu_v.data(), gu_s.data(), kGGlob, gu_v.data(), gu_s.data(), kUGlob,
+                               q8_ptrs.data(), kCols, nt, 0, row_end, kMaxRows, geglu, kGs, kUs, p_mf.data());
+                        map_dn(d_v.data(), d_s.data(), kDGlob, q8_ptrs.data(), kCols, nt, 0, row_end, p_mdn.data());
+                        for (int t = 0; t < nt; ++t) {
+                            for (int r = 0; r < row_end; ++r) {
+                                double dg = 0.0, du = 0.0, dd = 0.0;
+                                for (int c = 0; c < kCols; ++c) {
+                                    const double xv = x_deq[static_cast<size_t>(t)][static_cast<size_t>(c)];
+                                    dg += g_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                    du += u_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                    dd += d_f[static_cast<size_t>(r) * kCols + c] * xv;
+                                }
+                                const size_t idx = static_cast<size_t>(t) * row_end + r;
+                                ref_bgu[idx] = ref_glu(static_cast<float>(dg), static_cast<float>(du), geglu, kGs, kUs);
+                                ref_bdn[idx] = static_cast<float>(dd);
+                                ref_mgu[idx] = ref_glu(static_cast<float>(dg) * kGGlob,
+                                                       static_cast<float>(du) * kUGlob, geglu, kGs, kUs);
+                                ref_mdn[idx] = static_cast<float>(dd) * kDGlob;
+                            }
+                        }
+                        check(rel_l2_vec(got_bgu, ref_bgu) < 1e-5,
+                              "AVX-512 block NVFP4 gate_up NT=" + std::to_string(nt) + " rows=" + std::to_string(row_end));
+                        check(rel_l2_vec(got_bdn, ref_bdn) < 1e-5,
+                              "AVX-512 block NVFP4 down NT=" + std::to_string(nt) + " rows=" + std::to_string(row_end));
+                        check(rel_l2_vec(got_mgu_sep, ref_mgu) < 1e-5,
+                              "AVX-512 mapped NVFP4 gate_up sep NT=" + std::to_string(nt) + " rows=" + std::to_string(row_end));
+                        check(rel_l2_vec(got_mgu_fus, ref_mgu) < 1e-5,
+                              "AVX-512 mapped NVFP4 gate_up fused NT=" + std::to_string(nt) + " rows=" + std::to_string(row_end));
+                        check(rel_l2_vec(got_mdn, ref_mdn) < 1e-5,
+                              "AVX-512 mapped NVFP4 down NT=" + std::to_string(nt) + " rows=" + std::to_string(row_end));
+                    }
+                }
+            }
+#endif
         }
         if (cpu_has_avx2()) {
             const auto d2 = cpu_moe_avx2_mapped_fp8_dot();

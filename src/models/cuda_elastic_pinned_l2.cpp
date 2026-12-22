@@ -107,11 +107,15 @@ void ElasticPinnedL2::start(int device_id,
     (void)elastic_host::reclaim_if_pressured(/*force=*/true);
     const size_t avail = query_host_available_memory_bytes();
     floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
+    anon_floor_bytes_ = std::min(floor_bytes_, compute_pageable_l2_floor_bytes(ram_reserve_mib));
     const size_t total_cap = total_budget_cap_bytes == 0 ? pinned_budget_cap_bytes : total_budget_cap_bytes;
-    const auto tiers = pin_l2_tier_budgets(avail, floor_bytes_, pinned_budget_cap_bytes, total_cap);
+    const size_t pinned_avail_budget = pin_l2_budget_bytes(avail, floor_bytes_, pinned_budget_cap_bytes);
+    const size_t total_avail_budget = pin_l2_budget_bytes(avail, anon_floor_bytes_, total_cap);
+    const PinL2TierBudgets tiers{std::min(pinned_avail_budget, total_avail_budget), total_avail_budget};
     if (tiers.total_bytes < unit) {
         std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
-                  << " floor_mib=" << (floor_bytes_ >> 20) << ")\n";
+                  << " floor_mib=" << (floor_bytes_ >> 20)
+                  << " anon_floor_mib=" << (anon_floor_bytes_ >> 20) << ")\n";
         return;
     }
 
@@ -205,7 +209,8 @@ void ElasticPinnedL2::start(int device_id,
               << " cpu_l2_mib=" << ((planned_anon_slots * unit) >> 20)
               << " spare_slots=" << spare_count
               << " avail_mib=" << (avail >> 20)
-              << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
+              << " floor_mib=" << (floor_bytes_ >> 20)
+              << " anon_floor_mib=" << (anon_floor_bytes_ >> 20) << '\n';
 
     // Populate slabs asynchronously on a dedicated low-contention background
     // thread so model load / cold TTFT pay zero stall and inference CPU workers
@@ -346,14 +351,27 @@ void ElasticPinnedL2::reclaim_quarantined_spares() noexcept {
 size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated) {
     if (!enabled()) return 0;
     size_t avail = force_simulated ? simulated_avail_bytes : query_host_available_memory_bytes();
-    if (avail == 0 || avail >= floor_bytes_) return 0;
+    if ((!force_simulated && avail == 0) || avail >= floor_bytes_) return 0;
+
+    // Only stop the background worker and trim when free RAM drops below the
+    // current tail slab's floor: pageable anonymous tails use anon_floor_bytes_
+    // so steady-state RAM between anon_floor_bytes_ and floor_bytes_ is retained.
+    auto needs_trim_for_tail = [this, force_simulated](size_t cur_avail) -> bool {
+        if ((!force_simulated && cur_avail == 0) || cur_avail >= floor_bytes_) return false;
+        std::lock_guard lock(mu_);
+        if (slabs_.empty()) return false;
+        const size_t tail_floor = slabs_.back().pinned ? floor_bytes_ : anon_floor_bytes_;
+        return cur_avail < tail_floor;
+    };
+    if (!needs_trim_for_tail(avail)) return 0;
+
     if (!force_simulated) {
         // Reclaim clean read-only mmap working-set pages (e.g. PLE, embeddings,
-        // streamed weights) back to the OS standby list before evicting pinned L2
+        // streamed weights) back to the OS standby list before evicting L2
         // slabs for apparent RAM pressure.
         (void)elastic_host::reclaim_if_pressured(/*force=*/true);
         avail = query_host_available_memory_bytes();
-        if (avail == 0 || avail >= floor_bytes_) return 0;
+        if (!needs_trim_for_tail(avail)) return 0;
     }
 
     // Stop background population before mutating slabs_ so no new slabs are pushed.
@@ -363,7 +381,14 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
     std::lock_guard lock(mu_);
     if (slabs_.empty()) return 0;
     const size_t unit = unit_gate_ + unit_up_ + unit_down_;
-    const size_t deficit = floor_bytes_ - avail;
+    // Trim to the active tail tier's floor so a slight dip below
+    // anon_floor_bytes_ releases pageable tail slabs without immediately
+    // cascading through DMA-pinned slabs up to the higher floor_bytes_.
+    // If pressure persists once all anonymous slabs are gone, the next call
+    // sees a pinned tail and trims pinned slabs up to floor_bytes_.
+    const size_t active_floor = slabs_.back().pinned ? floor_bytes_ : anon_floor_bytes_;
+    if (avail >= active_floor) return 0;
+    const size_t deficit = active_floor - avail;
     size_t freed_bytes = 0;
     int freed_slabs = 0;
     while (!slabs_.empty() && freed_bytes < deficit) {
@@ -414,7 +439,9 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
                   << " freed_mib=" << (freed_bytes >> 20)
                   << " remaining_slots=" << ready_slots_.load(std::memory_order_relaxed)
                   << " avail_mib=" << (avail >> 20)
-                  << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
+                  << " active_floor_mib=" << (active_floor >> 20)
+                  << " floor_mib=" << (floor_bytes_ >> 20)
+                  << " anon_floor_mib=" << (anon_floor_bytes_ >> 20) << '\n';
     }
     return freed_bytes;
 }
@@ -696,8 +723,10 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
             static_cast<size_t>(cap), unit_gate_, unit_up_, unit_down_);
         if (!slab_layout.valid) break;
         const size_t slab_bytes = slab_layout.total_bytes;
+        bool use_pinned = want_pinned;
+        size_t slab_floor = use_pinned ? floor_bytes_ : anon_floor_bytes_;
         size_t avail = query_host_available_memory_bytes();
-        if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
+        if (avail > 0 && (avail <= slab_floor || avail - slab_floor < slab_bytes)) {
             if (trickle) {
                 // Never force a working-set trim while foreground inference is active;
                 // wait briefly for idle headroom or request completion.
@@ -708,17 +737,23 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
             // masquerade as private desktop RAM pressure.
             (void)elastic_host::reclaim_if_pressured(/*force=*/true);
             avail = query_host_available_memory_bytes();
-            if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
-                // Genuine desktop RAM headroom limit: pause growth cleanly.
-                break;
+            if (avail > 0 && (avail <= slab_floor || avail - slab_floor < slab_bytes)) {
+                if (use_pinned && avail > anon_floor_bytes_ && avail - anon_floor_bytes_ >= slab_bytes) {
+                    pinned_exhausted = true;
+                    use_pinned = false;
+                    slab_floor = anon_floor_bytes_;
+                } else {
+                    // Genuine desktop RAM headroom limit: pause growth cleanly.
+                    break;
+                }
             }
         }
 
         Slab slab;
         slab.slot_begin = static_cast<int>(cursor);
         slab.count = cap;
-        slab.pinned = want_pinned;
-        if (want_pinned) {
+        slab.pinned = use_pinned;
+        if (use_pinned) {
             if (!fill_slab_single_alloc(slab, slab_layout, unit_gate_, unit_up_, unit_down_,
                                         &alloc_pinned)) {
                 pinned_exhausted = true;
@@ -726,6 +761,9 @@ void ElasticPinnedL2::populate_loop(std::stop_token stop,
             }
         }
         if (!slab.pinned) {
+            if (avail > 0 && (avail <= anon_floor_bytes_ || avail - anon_floor_bytes_ < slab_bytes)) {
+                break;
+            }
             if (!fill_slab_single_alloc(slab, slab_layout, unit_gate_, unit_up_, unit_down_,
                                         &alloc_pageable)) {
                 break;

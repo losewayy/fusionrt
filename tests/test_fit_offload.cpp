@@ -637,6 +637,13 @@ void unified_cost_planner_tests() {
                 "Pinned L2 floor must track OS comfort watermark when ram_reserve_mib is 0");
         require(compute_pin_l2_floor_bytes(8192, 4 * gib) == 8 * gib,
                 "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
+        require(compute_pageable_l2_floor_bytes(0) <= compute_pin_l2_floor_bytes(0),
+                "Pageable CPU-L2 floor must never exceed pinned L2 floor");
+        require(compute_pageable_l2_floor_bytes(0, 2 * gib) == 2 * gib &&
+                compute_pageable_l2_floor_bytes(-1, 2 * gib) == 2 * gib &&
+                compute_pageable_l2_floor_bytes(1024, 2 * gib) == 2 * gib &&
+                compute_pageable_l2_floor_bytes(4096, 2 * gib) == 4 * gib,
+                "Pageable CPU-L2 floor must respect OS floor and larger explicit --ram-reserve-mib");
         require(pin_l2_budget_bytes(8 * gib, 4 * gib, 0) == 0 &&
                 pin_l2_budget_bytes(8 * gib, 4 * gib, gib) == gib &&
                 pin_l2_budget_bytes(5 * gib, 4 * gib, 2 * gib) == gib &&
