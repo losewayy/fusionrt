@@ -52,6 +52,23 @@ static void test_dflash2_candidate_conditioning() {
 }
 
 static void test_adaptive_draft() {
+    {
+        VerificationGraphAdmission graph;
+        int probes = 0;
+        bool available = false;
+        const auto recovered = [&] { ++probes; return available; };
+        if (!graph.prepare(0, recovered) || graph.prepare(1, recovered) || probes)
+            throw std::runtime_error("Healthy verification graphs must not poll memory");
+        graph.denied(1);
+        if (!graph.prepare(1, recovered) || probes)
+            throw std::runtime_error("Verification graph lost its immediate elastic retry");
+        graph.denied(1);
+        if (graph.prepare(1, recovered) || graph.prepare(2, recovered) || probes != 1)
+            throw std::runtime_error("Persistent pressure must not repeat graph capture");
+        available = true;
+        if (graph.prepare(2, recovered) || !graph.prepare(3, recovered) || probes != 2)
+            throw std::runtime_error("Deferred verification graph did not recover on a new KV page");
+    }
     std::array<DraftToken, 7> path{};
     AdaptiveDraft auto_window(std::nullopt, true, 7);
     for (int n = 0; n <= 7; ++n) {

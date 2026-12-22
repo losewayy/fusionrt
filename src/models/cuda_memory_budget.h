@@ -38,6 +38,30 @@ struct CudaGraphHeadroomError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Per request and verification width. A failed capture can still be in use
+// until the current traversal commits. Only prepare on a later traversal.
+struct VerificationGraphAdmission {
+    bool prepared = false;
+    int retry_page = 0;
+
+    void denied(int page) {
+        if (!retry_page) {
+            prepared = false;  // one immediate chance to yield elastic memory
+            retry_page = page + 1;
+        }
+    }
+
+    bool prepare(int page, auto&& recovered) {
+        if (prepared) {
+            if (!retry_page || page < retry_page) return false;
+            retry_page = page + 1;
+            if (!recovered()) return false;
+        }
+        prepared = true;
+        return true;
+    }
+};
+
 struct CudaMemoryBudget {
     size_t free = 0, total = 0;
     std::optional<fit_offload::WddmMemory> wddm;

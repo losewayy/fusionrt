@@ -3,6 +3,7 @@
 #include "cuda_dflash2.h"
 #include "cuda_draft_commit.h"
 #include "cuda_executor.h"
+#include "cuda_memory_budget.h"
 #include "cuda_presence_mask.h"
 #include "cuda_prefill_progress.h"
 #include "cuda_moe_pool.h"
@@ -610,8 +611,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool started_adaptive = window.enabled();
         const char* pin_df2_env = std::getenv("FUSIONRT_DFLASH2_PIN_GRAPH");
         const bool pin_df2_graph = pin_df2_env && pin_df2_env[0] == '1' && pin_df2_env[1] == '\0';
-        bool prepared_width[9]{};
-        bool retried_width[9]{};
+        VerificationGraphAdmission admission[9]{};
         // The executor's batch limit bounds memory; measured costs price offload.
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
         bool pending_on_device = greedy, reset_decode_position = true;
@@ -973,9 +973,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                         (provider ? ((AdaptiveDraft::bucket(width) && (window.enabled() || width == 8)) ||
                                                      (pin_df2_graph && width >= 2 && width <= 8))
                                                   : (width >= 2 && width <= 8));
-            if (layered_verify && !prepared_width[width]) {
+            const int page = start / kKvPageTokens;
+            // KV growth changes the memory budget. After a refusal, probe at
+            // most once per new page and only while this width is still denied.
+            // Actual capture still checks the full margin including pending KV.
+            if (layered_verify && admission[width].prepare(page, [&] {
+                    return layered_verification_deferred(*sessions_, width) &&
+                           sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram);
+                })) {
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
-                prepared_width[width] = true;
             }
             const int json_needed = options.sampling.temperature <= 0.0f ? 1 : std::min(cfg_.vocab_size, options.sampling.top_k);
             const int verify_k = gpu_topk ? (stochastic ? std::min(cfg_.vocab_size, options.sampling.top_k) : 1)
@@ -1015,12 +1021,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // widths unusable, nor does it make longer guesses cheaper.
             if (!verify_used_graph && !eager_positions && AdaptiveDraft::bucket(width)) {
                 if (layered_verify && layered_verification_deferred(*sessions_, width)) {
-                    // Recheck once on a new traversal. No cache destruction or
-                    // backing changes while the current window is committing.
-                    if (!retried_width[width]) {
-                        retried_width[width] = true;
-                        prepared_width[width] = false;
-                    }
+                    admission[width].denied(page);
                 } else if (window.enabled()) {
                     window.fallback();
                 }
