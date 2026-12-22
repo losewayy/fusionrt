@@ -285,6 +285,15 @@ if(FUSIONRT_ENABLE_CUDA AND FUSIONRT_BUILD_ATTENTION_BENCH)
 endif()
 
 if(FUSIONRT_BUILD_OPS_ONLY)
+    # Consumers linking the static archive outside CMake also need its CUDA dependencies.
+    get_target_property(ops_libraries fusionrt_ops LINK_LIBRARIES)
+    set(ops_cuda_files "")
+    foreach(dep IN LISTS ops_libraries)
+        if(dep MATCHES "^CUDA::")
+            string(APPEND ops_cuda_files "$<TARGET_FILE:${dep}>\n")
+        endif()
+    endforeach()
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fusionrt_ops_cuda.txt" CONTENT "${ops_cuda_files}")
     return()
 endif()
 
