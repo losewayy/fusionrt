@@ -118,11 +118,17 @@ struct CudaMemoryBudget {
         // Make space once per increase, never once per token or per turn.
         // Once covered, keep the persisting demoted footprint as a headroom
         // reserve rather than blocking regrowth forever after large KV frees.
-        ExpertRoom account_demotion(size_t demoted, size_t& covered) const {
+        ExpertRoom account_demotion(size_t demoted, size_t& covered, size_t returned_backing = 0) const {
             if (!demoted) {
                 covered = 0;
                 return *this;
             }
+            // A prefix transition can return entire KV/QSA slabs before the first
+            // WDDM sample. Don't demand the same release again from experts.
+            // Require both a physical release and independent live headroom;
+            // the full displaced footprint still stays reserved below.
+            if (!yield_bytes && grow_bytes > demoted && returned_backing >= demoted)
+                covered = std::max(covered, demoted);
             const size_t extra = demoted - std::min(demoted, covered);
             covered = std::max(covered, demoted);
             const size_t yield = std::max(yield_bytes, extra);

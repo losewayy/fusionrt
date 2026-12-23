@@ -181,7 +181,8 @@ public:
     size_t elastic_kv_lookahead_pages() const;
     int elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>,
-                                   bool graph = false, bool defer_uploads_for_prefill = false);
+                                   bool graph = false, bool defer_uploads_for_prefill = false,
+                                   size_t returned_qsa = 0);
     void materialize_deferred_regrow(CudaContext&);
     void discard_deferred_regrow(CudaContext&);
     void trim_active_qsa_backing(CudaContext&, int keep_tokens = 0);
@@ -412,7 +413,7 @@ private:
     uint64_t expert_residency_gen_ = 0;
     void balance_elastic_experts(CudaContext&, std::span<CudaMoePool* const>, size_t pending,
                                  bool graph, std::optional<size_t> regrow_commitment,
-                                 bool defer_uploads = false);
+                                 bool defer_uploads = false, size_t returned_backing = 0);
     void bind_emergency_regrow_callbacks();
     size_t regrow_margin_ = 0;
     size_t covered_demotion_ = 0;

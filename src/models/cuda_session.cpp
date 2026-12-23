@@ -1798,7 +1798,8 @@ void CudaSessionManager::trim_active_qsa_backing(CudaContext& ctx, int keep_toke
 // Prefill can reclaim only the planned band. At a decode boundary even a
 // short, eager request can return further host-backed frames to WDDM.
 void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-        size_t pending, bool graph, std::optional<size_t> regrow_commitment, bool defer_uploads) {
+        size_t pending, bool graph, std::optional<size_t> regrow_commitment, bool defer_uploads,
+        size_t returned_backing) {
     if (pools.empty()) return;
     const auto memory = sample_cuda_memory(ctx);
     const bool live = memory.uses_wddm && ctx.device_profile().elastic_vram;
@@ -1810,7 +1811,7 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
     if (live) {
         displaced_sample = cuda_local_demotion(ctx);
         if (displaced_sample) {
-            room = room.account_demotion(*displaced_sample, round_covered);
+            room = room.account_demotion(*displaced_sample, round_covered, returned_backing);
             if (previous != round_covered)
                 std::clog << "MoE WDDM local demotion: bytes=" << *displaced_sample
                           << " yield_request_bytes=" << room.yield_bytes << '\n';
@@ -1977,11 +1978,12 @@ size_t CudaSessionManager::extra_qsa_bytes(int active_cells) const {
 
 void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgeted_tokens,
                                                    std::span<CudaSparseMoELayer> moe_layers, bool graph,
-                                                   bool defer_uploads_for_prefill) {
+                                                   bool defer_uploads_for_prefill, size_t returned_qsa) {
     active().decode_window = {};
     if (elasticity_.admission_paused()) return;
     bind_emergency_regrow_callbacks();
-    if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
+    const size_t prior_kv = cuda_kv_pool_.reserved_bytes();
+    if (cuda_kv_pool_.bytes() < prior_kv) {
         ctx.synchronize();
         std::vector<CudaKvPool::Table*> owners;
         for (const auto& slot : cuda_slots_) if (slot) owners.push_back(&slot->pages);
@@ -2025,7 +2027,9 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             const auto pending_qsa = target_qsa > base_qsa ? (target_qsa - base_qsa) : 0;
             const auto elastic_required = kv + target_qsa;
             const auto pending = (kv - cuda_kv_pool_.reserved_bytes()) + pending_qsa;
-            balance_elastic_experts(ctx, elastic_pools, pending, graph, elastic_required, defer_uploads_for_prefill);
+            const auto returned = fit_offload::add(returned_qsa, prior_kv - std::min(prior_kv, cuda_kv_pool_.reserved_bytes()));
+            balance_elastic_experts(ctx, elastic_pools, pending, graph, elastic_required, defer_uploads_for_prefill,
+                                    returned - std::min(returned, pending));
         }
     }
     if (expert_slabs_.empty()) return;
@@ -2814,7 +2818,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             const bool defer_uploads = fresh_tokens >= 16;
             promote_cuda_expert_slabs(
                 ctx, target_budget_tokens,
-                weights_.borrowable_experts(), /*graph=*/true, defer_uploads);
+                weights_.borrowable_experts(), /*graph=*/true, defer_uploads, freed_qsa);
         }
     }
     if (same_slot_live_pooled_valid) {

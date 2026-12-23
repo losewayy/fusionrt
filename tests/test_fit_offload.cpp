@@ -1274,6 +1274,20 @@ void pin_l2_host_budget_and_eviction_recovery() {
         const auto recovered = freed.account_demotion(demoted, covered);
         require(recovered.yield_bytes == 0 && recovered.grow_bytes == 6 * GiB - demoted,
                 "Covered demotion must allow regrowth above demoted reserve once KV/QSA frees");
+        covered = 0;
+        const auto transition = freed.account_demotion(demoted, covered, 4 * GiB);
+        require(transition.yield_bytes == 0 && transition.grow_bytes == recovered.grow_bytes && covered == demoted,
+                "Freshly released backing must pay displacement on the first short turn, keeping the reserve");
+        covered = 0;
+        require(freed.account_demotion(demoted, covered, demoted - 1).yield_bytes == demoted,
+                "Insufficient release must not hide fresh displacement");
+        covered = 0;
+        require(tight.account_demotion(demoted, covered, 4 * GiB).yield_bytes == demoted,
+                "A release without real headroom must not authorize regrowth");
+        covered = 0;
+        const fusionrt::CudaMemoryBudget::ExpertRoom debt{GiB, 0};
+        require(debt.account_demotion(demoted, covered, 4 * GiB).yield_bytes >= GiB,
+                "Freeing KV must not mask current budget debt");
     }
 }
 
