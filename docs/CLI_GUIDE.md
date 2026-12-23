@@ -16,7 +16,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 |---|---|---|
 | **硬件画像（`--profile`）** | 先查 `FUSIONRT_DEVICE_PROFILE`，未设置时依次查当前目录、可执行文件目录、`~/.fusionrt/`。每个目录优先选对应后端的 `device_profile.cuda.json` 或 `device_profile.vulkan.json`，缺少时再找 `device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
-| **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
+| **弹性显存（`--elastic-vram`）** | 默认开启。CUDA 下热专家可借用空闲显存；KV 和稀疏注意力索引增长时按实际映射页归还。WDDM 下普通解码和投机验证都检查显存压力 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
 | **弹性主机二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；双层弹性主机 L2（不可分页 DMA 锁页 slab + 仅用于补齐真实冷专家的可分页 CPU-L2 层）按实时可用内存分配并走 Direct I/O，配合 L1↔L2 换出回收；两层均受 `--ram-reserve-mib` 下限约束，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
@@ -78,7 +78,9 @@ Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler
 |---|---|
 | 能否同时推进多个请求 | `scheduler_slots` 是调度槽数，大于 1 时 `continuous_batching` 为真。CUDA 开启投机解码、块扩散或 MoE 路由追踪时，服务串行调度。 |
 | 哪些请求一起解码了 | `fused_decode_enabled` 表示已加载模型支持融合且服务已启用该路径。懒加载前为假。查看响应的 `fusionrt_diagnostics.fused_decode_steps` 或 `/v1/telemetry` 已完成请求的同名字段，大于 0 表示该请求参与过融合。只有一个请求就绪、带图输入或模型含 GDN 层时，都可能为 0。 |
-| 重试时复用了多少 | 对照每次的 `cached_tokens` 和 `prefilled_tokens`。CUDA 在同级缓存槽都已有历史时，优先复用覆盖当前提示的空闲槽，避免重试挤掉其他会话。非 MTP 路径若能从检查点恢复完整提示的末尾 logits，会优先采用该结果，跳过从较短前缀开始的重算。普通注意力模型每槽仅为最近的提示保留一行 logits，存储不足时仍可重算最后一个词元。 |
+| 重试时复用了多少 | 对照每次的 `cached_tokens`、`prefilled_tokens` 和 `first_token_ms`。CUDA 在能恢复的前缀中比较节省的预填时间与从主机或磁盘回读的代价。非 MTP 路径优先复用能直接返回完整提示末尾 logits 的检查点。普通注意力模型每槽仅为最近的提示保留一行 logits，缺失时可重算最后一个词元。 |
+
+例如，重复发送同一条提示时，若 `cached_tokens == prompt_tokens` 且 `prefilled_tokens == 0`，说明无需重新预填。恢复状态仍可能花费时间，已完成请求此时会省略 `prefill_tok_s`。只追加少量词元时，固定开销对预填速率影响很大；比较续聊体验时请在相同历史和相同追加内容下看首词耗时。
 
 CUDA 多槽共用一个 KV 池。`--max-seq` 限制每条会话的长度，`--kv-vram-mb` 限制整个池的显存用量。预算自动且权重全部驻留时，引擎可用放置权重后剩余的显存增加池容量，最多为每槽容纳一条完整上下文。启动日志的 `pool_budget_bytes` 是上限，实际按需分配。用 `/health` 的 `kv_vram_budget_bytes` 和 `kv_reserved_bytes` 分别查看当前池的预算与已分配量。预算为零表示没有单独设限或模型尚未加载。
 
@@ -220,7 +222,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 |---|---|---|---|
 | `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在） |
 | `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
-| `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收。若系统报告本进程有本地显存被降级，可回收的 MoE 专家池会在请求边界按新增降级量让出空间，降级清零前暂停扩容。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
+| `--elastic-vram` / `--no-elastic-vram` | 开启 | CUDA 按实际映射页在多个专家池间分配可借显存。WDDM 下在请求边界、首次解码、跨入新 KV 页及图捕获前检查余量。出现本地显存降级时，优先归还有主机副本的专家占用，避免立即借回刚释放的空间。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
 | `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
 | `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用。`serve` 未显式传 `--host-kv-mb` 时按空闲内存自适应：扣除 CPU 常驻权重与安全余量 `max(4 GiB, 15% 总内存)` 后，取剩余的一半（上限 12 GiB）作主机缓存，按 75%/25% 分给 KV 溢出与递归状态检查点；锁页内存不超过可用内存的 25%，超出部分回落为可分页内存。显式 `--host-kv-mb` 优先级最高，完全绕过自适应 |
