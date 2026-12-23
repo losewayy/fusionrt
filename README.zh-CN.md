@@ -56,6 +56,8 @@ CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本
 
 启动 `serve --slots 4` 后，查看 `GET /health` 的 `scheduler_slots` 确认实际并发上限。CUDA 请求按需从共享 KV 池取页。空间不足时，后来的请求可能暂停，让较早的请求先完成。请求日志中的 `fused_decode_steps` 大于零表示该请求参与过融合解码。Vulkan 的额外槽位用于缓存前缀。详见[多槽调度与前缀复用](docs/CLI_GUIDE.md#多槽调度与前缀复用)。
 
+Agent 连续截图时，请把新截图追加在后面，保留历史图片的位置。替换旧图会使从该图起的缓存失效。CUDA 可单独处理图片后的长文本，多槽服务还可在预填分段之间推进其他请求。
+
 使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
 
 查看响应或流中带 `finish_reason` 的事件里的 `fusionrt_diagnostics`。只有 `spec_proposed` 大于 0 才能确认草稿实际提出了候选。使用 `--draft-model` 时，查看 `draft_cached_tokens` 和 `draft_prefilled_tokens` 可区分草稿复用量与重算量。Vulkan 主模型即使命中前缀，独立草稿仍可能重算整个提示。耗时与 DFlash 2 窗口字段见[请求级前缀复用](docs/CLI_GUIDE.md#请求级前缀复用)。

@@ -309,7 +309,7 @@ void KvDiskCache::scan() {
         if (!read_exact(f, header) || !decode(header, h) || expected_size(h) != size) continue;
         std::vector<uint8_t> ids(size_t{h.tokens} * sizeof(int32_t));
         if (!read_exact(f, ids)) continue;
-        Entry entry{it->path(), h.key, {}, h.page_bytes, h.pages, h.mtp_valid, h.checkpoints, size};
+        Entry entry{it->path(), h.key, {}, h.page_bytes, h.pages, h.mtp_valid, h.checkpoints, size, {}};
         entry.tokens.reserve(h.tokens);
         std::span<const uint8_t> encoded(ids);
         while (!encoded.empty()) entry.tokens.push_back(std::bit_cast<int32_t>(take<uint32_t>(encoded)));

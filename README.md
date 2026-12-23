@@ -58,6 +58,8 @@ After a disconnect during generation, resend the full prompt. CUDA and Vulkan ca
 
 With `serve --slots 4`, check `scheduler_slots` in `GET /health` for the actual concurrency limit. CUDA requests draw pages from one KV pool as they grow. Under pressure, a later request can pause while an earlier one finishes. A positive `fused_decode_steps` in a request log confirms that the request shared decode work with another request. Vulkan schedules one request at a time. Its cache slots share one pool of 128-token pages sized for a single context. If alternating sessions keep missing, check `kv_pages` against the combined histories. See [batching and prefix reuse](docs/CLI_GUIDE.md#多槽调度与前缀复用).
 
+For an agent that takes successive screenshots, keep earlier images in their original positions. Replacing an image invalidates the prefix from that image onward. CUDA can process a long text continuation separately and let another request advance between prefill chunks.
+
 For `/v1/completions`, read `usage.prompt_tokens_details.cached_tokens` to see how many input tokens were reused. Streaming clients can send `"stream_options":{"include_usage":true}` and read the final usage event with empty `choices` before `[DONE]`.
 
 Check `fusionrt_diagnostics` on the response or the stream event carrying `finish_reason`. A positive `spec_proposed` confirms the draft actually proposed tokens. With `--draft-model`, compare `draft_cached_tokens` and `draft_prefilled_tokens` to see how much prompt work the draft repeated. Vulkan can reuse the target prefix while the external draft still processes the entire prompt. See [request diagnostics](docs/CLI_GUIDE.md#请求级前缀复用) for the timing and DFlash 2 fields.
