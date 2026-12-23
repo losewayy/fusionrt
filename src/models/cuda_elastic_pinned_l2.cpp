@@ -573,19 +573,21 @@ int ElasticPinnedL2::take_free_range_locked(int& max_slots) noexcept {
     return begin;
 }
 
-bool ElasticPinnedL2::trim_due(size_t available, bool simulated) const {
+bool ElasticPinnedL2::trim_due(size_t available, bool simulated, bool during_decode) const {
     if ((!simulated && !available) || available >= floor_bytes_) return false;
     std::lock_guard lock(mu_);
     if (slabs_.empty() && (!swap_spare_slab_.count || spare_busy_locked())) return false;
     const size_t idx = victim_slab_index_locked(available >= anon_floor_bytes_);
     const auto& victim = idx < slabs_.size() ? slabs_[idx] : swap_spare_slab_;
     if (!victim.pinned() && available >= anon_floor_bytes_) return false;
+    const auto pressure = pressure_locked(available, simulated);
+    if (during_decode && pressure.can_defer_during_decode(victim.allocation_bytes)) return false;
     // Revoke a reversible registration before considering eviction.
     if (victim.registered() && available >= anon_floor_bytes_) {
         const auto begin = slot_to_gid_.begin() + victim.slot_begin;
         if (std::all_of(begin, begin + victim.count, [](int gid) { return gid >= 0; })) return true;
     }
-    return pressure_locked(available, simulated).release(victim.allocation_bytes);
+    return pressure.release(victim.allocation_bytes);
 }
 
 void ElasticPinnedL2::maybe_clear_eviction_guard_locked(size_t available) const {
@@ -612,12 +614,12 @@ void ElasticPinnedL2::maybe_clear_eviction_guard(size_t available) const {
     maybe_clear_eviction_guard_locked(available);
 }
 
-bool ElasticPinnedL2::maintenance_due() const {
+bool ElasticPinnedL2::maintenance_due(bool during_decode) const {
     if (!enabled()) return false;
     const size_t available = budget_->available();
     if (!available) return false;
     maybe_clear_eviction_guard(available);
-    return trim_due(available, false) || refill_bytes(available);
+    return trim_due(available, false, during_decode) || refill_bytes(available);
 }
 
 bool ElasticPinnedL2::refill(std::vector<PinL2Candidate> candidates) {

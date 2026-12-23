@@ -2031,7 +2031,7 @@ void CudaMoePool::maintain_pinned_l2(cudaStream_t stream, bool after_prefill) {
     if (!pinned_l2.enabled() || prefill_active || async_step_in_flight || async_active_) return;
     if (!after_prefill && !pin_l2_check_due(l2_last_check_, decode_ticks, arena.config().adapt_every)) return;
     l2_last_check_ = decode_ticks;
-    if (!pinned_l2.maintenance_due()) {
+    if (!pinned_l2.maintenance_due(/*during_decode=*/!after_prefill)) {
         if (!swap_in_flight) pinned_l2.try_repin();
         return;
     }

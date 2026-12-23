@@ -750,6 +750,11 @@ void unified_cost_planner_tests() {
             require(!pin_l2_pressure(2716, 5327, 2663, 0, pinned, true).deficit(),
                     "Pin admission must not act as an eviction threshold on a healthy OS");
             const auto shortage = pin_l2_pressure(2003, 5327, 2663, 0, pinned, true);
+            require(shortage.release(385) && shortage.can_defer_during_decode(385) &&
+                    !shortage.can_defer_during_decode(2004) &&
+                    !pin_l2_pressure(2003, 5327, 2663, 2100, pinned, true).can_defer_during_decode(385) &&
+                    !pin_l2_pressure(2003, 5327, 2663, 0, pinned, false).can_defer_during_decode(385),
+                    "Defer soft trim only during decode with one slab of room, no alert and no reserve debt");
             require(shortage.deficit() == 660 && shortage.release(280, 280) && !shortage.release(280, 560) &&
                     !pin_l2_pressure(2662, 5327, 2663, 0, pinned, true).release(385) &&
                     pin_l2_pressure(2662, 5327, 2663, 2663, pinned, true).release(385) &&

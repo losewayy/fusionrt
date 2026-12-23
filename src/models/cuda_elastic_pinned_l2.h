@@ -104,6 +104,12 @@ struct PinL2Pressure {
     bool soft;
 
     size_t deficit() const noexcept { return floor - std::min(floor, available); }
+    // A soft watermark can include clean mapped pages used by this decode.
+    // Revisit those pages at the next prefill boundary, unless even one
+    // eviction unit no longer fits or the OS / user reserve requires relief.
+    bool can_defer_during_decode(size_t slab_bytes) const noexcept {
+        return soft && slab_bytes && available >= slab_bytes;
+    }
     bool release(size_t bytes, size_t freed = 0) const noexcept {
         const size_t need = deficit();
         return need > freed && (!soft || available < bytes || bytes <= need - freed);
@@ -543,7 +549,7 @@ public:
                              TrimOutcome* outcome = nullptr);
     // Probe before synchronizing. Mutate only at the same quiescent boundaries
     // as trimming, using a fresh snapshot of L1 placement (including swaps).
-    bool maintenance_due() const;
+    bool maintenance_due(bool during_decode = false) const;
     // In-place upgrades leave addresses and map entries stable. They never
     // need an upload fence; each slab is published only after registration.
     bool try_repin();
@@ -577,7 +583,7 @@ private:
     size_t allocate_spares(size_t slots, size_t pins, size_t missing_cold);
     bool spare_busy_locked() const;
     PinL2Pressure pressure_locked(size_t available, bool simulated) const;
-    bool trim_due(size_t available, bool simulated) const;
+    bool trim_due(size_t available, bool simulated, bool during_decode = false) const;
     void maybe_clear_eviction_guard(size_t available) const;
     void maybe_clear_eviction_guard_locked(size_t available) const;
 
