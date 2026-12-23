@@ -286,7 +286,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     if (started) {
         if (keep_state) sessions_.discard_slot_tokens();
         else cached = sessions_.begin_slot(ctx, tokens, reuse, cache_output ? &output : nullptr, greedy);
-        sessions_.start_turn(ctx, weights_, start_pos == 0 && !cached, !keep_state && !cached);
+        sessions_.start_turn(ctx, weights_, !keep_state && !cached);
         // NextN catch-up restarts at token zero even when the trunk resumes.
         if (cached && native_mtp) sessions_.reset_gdn_from(ctx, trunk_gdn_count());
     }
@@ -368,7 +368,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const auto begin = Clock::now();
         const auto prompt = std::span(tokens).first(prompt_len);
         draft->sessions_.begin_slot(*draft_ctx, prompt, false);
-        draft->sessions_.start_turn(*draft_ctx, draft->weights_, true, true);
+        draft->sessions_.start_turn(*draft_ctx, draft->weights_, true);
         int prefilled_draft = 0;
         GenerationOptions draft_options;
         draft_options.cancel = options.cancel;

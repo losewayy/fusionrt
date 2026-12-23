@@ -26,15 +26,13 @@ VulkanCacheInfo VulkanSessionManager::cache_info() const {
         if (kv.latent.vk_buffer) {
             info.dtype = kv.latent.dtype;
             memory.kv_bytes += kv.latent.nbytes();
-            memory.kv_reserved_bytes += kv.latent.nbytes();
         } else {
             info.dtype = kv.dtype;
             memory.kv_bytes += kv.key.nbytes() + kv.value.nbytes();
-            // Elastic compression changes the views but keeps the original allocation.
-            memory.kv_reserved_bytes += kv.key.shape[0] * kv.key.shape[1] *
-                                        kv_row_nbytes(initial_dtype_, kv.key.shape[2]);
         }
     }
+    // Vulkan owns a fixed KV pool in the weight arena for the lifetime of this model.
+    memory.kv_reserved_bytes = memory.kv_bytes;
     for (const auto& state : gdn_states_)
         memory.ssm_bytes += state.conv.nbytes() + state.ssm.nbytes() +
                             state.conv_snapshot.nbytes() + state.ssm_snapshot.nbytes();
@@ -264,7 +262,6 @@ void VulkanSessionManager::allocate_dense(VkContext& ctx, const DenseGQAConfig& 
         dense_kv_.push_back(std::move(shared));
         return;
     }
-    if (dense_kv_.empty()) initial_dtype_ = dtype;
     const auto tokens = storage_tokens(cfg.max_seq_len, static_cast<int>(slots_.size()));
     if (cfg.mla.latent_rank > 0) {
         dense_kv_.push_back({{}, {}, ctx.weight_arena().alloc_tensor(
@@ -372,8 +369,7 @@ void VulkanSessionManager::clear_pages() {
 
 void VulkanSessionManager::reset_kv_and_state_vulkan(VkContext& ctx) {
     clear_pages();
-    reset_state(ctx, dense_kv_);
-    full_reset_pending_ = true;
+    reset_state(ctx);
 }
 
 void VulkanSessionManager::reset_gdn_from(VkContext& ctx, size_t first) const {
@@ -385,58 +381,28 @@ void VulkanSessionManager::reset_gdn_from(VkContext& ctx, size_t first) const {
     if (!state.empty()) ctx.zero_buffers(state);
 }
 
-void VulkanSessionManager::start_turn(VkContext& ctx, const VulkanModelWeights& weights, bool fresh_prompt, bool full_reset) {
-    const bool reset = std::exchange(full_reset_pending_, false) || full_reset;
-    const bool changed_kv = adjust_elasticity(ctx, weights, fresh_prompt, reset);
-    if (full_reset && !changed_kv) reset_state(ctx, dense_kv_);
+void VulkanSessionManager::start_turn(VkContext& ctx, const VulkanModelWeights& weights, bool full_reset) {
+    adjust_elasticity(ctx, weights);
+    if (full_reset) reset_state(ctx);
 }
 
-bool VulkanSessionManager::adjust_elasticity(VkContext& ctx, const VulkanModelWeights& weights,
-                                            bool fresh_prompt, bool full_reset) {
-    if (!ctx.device_profile().elastic_vram) return false;
-    const bool dynamic = weights.has_dynamic_expert_cache();
-    const auto dtype = dense_kv_.empty() ? DType::F32 : dense_kv_.front().dtype;
-    const bool quantizable = (slots_.empty() || full_reset) && fresh_prompt && initial_dtype_ == DType::F16 && !dense_kv_.empty() &&
-        std::all_of(dense_kv_.begin(), dense_kv_.end(), [dtype](const auto& kv) {
-            return kv.key.vk_buffer && kv.key.shape[2] % 32 == 0 && kv.key.dtype == dtype && kv.value.dtype == dtype;
-        });
-    if (!dynamic && !quantizable) return false;
+void VulkanSessionManager::adjust_elasticity(VkContext& ctx, const VulkanModelWeights& weights) {
+    if (!ctx.device_profile().elastic_vram || !weights.has_dynamic_expert_cache()) return;
     const auto now = RuntimeElasticityController::Clock::now();
-    if (!elasticity_.begin_sample(now)) return false;
+    if (!elasticity_.begin_sample(now)) return;
     const auto memory = memory_headroom(ctx);
-    const auto next = elasticity_.evaluate(memory, now, dtype, initial_dtype_, false, quantizable,
-                                           dynamic, false, full_reset);
-    if (!next) return false;
-
-    const bool changed_kv = next->kv_dtype != dtype;
-    if (changed_kv) {
-        // Keep the F16 reservation in the weight arena so recovery can restore the original views.
-        auto views = dense_kv_;
-        for (auto& kv : views) {
-            kv.dtype = next->kv_dtype;
-            kv.key.dtype = kv_key_dtype(kv.dtype);
-            kv.value.dtype = kv_value_dtype(kv.dtype);
-        }
-        // Paused slots refer to the old per-page stride and cannot survive a format change.
-        clear_pages();
-        reset_state(ctx, views);
-        ctx.invalidate_replay();
-        dense_kv_.swap(views);
-    }
-    const bool admission_changed = next->pause_admission != elasticity_.admission_paused();
-    if (admission_changed) weights.set_expert_admission_paused(next->pause_admission);
-    elasticity_.commit(*next, now);
-    std::clog << "Elasticity: Vulkan free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget);
-    if (changed_kv) std::clog << ", KV " << dtype_name(dtype) << " -> " << dtype_name(next->kv_dtype);
-    if (admission_changed) std::clog << ", MoE admission " << (next->pause_admission ? "paused" : "resumed");
-    std::clog << '\n';
-    return changed_kv;
+    const auto next = elasticity_.evaluate_admission(memory, now);
+    if (!next) return;
+    weights.set_expert_admission_paused(next->pause_admission);
+    elasticity_.commit_admission(*next, now);
+    std::clog << "Elasticity: Vulkan free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget)
+              << ", MoE admission " << (next->pause_admission ? "paused" : "resumed") << '\n';
 }
 
-void VulkanSessionManager::reset_state(VkContext& ctx, std::span<const VulkanDenseKv> views) const {
+void VulkanSessionManager::reset_state(VkContext& ctx) const {
     std::vector<Tensor> state;
-    state.reserve(2 * (views.size() + gdn_states_.size()));
-    for (const auto& kv : views) {
+    state.reserve(2 * (dense_kv_.size() + gdn_states_.size()));
+    for (const auto& kv : dense_kv_) {
         if (page_table_.vk_buffer || !kv.owns) continue;
         if (kv.latent.vk_buffer) {
             state.push_back(kv.latent);

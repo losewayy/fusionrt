@@ -128,8 +128,8 @@ public:
     struct Memory {
         size_t free = 0, budget = 0;
     };
-    struct Decision {
-        DType kv_dtype;
+    struct Admission {
+        // Pressure can defer new expert admissions. KV layout belongs to model placement.
         bool pause_admission;
     };
 
@@ -151,32 +151,40 @@ public:
         return true;
     }
 
-    std::optional<Decision> evaluate(Memory memory, Clock::time_point now, DType current, DType initial,
-                                     bool supports_k8v4, bool can_change_kv, bool dynamic_cache,
-                                     bool in_decode, bool full_session_reset,
-                                     bool supports_k4v4 = false) const {
+    std::optional<Admission> evaluate_admission(Memory memory, Clock::time_point now, bool in_decode = false) const {
         if (in_decode || !memory.budget || !cooled_down(now)) return {};
-        Decision decision{current, admission_paused_};
         if (memory.free < reserve(memory.budget)) {
-            decision.pause_admission = dynamic_cache;
-            if (can_change_kv && current == DType::F16) decision.kv_dtype = DType::Q8_0;
-            else if (can_change_kv && current == DType::Q8_0 && supports_k8v4) decision.kv_dtype = DType::K8V4;
-            else if (can_change_kv && current == DType::K8V4 && supports_k4v4) decision.kv_dtype = DType::K4V4;
-        } else if (memory.free > memory.budget * recover_watermark_ratio) {
-            decision.pause_admission = false;
-            if (can_change_kv && full_session_reset) decision.kv_dtype = initial;
+            if (!admission_paused_) return Admission{true};
+        } else if (admission_paused_ && memory.free > memory.budget * recover_watermark_ratio) {
+            return Admission{false};
         }
-        if (decision.kv_dtype == current && decision.pause_admission == admission_paused_) return {};
-        return decision;
+        return {};
     }
 
-    void commit(Decision decision, Clock::time_point now) {
+    void commit_admission(Admission decision, Clock::time_point now) {
         admission_paused_ = decision.pause_admission;
         last_adjust_time = now;
         ++adjust_count;
     }
 
     bool admission_paused() const { return admission_paused_; }
+
+    // Source compatibility for existing cost_model.h callers. A KV view change
+    // cannot release the underlying allocation, even on a full session reset.
+    struct Decision {
+        DType kv_dtype;
+        bool pause_admission;
+    };
+    std::optional<Decision> evaluate(Memory memory, Clock::time_point now, DType current, DType,
+                                     bool, bool, bool dynamic_cache, bool in_decode, bool, bool = false) const {
+        if (!dynamic_cache) return {};
+        if (const auto admission = evaluate_admission(memory, now, in_decode))
+            return Decision{current, admission->pause_admission};
+        return {};
+    }
+    void commit(Decision decision, Clock::time_point now) {
+        commit_admission(Admission{decision.pause_admission}, now);
+    }
 
 private:
     bool cooled_down(Clock::time_point now) const {

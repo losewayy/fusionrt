@@ -57,7 +57,7 @@ public:
     void allocate_gdn(VkContext&, const GatedDeltaNetConfig&, int conv_dim);
     void reset_kv_and_state_vulkan(VkContext&);
     void reset_gdn_from(VkContext&, size_t first) const;
-    void start_turn(VkContext&, const VulkanModelWeights&, bool fresh_prompt, bool full_reset);
+    void start_turn(VkContext&, const VulkanModelWeights&, bool full_reset);
     void snapshot_gdn_state(VkContext&, size_t first, size_t end);
     void restore_gdn_state(VkContext&, size_t first, size_t end) const;
     VkDeviceSize gdn_checkpoint_bytes(const VkContext&, size_t layers, int prefixes) const;
@@ -69,8 +69,8 @@ public:
     const VulkanGdnState& gdn(size_t index) const { return gdn_states_[index]; }
 
 private:
-    bool adjust_elasticity(VkContext&, const VulkanModelWeights&, bool fresh_prompt, bool full_reset);
-    void reset_state(VkContext&, std::span<const VulkanDenseKv>) const;
+    void adjust_elasticity(VkContext&, const VulkanModelWeights&);
+    void reset_state(VkContext&) const;
     RuntimeElasticityController::Memory memory_headroom(VkContext&);
     void copy_gdn_state(VkContext&, size_t first, size_t end, bool restore) const;
     struct Slot {
@@ -100,8 +100,6 @@ private:
     std::vector<VulkanDenseKv> dense_kv_;
     std::vector<VulkanGdnState> gdn_states_;
     RuntimeElasticityController elasticity_;
-    DType initial_dtype_ = DType::F32;
-    bool full_reset_pending_ = false;
 };
 
 }  // namespace fusionrt

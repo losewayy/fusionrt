@@ -244,7 +244,7 @@ std::vector<float> VulkanExecutor::forward_prefill_vulkan(VkContext& ctx, std::s
     if (start_pos < 0 || static_cast<size_t>(start_pos) + tokens.size() >
                              static_cast<size_t>(weights_.config().dense.max_seq_len))
         throw std::invalid_argument("Vulkan prefill exceeds model context");
-    sessions_.start_turn(ctx, weights_, start_pos == 0, false);
+    sessions_.start_turn(ctx, weights_, false);
     int prefilled = 0;
     return prefill_vulkan(ctx, tokens, start_pos, {}, prefilled, true);
 }

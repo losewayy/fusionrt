@@ -16,7 +16,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 |---|---|---|
 | **硬件画像（`--profile`）** | 先查 `FUSIONRT_DEVICE_PROFILE`，未设置时依次查当前目录、可执行文件目录、`~/.fusionrt/`。每个目录优先选对应后端的 `device_profile.cuda.json` 或 `device_profile.vulkan.json`，缺少时再找 `device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
-| **弹性显存（`--elastic-vram`）** | 默认开启。CUDA 下热专家可借用空闲显存；KV 和稀疏注意力索引增长时按实际映射页归还。WDDM 下普通解码和投机验证都检查显存压力 | `--no-elastic-vram` |
+| **弹性显存（`--elastic-vram`）** | 默认开启。CUDA 下热专家可借用空闲显存；KV 和稀疏注意力索引增长时按实际映射页归还。WDDM 下普通解码和投机验证都检查显存压力；Vulkan 可按显存余量暂停或恢复动态专家缓存准入 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
 | **弹性主机二级缓存（`--pin-l2`）** | CUDA 混合 MoE 默认 `auto`。冷专家优先放入可供 DMA 读取的锁页内存，其余可用普通内存补足。只读专家池会在内存紧张时回收缓存，也会在后续请求或解码过程中尝试补回 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
@@ -68,7 +68,7 @@ fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --k
 | `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
 | `--slots N` | `1` | 请求的槽位数 | CUDA 可同时调度多个请求，Vulkan 用于多槽前缀缓存。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
-Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示实际格式。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 分别统计当前格式的 KV 容量和原始预留字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
+Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示加载时确定的格式。无论自动选择还是显式指定，显存压力和会话重置都不会改变已分配的 KV 布局。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 均为固定 KV 池的字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
 
 #### 多槽调度与前缀复用
 

@@ -1344,13 +1344,11 @@ void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {
     if (!elasticity_.begin_sample(now)) return;
     const auto sample = sample_cuda_memory(ctx);
     const RuntimeElasticityController::Memory memory{sample.headroom(), sample.budget()};
-    // KV representation belongs to model placement, not runtime pressure policy.
-    const auto next = elasticity_.evaluate(memory, now, cuda_kv_dtype_, cuda_kv_dtype_,
-                                           false, false, true, false, false);
+    const auto next = elasticity_.evaluate_admission(memory, now);
     if (!next) return;
     for (const auto& layer : moe)
         if (layer.dynamic_cache) layer.dynamic_cache->set_admission_paused(next->pause_admission);
-    elasticity_.commit(*next, now);
+    elasticity_.commit_admission(*next, now);
     std::clog << "Elasticity: CUDA free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget)
               << ", MoE admission " << (next->pause_admission ? "paused" : "resumed") << '\n';
 }

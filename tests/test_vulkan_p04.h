@@ -79,6 +79,19 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     paged.set_num_slots(vk, 2);
     dense.init_synthetic_vulkan(vk, 813u);
     paged.init_synthetic_vulkan(vk, 813u);
+    const auto dense_pool = dense.vulkan_cache_info().memory;
+    const auto paged_pool = paged.vulkan_cache_info().memory;
+    const auto check_layout = [type](const FusionModel& model, const ModelMemory& expected) {
+        const auto info = model.vulkan_cache_info();
+        if (info.dtype != type || !expected.kv_bytes || info.memory.kv_bytes != expected.kv_bytes ||
+            info.memory.kv_reserved_bytes != expected.kv_bytes || info.memory.kv_pages != expected.kv_pages)
+            throw std::runtime_error(std::string(dtype_name(type)) + " Vulkan KV layout changed after loading");
+    };
+    // The next load may choose a different precision. A fresh turn or full reset
+    // must keep existing models' page strides and their explicit KV format.
+    vk.set_kv_dtype(type == DType::F16 ? DType::Q8_0 : DType::F16);
+    dense.reset_kv_and_state_vulkan(vk);
+    paged.reset_kv_and_state_vulkan(vk);
     std::vector<int32_t> a(page + 9);
     for (int i = 0; i < static_cast<int>(a.size()); ++i) a[i] = (i * 13 + 9) % cfg.vocab_size;
     auto b = a;
@@ -87,11 +100,13 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     const int batch = vk.prefill_batch();
     if (hybrid) vk.set_prefill_batch(page / 2);
     const auto cold_a = dense.generate_vulkan(vk, a, generated);
+    check_layout(dense, dense_pool);
     const auto cold_b = dense.generate_vulkan(vk, b, generated);
     GenerationOptions reuse;
     reuse.reuse_prefix = true;
     if (hybrid) reuse.prefix_anchor_tokens = page / 2;
     paged.generate_vulkan(vk, a, 0, nullptr, false, 0, -1, reuse);
+    check_layout(paged, paged_pool);
     const auto check = [&](const auto& prompt, const auto& cold, int expected_cached) {
         GenerationStats stats;
         int hook_cached = -1;
@@ -158,6 +173,8 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
             throw std::runtime_error("Vulkan cancelled retry lost the prompt or restored stale decode state");
         if (attempt) check(partial, dense.generate_vulkan(vk, partial, generated), retained);
     }
+    check_layout(dense, dense_pool);
+    check_layout(paged, paged_pool);
     vk.set_prefill_batch(batch);
     vk.set_kv_dtype(std::nullopt);
 }
