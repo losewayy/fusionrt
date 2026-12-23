@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Clock-normalized paired speculative-decoding regression gate & parity tool for FusionRT.
+"""Speculative-decoding speed diagnostics and greedy parity for FusionRT.
 
-Mitigates laptop/desktop GPU Dynamic Boost clock variance (e.g. RTX 5070 Ti Laptop shifting
-between ~95W / 1750 MHz and ~138W / 2350 MHz) by sampling GPU clock/power/temp continuously
-at 250ms via nvidia-smi during every request and computing clock-normalized throughput:
-
-    tok_s_per_ghz = tok_s / (mean_clock_mhz / 1000.0)
+Compare measured decode throughput. Clock and power readings are diagnostic only.
+Use the repository's fixed-reference ABBA check for release decisions.
 
 Features (stdlib Python only):
   - Built-in machine presets: bonsai_mtp, qwen38_fastmtp, qwen4_dflash2
@@ -13,7 +10,7 @@ Features (stdlib Python only):
   - Warmup control: --warmup cold (fire immediately on /health service_ready=True)
                     --warmup warm (wait for /health warmup.complete == True)
   - Continuous 250ms GPU telemetry + FusionRT MTP/DFlash2 profile log parsing
-  - Paired comparison: --compare baseline.json candidate.json (flags >3% normalized drop)
+  - Paired comparison: --compare baseline.json candidate.json (flags raw decode drops)
   - Multi-turn exact greedy parity: --parity (Bonsai AR vs auto MTP across consecutive turns)
 """
 
@@ -22,6 +19,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
+import tempfile
 import os
 import re
 import socket
@@ -103,16 +102,15 @@ BUILTIN_CONFIGS: dict[str, ModelConfig] = {
         name="qwen4_dflash2",
         model_path=str(_MODELS_DIR / "Qwen4-35B-A3B-NVFP4"),
         serve_args=(
-            "--no-mmproj",
             "--max-seq", "16384",
             "--slots", "1",
             "--kv-dtype", "nvfp4",
             "--graph",
             "--dflash2",
             _DFLASH2_DIR,
+            "--adaptive-draft",
         ),
         ar_args=(
-            "--no-mmproj",
             "--max-seq", "16384",
             "--slots", "1",
             "--kv-dtype", "nvfp4",
@@ -207,7 +205,7 @@ def pick_free_port(host: str = "127.0.0.1") -> int:
 def http_json(
     url: str,
     payload: dict[str, Any] | None = None,
-    timeout: float = 30.0,
+    timeout: float | None = 30.0,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -331,17 +329,10 @@ class GpuTelemetrySampler:
         return out
 
 
-TURN_RE = re.compile(
-    r"prompt_tokens=(?P<prompt_tokens>\d+)\s+"
-    r"prefilled_tokens=(?P<prefilled_tokens>\d+)\s+"
-    r"cached_tokens=(?P<cached_tokens>\d+)\s+"
-    r"prefill_ms=(?P<prefill_ms>[0-9.eE+-]+)\s+"
-    r"decode_ms=(?P<decode_ms>[0-9.eE+-]+)\s+"
-    r"decode_tok/s=(?P<decode_tok_s>[0-9.eE+-]+)\s+"
-    r"spec_proposed=(?P<spec_proposed>\d+)\s+"
-    r"spec_accepted=(?P<spec_accepted>\d+)\s+"
-    r"generated_tokens=(?P<generated_tokens>\d+)"
-)
+# Summary fields are extensible (e.g. prefix_prepare_ms, graph_steps).
+TURN_FIELD = re.compile(r"(?:^|\s)([\w/]+)=([^\s]+)")
+TURN_COUNTS = ("prompt_tokens", "prefilled_tokens", "cached_tokens", "generated_tokens")
+TURN_TIMES = ("prefill_ms", "decode_ms", "decode_tok/s")
 DRAFT_RE = re.compile(
     r"(?P<tag>MTP|DFlash 2)\s+draft\s+calls=(?P<calls>\d+)\s+mean_ms=(?P<mean_ms>[0-9.eE+-]+)"
     r"(?:\s+draft_temp_scale=(?P<temp_scale>[0-9.eE+-]+)\s+overlap=(?P<overlap>[0-9.eE+-]+))?"
@@ -361,18 +352,18 @@ def parse_server_logs(lines: list[str]) -> dict[str, Any]:
         "verify_breakdown": {},
     }
     for line in lines:
-        m = TURN_RE.search(line)
-        if m:
-            parsed["prompt_tokens"] = int(m.group("prompt_tokens"))
-            parsed["prefilled_tokens"] = int(m.group("prefilled_tokens"))
-            parsed["cached_tokens"] = int(m.group("cached_tokens"))
-            parsed["prefill_ms"] = float(m.group("prefill_ms"))
-            parsed["decode_ms"] = float(m.group("decode_ms"))
-            parsed["decode_tok_s"] = float(m.group("decode_tok_s"))
-            parsed["spec_proposed"] = int(m.group("spec_proposed"))
-            parsed["spec_accepted"] = int(m.group("spec_accepted"))
-            parsed["generated_tokens"] = int(m.group("generated_tokens"))
-            continue
+        if "prompt_tokens=" in line:
+            fields = dict(TURN_FIELD.findall(line))
+            if all(k in fields for k in TURN_COUNTS + TURN_TIMES):
+                parsed.update({k: int(fields[k]) for k in TURN_COUNTS})
+                for k in TURN_TIMES:
+                    parsed[k.replace("/", "_")] = float(fields[k])
+                for k in ("spec_proposed", "spec_accepted"):
+                    if k in fields:
+                        parsed[k] = int(fields[k])
+                    else:
+                        parsed.pop(k, None)
+                continue
         m = DRAFT_RE.search(line)
         if m:
             parsed["spec_tag"] = m.group("tag")
@@ -424,6 +415,7 @@ class ManagedServer:
         self.extra_env = extra_env or {}
         self.echo_logs = echo_logs
         self.base_url = f"http://{host}:{port}"
+        self._heat_dir: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._logs: list[str] = []
         self._lock = threading.Lock()
@@ -458,6 +450,9 @@ class ManagedServer:
             str(self.port),
             *self.extra_args,
         ]
+        # --moe-fprof selects input only. Never train the daily cache on probes.
+        self._heat_dir = tempfile.TemporaryDirectory(prefix="fusionrt-spec-")
+        cmd.extend(["--save-moe-fprof", str(Path(self._heat_dir.name) / "probe.fprof")])
         env = dict(os.environ)
         env.update(self.extra_env)
         self._proc = subprocess.Popen(
@@ -506,6 +501,14 @@ class ManagedServer:
         )
 
     def stop(self) -> None:
+        try:
+            self._stop_worker()
+        finally:
+            if self._heat_dir is not None:
+                self._heat_dir.cleanup()
+                self._heat_dir = None
+
+    def _stop_worker(self) -> None:
         if self._proc is None:
             return
         try:
@@ -523,7 +526,11 @@ class ManagedServer:
             self._proc = None
 
     def __enter__(self) -> ManagedServer:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def __exit__(self, *_: Any) -> None:
@@ -544,7 +551,7 @@ def run_chat_request(
     seed: int,
     gpu_index: int,
     poll_ms: int,
-    request_timeout: float,
+    request_timeout: float | None,
     reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
@@ -601,8 +608,11 @@ def run_chat_request(
 
     gen_tokens = int(log_stats.get("generated_tokens", usage.get("completion_tokens", 0)))
     tok_s = float(log_stats.get("decode_tok_s", 0.0))
-    if tok_s <= 0.0 and gen_tokens > 0 and wall_s > 0.0:
-        tok_s = gen_tokens / wall_s
+    decode_ms = log_stats.get("decode_ms", 0.0)
+    if gen_tokens < 2 or not all(math.isfinite(v) and v > 0 for v in (tok_s, decode_ms)):
+        raise RuntimeError("No valid decode measurement; wall time includes prefill")
+    if "completion_tokens" in usage and gen_tokens != usage["completion_tokens"]:
+        raise RuntimeError("Server log and response token counts differ")
 
     spec_proposed = int(log_stats.get("spec_proposed", diag.get("spec_proposed", 0)))
     spec_accepted = int(log_stats.get("spec_accepted", diag.get("spec_accepted", 0)))
@@ -663,7 +673,6 @@ def aggregate_repeats(runs: list[dict[str, Any]]) -> dict[str, Any]:
         return r
     tok_s_vals = [float(r["tok_s"]) for r in runs if r.get("tok_s") is not None]
     norm_vals = [float(r["tok_s_per_ghz"]) for r in runs if r.get("tok_s_per_ghz") is not None]
-    acc_vals = [float(r["accept_pct"]) for r in runs if r.get("accept_pct") is not None]
     clk_vals = [float(r["gpu"]["mean_clock_mhz"]) for r in runs if r.get("gpu", {}).get("mean_clock_mhz")]
     pwr_vals = [float(r["gpu"]["mean_power_w"]) for r in runs if r.get("gpu", {}).get("mean_power_w")]
     tmp_vals = [float(r["gpu"]["mean_temp_c"]) for r in runs if r.get("gpu", {}).get("mean_temp_c")]
@@ -671,10 +680,22 @@ def aggregate_repeats(runs: list[dict[str, Any]]) -> dict[str, Any]:
     merged.pop("content", None)
     merged.pop("reasoning_content", None)
     merged["repeats"] = len(runs)
-    merged["tok_s"] = round(statistics.median(tok_s_vals), 3) if tok_s_vals else 0.0
+    intervals = sum(r["generated_tokens"] - 1 for r in runs)
+    elapsed = sum(r["decode_ms"] for r in runs)
+    if elapsed <= 0 or intervals <= 0:
+        raise ValueError("invalid cumulative decode timing")
+    merged["tok_s"] = round(1000.0 * intervals / elapsed, 3)
+    merged["total_decode_intervals"] = intervals
+    merged["total_decode_ms"] = round(elapsed, 3)
+    merged["repeat_work"] = [
+        [r["prompt_tokens"], r["cached_tokens"], r["generated_tokens"], r["finish_reason"]] for r in runs
+    ]
     merged["tok_s_per_ghz"] = round(statistics.median(norm_vals), 3) if norm_vals else None
-    merged["accept_pct"] = round(statistics.median(acc_vals), 2) if acc_vals else 0.0
-    merged["accept_rate"] = round(merged["accept_pct"] / 100.0, 4)
+    proposed = sum(r["spec_proposed"] for r in runs)
+    accepted = sum(r["spec_accepted"] for r in runs)
+    merged["spec_proposed"], merged["spec_accepted"] = proposed, accepted
+    rate = accepted / proposed if proposed else 0.0
+    merged["accept_pct"], merged["accept_rate"] = round(100 * rate, 2), round(rate, 4)
     merged["gpu"] = dict(merged.get("gpu", {}))
     if clk_vals:
         merged["gpu"]["mean_clock_mhz"] = round(statistics.median(clk_vals), 2)
@@ -718,6 +739,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "max_tokens": args.max_tokens,
         "repeats": args.repeats,
         "seed": args.seed,
+        "reasoning_effort": args.reasoning_effort,
         "poll_ms": args.poll_ms,
         "cases": {},
     }
@@ -846,14 +868,12 @@ def _print_case_line(case_key: str, s: dict[str, Any]) -> None:
     clk = gpu.get("mean_clock_mhz")
     pwr = gpu.get("mean_power_w")
     tmp = gpu.get("mean_temp_c")
-    norm = s.get("tok_s_per_ghz")
-    norm_str = f"{norm:.2f}" if norm is not None else "n/a"
     clk_str = f"{clk:.0f}MHz" if clk is not None else "n/a"
     pwr_str = f"{pwr:.0f}W" if pwr is not None else "n/a"
     tmp_str = f"{tmp:.0f}C" if tmp is not None else "n/a"
     ver_str = format_verify_summary(s.get("verify_breakdown") or {})
     print(
-        f"  {case_key}: {s['tok_s']:.2f} tok/s | norm={norm_str} tok/s/GHz "
+        f"  {case_key}: {s['tok_s']:.2f} tok/s "
         f"({clk_str}, {pwr_str}, {tmp_str}) | accept={s['accept_pct']:.1f}% "
         f"({s['spec_accepted']}/{s['spec_proposed']}) | verify=[{ver_str}]",
         flush=True,
@@ -1014,7 +1034,15 @@ def compare_reports(baseline_path: Path, candidate_path: Path, max_drop_pct: flo
     base_cases: dict[str, Any] = base.get("cases", {})
     cand_cases: dict[str, Any] = cand.get("cases", {})
 
-    shared = [k for k in cand_cases.keys() if k in base_cases]
+    if not math.isfinite(max_drop_pct) or max_drop_pct < 0:
+        print("error: invalid max drop", file=sys.stderr)
+        return 2
+    if base_cases.keys() != cand_cases.keys() or any(
+        base.get(k) != cand.get(k) for k in ("warmup", "max_tokens", "repeats", "seed", "reasoning_effort")
+    ):
+        print("error: case set or workload differs", file=sys.stderr)
+        return 2
+    shared = list(cand_cases)
     if not shared:
         print("error: no matching cases found between baseline and candidate JSON", file=sys.stderr)
         return 2
@@ -1029,43 +1057,39 @@ def compare_reports(baseline_path: Path, candidate_path: Path, max_drop_pct: flo
 
     regressions = 0
     compared = 0
-    group_raw: dict[str, list[float]] = {}
-    group_norm: dict[str, list[float]] = {}
+    incomplete = False
 
     for name in shared:
         b = base_cases[name]
         c = cand_cases[name]
-        if b.get("error") or c.get("error") or b.get("skipped") or c.get("skipped"):
+        if (b.get("error") or c.get("error") or b.get("skipped") or c.get("skipped")
+                or any(b.get(k) != c.get(k) for k in ("generated_tokens", "prompt_tokens", "cached_tokens", "finish_reason", "repeat_work"))):
+            incomplete = True
             print(f"| {name} | - | - | - | - | - | - | - | - | - | - | SKIP/ERR |")
             continue
 
         b_tps, b_clk, b_norm, b_acc = _extract_case_metrics(b)
         c_tps, c_clk, c_norm, c_acc = _extract_case_metrics(c)
-        raw_delta = ((c_tps - b_tps) / b_tps * 100.0) if b_tps > 0 else 0.0
+        if not all(math.isfinite(v) and v > 0 for v in (b_tps, c_tps)):
+            print(f"error: {name} missing valid decode throughput", file=sys.stderr)
+            incomplete = True
+            continue
+        raw_delta = (c_tps - b_tps) / b_tps * 100.0
 
         if b_norm is not None and c_norm is not None and b_norm > 0:
             norm_delta: float | None = (c_norm - b_norm) / b_norm * 100.0
-            gate_delta = norm_delta
         else:
             norm_delta = None
-            gate_delta = raw_delta
 
         flags: list[str] = []
-        if gate_delta < -max_drop_pct:
+        if raw_delta < -max_drop_pct:
             flags.append("REGRESS")
             regressions += 1
-        elif gate_delta > max_drop_pct:
+        elif raw_delta > max_drop_pct:
             flags.append("IMPROVED")
         else:
             flags.append("PASS")
-        if norm_delta is not None and abs(raw_delta - norm_delta) >= 4.0:
-            flags.append("CLOCK_SHIFT")
-
         compared += 1
-        group_key = "/".join(name.split("/")[:2]) if "/" in name else name
-        group_raw.setdefault(group_key, []).append(raw_delta)
-        if norm_delta is not None:
-            group_norm.setdefault(group_key, []).append(norm_delta)
 
         b_ghz_s = f"{b_clk / 1000.0:.2f}" if b_clk else "-"
         c_ghz_s = f"{c_clk / 1000.0:.2f}" if c_clk else "-"
@@ -1079,29 +1103,17 @@ def compare_reports(baseline_path: Path, candidate_path: Path, max_drop_pct: flo
             f"{b_acc:.1f}%->{c_acc:.1f}% | {ver_s} | {' '.join(flags)} |"
         )
 
-    if len(group_raw) >= 1:
-        print("\n| Group (Config/Mode) | Tasks | Mean Raw Delta | Mean Norm Delta | Status |")
-        print("| :--- | ---: | ---: | ---: | :--- |")
-        for g in sorted(group_raw.keys()):
-            r_mean = statistics.fmean(group_raw[g])
-            n_vals = group_norm.get(g) or []
-            n_mean = statistics.fmean(n_vals) if n_vals else None
-            g_gate = n_mean if n_mean is not None else r_mean
-            g_status = "REGRESS" if g_gate < -max_drop_pct else ("IMPROVED" if g_gate > max_drop_pct else "PASS")
-            n_str = f"{n_mean:+.1f}%" if n_mean is not None else "-"
-            print(f"| {g} | {len(group_raw[g])} | {r_mean:+.1f}% | {n_str} | {g_status} |")
-
     print(
-        f"\nSummary: compared={compared}, regressions={regressions}, threshold=-{max_drop_pct:.1f}% clock-normalized"
+        f"\nSummary: compared={compared}, regressions={regressions}, threshold=-{max_drop_pct:.1f}% measured tok/s"
     )
-    if compared == 0:
+    if incomplete or compared == 0:
         return 2
     return 1 if regressions > 0 else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Clock-normalized speculative decoding regression gate and greedy parity suite for FusionRT."
+        description="Measured speculative decoding throughput and greedy parity suite for FusionRT."
     )
     ap.add_argument("--bin", default=str(default_binary_path()), help="Path to fusionrt executable")
     ap.add_argument(
@@ -1127,7 +1139,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="cold: fire at t+0s on /health service_ready=True; warm: wait for warmup.complete==True",
     )
     ap.add_argument("--max-tokens", type=int, default=256, help="Max output tokens per benchmark task")
-    ap.add_argument("--repeats", type=int, default=1, help="Repeats per (config, mode, task); median reported")
+    ap.add_argument("--repeats", type=int, default=1, help="Repeats per (config, mode, task); total decode intervals divided by total decode time")
     ap.add_argument("--seed", type=int, default=42, help="Base seed for stochastic mode")
     ap.add_argument("--reasoning-effort", default=None, help="Optional reasoning_effort override sent in request")
     ap.add_argument("--host", default="127.0.0.1", help="Server bind host")
@@ -1135,7 +1147,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gpu-index", type=int, default=0, help="GPU index passed to nvidia-smi")
     ap.add_argument("--poll-ms", type=int, default=250, help="GPU clock/power/temp polling interval in ms")
     ap.add_argument("--startup-timeout", type=float, default=300.0, help="Seconds to wait for /health ready")
-    ap.add_argument("--request-timeout", type=float, default=300.0, help="Per-request HTTP timeout in seconds")
+    ap.add_argument("--request-timeout", type=float, default=None, help="Optional per-request HTTP timeout in seconds")
     ap.add_argument("--output", default=None, help="Write JSON results to this path")
     ap.add_argument("--verbose", action="store_true", help="Echo server stdout/stderr logs live")
     ap.add_argument(
@@ -1143,13 +1155,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=2,
         metavar=("BASELINE_JSON", "CANDIDATE_JSON"),
         default=None,
-        help="Compare baseline and candidate JSON reports and flag >max-drop-pct normalized regressions",
+        help="Compare baseline and candidate JSON reports and flag >max-drop-pct measured decode regressions",
     )
     ap.add_argument(
         "--max-drop-pct",
         type=float,
-        default=3.0,
-        help="Automatic regression threshold in percent for clock-normalized tok/s/GHz (default: 3.0)",
+        default=0.0,
+        help="Flag measured decode throughput drops above this percentage (default: 0)",
     )
     ap.add_argument(
         "--parity",
