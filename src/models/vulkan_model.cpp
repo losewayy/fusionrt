@@ -645,9 +645,9 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         stats->prefilled_tokens = prefilled;
         stats->generated_tokens = gen_count;
         stats->prefill_ms = prefill_ms;
-        stats->decode_ms = decode_ms;
+        stats->decode_ms = decode_steps > 0 ? decode_ms : 0.0;
         stats->prefill_tok_per_s = prefill_ms > 0.0 ? prefilled * 1000.0 / prefill_ms : 0.0;
-        stats->decode_tok_per_s = decode_ms > 0.0 ? decode_steps * 1000.0 / decode_ms : 0.0;
+        stats->decode_tok_per_s = stats->decode_ms > 0.0 ? decode_steps * 1000.0 / stats->decode_ms : 0.0;
         stats->cancelled = cancelled;
         stats->json_complete = json && grammar.complete();
     }

@@ -916,6 +916,19 @@ void test_wave2_rc4_server_contracts() {
         const auto& ended = snap.at("recent").as_array().front().as_object();
         require(!ended.contains("decode_ms") && !ended.contains("decode_tok_s"),
                 "1-token completion with zero decode_ms must not emit stale wall-time decode_ms");
+
+        auto single_eps = tel.enqueue();
+        single_eps->prepare();
+        single_eps->prefill(16);
+        single_eps->prefilled(16, 0, -1);
+        stats.decode_ms = 0.01;
+        single_eps->token(stats);
+        single_eps->result(stats, 0);
+        single_eps->finish("completed");
+        snap = tel.snapshot();
+        const auto& ended_eps = snap.at("recent").as_array().front().as_object();
+        require(!ended_eps.contains("decode_ms") && !ended_eps.contains("decode_tok_s"),
+                "1-token completion with zero decode steps must omit decode_ms and decode_tok_s");
     }
 
     // D5: Per-turn StallWatchdog tracking — busy turn B must not mask hung turn A.

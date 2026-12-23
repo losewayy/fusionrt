@@ -240,9 +240,9 @@ JsonObject Telemetry::Row::json(Time now) const {
             if (s.prefilled_tokens > 0) out["prefill_tok_s"] = s.prefill_tok_per_s;
         }
         out.erase("decode_tok_s");
-        if (s.decode_ms > 0) {
+        if (s.generated_tokens > 1 && s.decode_ms > 0) {
             out["decode_ms"] = s.decode_ms;
-            if (s.generated_tokens > 1) out["decode_tok_s"] = s.decode_tok_per_s;
+            out["decode_tok_s"] = s.decode_tok_per_s;
         } else {
             out.erase("decode_ms");
         }

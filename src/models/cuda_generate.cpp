@@ -1448,9 +1448,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->json_complete = json && grammar.complete();
         stats->finish_speculation(speculative, sam_enabled);
         stats->prefill_ms = prefill_ms;
-        stats->decode_ms = decode_ms;
+        stats->decode_ms = gen_count > 1 ? decode_ms : 0.0;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;
-        stats->decode_tok_per_s = (decode_ms > 0.0 && gen_count > 1) ? (static_cast<double>(gen_count - 1) * 1000.0 / decode_ms) : 0.0;
+        stats->decode_tok_per_s = (stats->decode_ms > 0.0 && gen_count > 1) ? (static_cast<double>(gen_count - 1) * 1000.0 / stats->decode_ms) : 0.0;
         weights_->finish_moe_async_step(ctx, true);
         stats->total_expert_routes = route_counters.counters.total;
         stats->vram_hit_routes = route_counters.counters.vram;
