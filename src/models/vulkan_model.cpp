@@ -263,11 +263,14 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const bool draft_eligible = !draft || (room.context && room.output);
     int batch_limit = modes && draft_eligible
         ? std::min(max_new_tokens, 1 + std::min(draft_cap, MtpDepthController::max_depth)) : 1;
+    const int initial_batch_limit = batch_limit;
     while (!sam_enabled && batch_limit > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, batch_limit, false, true)))
         --batch_limit;
     const bool speculative = batch_limit > 1;
     GenerationStats spec_stats;
     if (draft && !room.context) spec_stats.draft_fallback = DraftFallback::context_limit;
+    else if (!sam_enabled && initial_batch_limit > 1 && !speculative)
+        spec_stats.draft_fallback = DraftFallback::insufficient_scratch;
     options.sampling.validate();
     const auto* json = options.json_constraint;
     const bool greedy = options.sampling.greedy() && !json;

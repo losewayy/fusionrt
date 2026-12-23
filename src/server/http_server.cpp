@@ -91,26 +91,39 @@ void error(const Write& write, const char* status, const std::string& message,
 
 class RequestBodyReservation {
 public:
-    explicit RequestBodyReservation(size_t bytes) : bytes_(bytes) {
-        if (!bytes) return;
-        auto used = in_flight_.load(std::memory_order_relaxed);
-        do {
-            if (bytes > limit_ - used) throw RequestBodyBusy{};
-        } while (!in_flight_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+    RequestBodyReservation() = default;
+    explicit RequestBodyReservation(size_t bytes, bool bypass = false) : bypass_(bypass) {
+        if (!bypass_ && bytes > 0) reserve(bytes);
     }
 
     RequestBodyReservation(const RequestBodyReservation&) = delete;
-    RequestBodyReservation(RequestBodyReservation&& other) noexcept : bytes_(std::exchange(other.bytes_, 0)) {}
+    RequestBodyReservation(RequestBodyReservation&& other) noexcept
+        : bytes_(std::exchange(other.bytes_, 0)), bypass_(other.bypass_) {}
+    void set_bypass(bool bypass) noexcept { bypass_ = bypass; }
+    void reserve(size_t extra) {
+        if (bypass_ || extra == 0) return;
+        auto used = in_flight_.load(std::memory_order_relaxed);
+        do {
+            if (extra > limit_ - used) throw RequestBodyBusy{};
+        } while (!in_flight_.compare_exchange_weak(used, used + extra, std::memory_order_relaxed));
+        bytes_ += extra;
+    }
     void release() noexcept {
         if (const size_t b = std::exchange(bytes_, 0))
             in_flight_.fetch_sub(b, std::memory_order_relaxed);
     }
     ~RequestBodyReservation() { release(); }
 
+    static constexpr size_t limit_bytes() noexcept { return limit_; }
+    static constexpr size_t small_bypass_bytes() noexcept { return small_bypass_; }
+    static size_t in_flight_bytes() noexcept { return in_flight_.load(std::memory_order_relaxed); }
+
 private:
     static constexpr size_t limit_ = 256 * 1024 * 1024;
+    static constexpr size_t small_bypass_ = 64 * 1024;
     static inline std::atomic<size_t> in_flight_{0};
-    size_t bytes_;
+    size_t bytes_ = 0;
+    bool bypass_ = false;
 };
 
 struct Request {
@@ -128,6 +141,7 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     const auto header_deadline = Clock::now() + 5s;
     constexpr auto body_stall_timeout = 30s;
     constexpr size_t max_headers = 16 * 1024;
+    constexpr size_t read_chunk = 16 * 1024;
     std::string data;
     auto receive_head = [&] {
         char buf[4096];
@@ -143,15 +157,28 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     }
     if (end > max_headers) throw std::invalid_argument("HTTP headers are too large");
     auto head = http::parse_request_head(std::string_view(data).substr(0, end), protocol);
-    RequestBodyReservation reservation(head.content_length);
+    const bool bypass = head.content_length <= RequestBodyReservation::small_bypass_bytes();
+    RequestBodyReservation reservation;
+    reservation.set_bypass(bypass);
     data.erase(0, end + 4);
-    size_t received = std::min(data.size(), head.content_length);
-    data.resize(head.content_length);
-    while (received < data.size()) {
-        const int n = http::receive(fd, data.data() + received, static_cast<int>(data.size() - received),
-                                    Clock::now() + body_stall_timeout, stop);
+    if (data.size() > head.content_length) data.resize(head.content_length);
+    if (head.expect_continue && head.content_length > 0 && data.empty()) {
+        if (!bypass && RequestBodyReservation::in_flight_bytes() >= RequestBodyReservation::limit_bytes())
+            throw RequestBodyBusy{};
+        if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", Clock::now() + 2s, stop))
+            return std::nullopt;
+    }
+    if (!data.empty()) reservation.reserve(data.size());
+    if (head.content_length > data.size()) {
+        data.reserve(std::min(head.content_length, std::max(data.size() + read_chunk, read_chunk)));
+    }
+    char chunk[read_chunk];
+    while (data.size() < head.content_length) {
+        const int want = static_cast<int>(std::min(head.content_length - data.size(), sizeof(chunk)));
+        const int n = http::receive(fd, chunk, want, Clock::now() + body_stall_timeout, stop);
         if (n <= 0) throw std::invalid_argument("Incomplete HTTP request body");
-        received += static_cast<size_t>(n);
+        reservation.reserve(static_cast<size_t>(n));
+        data.append(chunk, static_cast<size_t>(n));
     }
     return Request{std::move(reservation), std::move(head.method), std::move(head.path), std::move(data)};
 }
@@ -222,6 +249,9 @@ struct Completion {
         // token counts towards the output budget but took no decode step.
         const int steps = std::max(0, stats.generated_tokens - 1) + std::max(0, next.generated_tokens - 1);
         stats.generated_tokens += 1 + next.generated_tokens;
+        stats.prefill_ms += next.prefill_ms;
+        stats.prefilled_tokens += next.prefilled_tokens;
+        stats.prefill_tok_per_s = stats.prefill_ms > 0 ? stats.prefilled_tokens * 1000.0 / stats.prefill_ms : 0;
         stats.decode_ms += next.decode_ms;
         stats.decode_tok_per_s = stats.decode_ms > 0 ? steps * 1000.0 / stats.decode_ms : 0;
         stats.used_cuda_graph |= next.used_cuda_graph;
@@ -229,6 +259,9 @@ struct Completion {
         stats.spec_accepted += next.spec_accepted;
         stats.fused_decode_steps += next.fused_decode_steps;
         stats.speculative_active |= next.speculative_active;
+        stats.draft_cached_tokens += next.draft_cached_tokens;
+        stats.draft_prefilled_tokens += next.draft_prefilled_tokens;
+        stats.draft_prefill_ms += next.draft_prefill_ms;
         if (stats.draft_fallback == DraftFallback::no_proposals && stats.spec_proposed)
             stats.draft_fallback = DraftFallback::none;
         stats.total_expert_routes += next.total_expert_routes;
@@ -266,6 +299,7 @@ const char* draft_fallback(DraftFallback reason) {
         case DraftFallback::no_proposals: return "no_proposals";
         case DraftFallback::context_limit: return "draft_context_limit";
         case DraftFallback::kv_capacity: return "draft_kv_capacity";
+        case DraftFallback::insufficient_scratch: return "insufficient_scratch";
         default: return "";
     }
 }
@@ -274,10 +308,17 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     const auto& stats = result.stats;
     const char* reason = draft_fallback(stats.draft_fallback);
     const bool active = stats.speculative_active;
+    const char* disabled_reason = "";
+    if (!active) {
+        if (*reason) disabled_reason = reason;
+        else if (!speculation.enabled()) disabled_reason = "disabled";
+        else if (image && !speculation.supports_images()) disabled_reason = "vision";
+        else if (stats.generated_tokens <= 1) disabled_reason = "single_token";
+        else disabled_reason = "not_activated";
+    }
     JsonObject data{{"speculative_mode", speculation.mode()}, {"speculative_active", active},
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
-                    {"speculative_disabled_reason", active ? "" : *reason ? reason :
-                        image && speculation.enabled() && !speculation.supports_images() ? "vision" : "disabled"}};
+                    {"speculative_disabled_reason", disabled_reason}};
     http::append_draft_window(data, stats);
     turn.append_warmup(data);
     if (!result.aborted_reason.empty()) {
@@ -343,15 +384,15 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.internal_continuation = continuation;
     opts.spec_tokenizer = &tokenizer;
     if (!continuation) turn.prefill(static_cast<int>(prompt.size()));
-    if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(prompt.size()));
+    if (watchdog) watchdog->beat(turn.id(), "prefill", static_cast<int64_t>(prompt.size()));
     opts.on_prefill_progress = [&](int cached, int done, double partial) {
         if (!continuation) turn.progress(cached, done, partial);
-        if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(done));
+        if (watchdog) watchdog->beat(turn.id(), "prefill", static_cast<int64_t>(done));
         maybe_keepalive();
     };
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
         if (!continuation) turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
-        if (watchdog) watchdog->beat("decode", static_cast<int64_t>(input_tokens));
+        if (watchdog) watchdog->beat(turn.id(), "decode", static_cast<int64_t>(input_tokens));
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
         last_wire = Clock::now();
@@ -359,7 +400,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     };
     opts.on_token = [&](int32_t id) {
         turn.token(completion.stats, backend.resident_experts ? backend.resident_experts() : -1);
-        if (watchdog) watchdog->beat("decode", static_cast<int64_t>(completion.stats.generated_tokens));
+        if (watchdog) watchdog->beat(turn.id(), "decode", static_cast<int64_t>(completion.stats.generated_tokens));
         if (tokenizer.is_end_of_generation(id)) {
             recipients.end_message();
             completion.finish = agent::Finish::stop;
@@ -732,6 +773,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         health["block_diffusion"] = backend.diffusion_block != 0;
         health["speculative"] = speculation.enabled();
         health["speculative_mode"] = speculation.mode();
+        if (auto it = health.find("slots"); it != health.end() && it->second.is_int()) {
+            const int64_t configured_slots = it->second.as_int();
+            if (configured_slots != backend.slots) health["configured_slots"] = configured_slots;
+        }
+        health["slots"] = backend.slots;
         health["continuous_batching"] = backend.slots > 1;
         health["scheduler_slots"] = backend.slots;
         health.try_emplace("fused_decode_enabled", static_cast<bool>(backend.decode_round));
@@ -863,13 +909,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         return true;
     };
     auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
-                       std::unique_ptr<Telemetry::Turn> turn) -> InferenceTask {
+                       std::shared_ptr<Telemetry::Turn> turn) -> InferenceTask {
         const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
         const Write last = [&](std::string_view bytes) { return pipe->write(bytes, /*terminal=*/true); };
         struct WatchdogScope {
             StallWatchdog& dog;
-            explicit WatchdogScope(StallWatchdog& d, uint64_t id) : dog(d) { dog.begin(id); }
-            ~WatchdogScope() { dog.end(); }
+            uint64_t id;
+            WatchdogScope(StallWatchdog& d, uint64_t turn_id) : dog(d), id(turn_id) { dog.begin(id); }
+            ~WatchdogScope() { dog.end(id); }
         } guard(watchdog, turn->id());
         // Telemetry is shared across clients. Never include exception text or request content.
         const char* failure = "internal_error";
@@ -1030,11 +1077,16 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 const auto ws = watchdog.status();
                 health["stalled"] = ws.stalled;
                 if (ws.stalled) {
+                    health["stall_turn_id"] = static_cast<int64_t>(ws.turn_id);
                     health["stall_phase"] = ws.phase;
                     health["stall_detail"] = ws.detail;
                     health["stall_seconds"] = ws.idle_seconds;
+                    if (!fatal) {
+                        health["status"] = "stalled";
+                        health["service_ready"] = false;
+                    }
                 }
-                reply(write, fatal ? "503 Service Unavailable" : "200 OK", health);
+                reply(write, (fatal || ws.stalled) ? "503 Service Unavailable" : "200 OK", health);
             } else if (req->method == "GET" && req->path == "/v1/telemetry") {
                 reply(write, "200 OK", telemetry.snapshot());
             } else if (req->method == "GET" && req->path == "/v1/telemetry/stream") {
@@ -1060,11 +1112,15 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
                 if (!reject_faulted(write, protocol)) {
                     auto pipe = std::make_shared<ResponsePipe>();
-                    const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
+                    std::shared_ptr<Telemetry::Turn> turn = telemetry.enqueue();
+                    const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, turn)});
                     if (queued) {
                         pipe->flush(fd, stop);
                         if (pipe->cancelled.load(std::memory_order_relaxed)) queue.discard_cancelled();
-                    } else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
+                    } else {
+                        turn->discard();
+                        error(write, "503 Service Unavailable", "Inference queue is full", protocol);
+                    }
                 }
             } else error(write, "404 Not Found", "Unknown route", protocol);
         } catch (const http::PayloadTooLarge& e) {

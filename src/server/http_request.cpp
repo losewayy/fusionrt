@@ -38,6 +38,17 @@ RequestHead parse_request_head(std::string_view text, std::optional<agent::Proto
         std::transform(name.begin(), name.end(), name.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (name == "transfer-encoding") throw std::invalid_argument("Use Content-Length for the request body");
+        if (name == "expect") {
+            const size_t begin = line.find_first_not_of(" \t", colon + 1);
+            const size_t last = line.find_last_not_of(" \t\r");
+            if (begin != std::string::npos && begin <= last) {
+                std::string value = line.substr(begin, last - begin + 1);
+                std::transform(value.begin(), value.end(), value.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (version == "HTTP/1.1" && value == "100-continue") request.expect_continue = true;
+            }
+            continue;
+        }
         if (name != "content-length") continue;
         const size_t begin = line.find_first_not_of(" \t", colon + 1);
         const size_t last = line.find_last_not_of(" \t\r");

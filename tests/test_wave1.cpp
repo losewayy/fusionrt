@@ -7,6 +7,9 @@
 #include "../src/core/cpu_moe.h"
 #include "../src/models/vulkan_vision_rows.h"
 #include "../src/server/http_server.h"
+#include "../src/server/http_request.h"
+#include "../src/server/stall_watchdog.h"
+#include "../src/server/telemetry.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
 #include "../src/models/cuda_prefill_progress.h"
@@ -855,6 +858,302 @@ void test_vulkan_dense_kv_reset() {
 }
 #endif
 
+void test_wave2_rc4_server_contracts() {
+    using namespace std::chrono_literals;
+    using namespace fusionrt::http;
+    [[maybe_unused]] SocketRuntime sockets;
+
+    // D3: Expect: 100-continue header parsing (case-insensitive, HTTP/1.1 only).
+    {
+        std::optional<agent::Protocol> proto;
+        const auto h11 = parse_request_head(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nExpect: 100-Continue", proto);
+        require(h11.expect_continue && h11.content_length == 10 && h11.path == "/v1/completions",
+                "HTTP/1.1 Expect: 100-Continue must set expect_continue");
+        const auto h10 = parse_request_head(
+            "POST /v1/completions HTTP/1.0\r\nHost: localhost\r\nContent-Length: 10\r\nExpect: 100-continue", proto);
+        require(!h10.expect_continue, "HTTP/1.0 must not advertise 100-continue");
+        const auto plain = parse_request_head(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10", proto);
+        require(!plain.expect_continue, "Request without Expect header must not set expect_continue");
+    }
+
+    // D4: Telemetry::Turn::discard() must not record fake cancelled/finished rows.
+    // D9: 1-token completions with stats.decode_ms == 0 must omit stale decode_ms.
+    {
+        Telemetry tel;
+        {
+            auto rejected = tel.enqueue();
+            rejected->discard();
+            rejected->discard();
+        }
+        auto snap = tel.snapshot();
+        auto totals = snap.at("totals").as_object();
+        require(snap.at("active").as_array().empty() &&
+                snap.at("recent").as_array().empty() &&
+                totals.at("finished").as_int() == 0 &&
+                totals.at("completed").as_int() == 0,
+                "discard() must omit unadmitted turns from recent and totals");
+
+        auto single = tel.enqueue();
+        single->prepare();
+        single->prefill(16);
+        single->prefilled(16, 0, -1);
+        GenerationStats stats;
+        stats.prompt_tokens = 16;
+        stats.prefilled_tokens = 16;
+        stats.prefill_ms = 5.0;
+        stats.prefill_tok_per_s = 3200.0;
+        stats.generated_tokens = 1;
+        stats.decode_ms = 0.0;
+        single->token(stats);
+        std::this_thread::sleep_for(5ms);
+        single->result(stats, 0);
+        single->finish("completed");
+        snap = tel.snapshot();
+        const auto& ended = snap.at("recent").as_array().front().as_object();
+        require(!ended.contains("decode_ms") && !ended.contains("decode_tok_s"),
+                "1-token completion with zero decode_ms must not emit stale wall-time decode_ms");
+    }
+
+    // D5: Per-turn StallWatchdog tracking — busy turn B must not mask hung turn A.
+    {
+        StallWatchdog dog(1);
+        dog.begin(10, "prefill");
+        std::this_thread::sleep_for(120ms);
+        dog.begin(20, "decode");
+        const auto deadline = Clock::now() + 3s;
+        while (Clock::now() < deadline) {
+            dog.beat(20, "decode", 99);
+            if (dog.status().stalled) break;
+            std::this_thread::sleep_for(100ms);
+        }
+        auto st = dog.status();
+        require(st.stalled && st.turn_id == 10 && std::string_view(st.phase) == "prefill",
+                "Busy turn B must not mask stalled turn A");
+        dog.end(20);
+        st = dog.status();
+        require(st.stalled && st.turn_id == 10 && std::string_view(st.phase) == "prefill",
+                "Ending turn B must preserve stalled turn A");
+        dog.end(10);
+        st = dog.status();
+        require(!st.stalled && st.turn_id == 0 && std::string_view(st.phase) == "idle",
+                "Ending last turn must reset watchdog to idle");
+    }
+
+    // D1, D3 (loopback), D6, D7, D9 (CORS on /v1/telemetry/stream).
+    struct EnvGuard {
+        std::optional<std::string> prev;
+        EnvGuard(const char* name, const char* value) {
+            if (const char* old = std::getenv(name)) prev = old;
+#ifdef _WIN32
+            (void)_putenv_s(name, value);
+#else
+            (void)setenv(name, value, 1);
+#endif
+        }
+        ~EnvGuard() {
+#ifdef _WIN32
+            (void)_putenv_s("FUSIONRT_WATCHDOG_S", prev ? prev->c_str() : "");
+#else
+            if (prev) (void)setenv("FUSIONRT_WATCHDOG_S", prev->c_str(), 1);
+            else (void)unsetenv("FUSIONRT_WATCHDOG_S");
+#endif
+        }
+    } watchdog_env("FUSIONRT_WATCHDOG_S", "1");
+
+    auto run_mock = [&](ServeSpeculation spec, auto&& test_fn) {
+        BpeTokenizer tokenizer;
+        tokenizer.init_byte_fallback();
+        HybridModelConfig cfg;
+        cfg.dense.max_seq_len = 256;
+        cfg.vocab_size = tokenizer.vocab_size();
+        std::atomic_bool release_hang{false};
+        ServeBackend backend{};
+        backend.backend_name = "mock";
+        backend.max_context = cfg.dense.max_seq_len;
+        backend.slots = 1;  // Effective scheduler slots = 1 while health reports configured = 4.
+        backend.health = [&] {
+            auto h = http::health_body("rc4", cfg, 4, cfg.dense.max_seq_len, {});
+            h["kv_dtype"] = "mock";
+            return h;
+        };
+        backend.generate = [&](const std::vector<int32_t>& prompt, int limit, GenerationStats& stats,
+                               const GenerationOptions& opts) {
+            const auto text = tokenizer.decode(prompt);
+            stats.prompt_tokens = static_cast<int>(prompt.size());
+            if (opts.on_prefill && !opts.on_prefill(stats.prompt_tokens, 0)) {
+                stats.cancelled = true;
+                return;
+            }
+            if (text.find("hang") != std::string::npos) {
+                while (!release_hang.load(std::memory_order_acquire) &&
+                       !(opts.cancel && opts.cancel->load(std::memory_order_relaxed))) {
+                    std::this_thread::sleep_for(20ms);
+                }
+            }
+            if (text.find("scratch") != std::string::npos) {
+                stats.draft_fallback = DraftFallback::insufficient_scratch;
+            }
+            const int target = std::min(limit, 2);
+            for (int i = 0; i < target; ++i) {
+                ++stats.generated_tokens;
+                if (opts.on_token && !opts.on_token(static_cast<int32_t>('a'))) break;
+            }
+        };
+        std::promise<int> listening;
+        auto ready = listening.get_future();
+        std::promise<void> exit;
+        auto outcome = exit.get_future();
+        std::jthread server([&](std::stop_token stop) {
+            try {
+                serve_backend_http(backend, cfg, tokenizer, "rc4", "127.0.0.1", 0, {}, spec, stop,
+                                   [&](int port) { listening.set_value(port); });
+                exit.set_value();
+            } catch (...) { exit.set_exception(std::current_exception()); }
+        });
+        require(ready.wait_for(5s) == std::future_status::ready, "RC4 mock HTTP server failed to listen");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<unsigned short>(ready.get()));
+        auto open = [&] {
+            Socket s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            require(connect(s.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Connect RC4 mock");
+            require(set_nonblocking(s.get()), "Nonblocking RC4 mock");
+            return s;
+        };
+        auto read_until = [&](Socket& s, std::chrono::milliseconds timeout, std::string_view marker = {}) {
+            std::string out;
+            char buf[4096];
+            const auto dl = Clock::now() + timeout;
+            while (true) {
+                const int n = receive(s.get(), buf, sizeof(buf), dl, {});
+                require(n >= 0, "RC4 mock read timed out");
+                if (n == 0) break;
+                out.append(buf, static_cast<size_t>(n));
+                if (!marker.empty() && out.find(marker) != std::string::npos) break;
+            }
+            return out;
+        };
+        auto http_get = [&](std::string_view path) {
+            auto s = open();
+            const std::string req = "GET " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            require(send_all(s.get(), req, Clock::now() + 5s, {}), "Send GET");
+            return read_until(s, 5s);
+        };
+        auto http_post = [&](std::string_view path, const std::string& body) {
+            auto s = open();
+            const std::string req = "POST " + std::string(path) +
+                " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            require(send_all(s.get(), req, Clock::now() + 5s, {}), "Send POST");
+            return read_until(s, 5s);
+        };
+        test_fn(open, read_until, http_get, http_post, release_hang);
+        release_hang.store(true, std::memory_order_release);
+        server.request_stop();
+        server.join();
+        outcome.get();
+    };
+
+    ServeSpeculation ngram_spec{};
+    ngram_spec.ngram = 7;
+    run_mock(ngram_spec, [&](auto& open, auto& read_until, auto& http_get, auto& http_post, auto& release_hang) {
+        // D6: slots matches scheduler_slots while configured_slots preserves requested count.
+        const auto health = http_get("/health");
+        require(health.starts_with("HTTP/1.1 200") &&
+                health.find("\"slots\":1") != std::string::npos &&
+                health.find("\"scheduler_slots\":1") != std::string::npos &&
+                health.find("\"configured_slots\":4") != std::string::npos &&
+                health.find("\"continuous_batching\":false") != std::string::npos,
+                "D6: /health slots must match scheduler_slots and expose configured_slots");
+
+        // D9: CORS header on /v1/telemetry/stream.
+        {
+            auto feed = open();
+            const std::string req = "GET /v1/telemetry/stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            require(send_all(feed.get(), req, Clock::now() + 5s, {}), "Send SSE request");
+            const auto hdr = read_until(feed, 5s, "\r\n\r\n");
+            require(hdr.find("Access-Control-Allow-Origin: *") != std::string::npos,
+                    "D9: /v1/telemetry/stream must include Access-Control-Allow-Origin: *");
+        }
+
+        // D3: Expect: 100-continue returns 100 Continue before reading the body.
+        {
+            const std::string body = R"({"prompt":"ok","max_tokens":1})";
+            auto s = open();
+            const std::string hdr = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Expect: 100-continue\r\nContent-Length: " +
+                                    std::to_string(body.size()) + "\r\n\r\n";
+            require(send_all(s.get(), hdr, Clock::now() + 5s, {}), "Send 100-continue headers");
+            const auto cont = read_until(s, 5s, "\r\n\r\n");
+            require(cont.starts_with("HTTP/1.1 100 Continue"),
+                    "D3: server must send HTTP/1.1 100 Continue before body");
+            require(send_all(s.get(), body, Clock::now() + 5s, {}), "Send body after 100 Continue");
+            const auto resp = read_until(s, 5s);
+            require(resp.starts_with("HTTP/1.1 200") &&
+                    resp.find("\"speculative_disabled_reason\":\"single_token\"") != std::string::npos,
+                    "D3/D7: 100-continue body must complete with single_token reason");
+        }
+
+        // D3: 5 slow oversized headers (> 256 MiB declared) must not block tiny requests.
+        {
+            std::vector<Socket> slow;
+            const std::string huge_hdr = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                         "Content-Length: 67108864\r\n\r\n";
+            for (int i = 0; i < 5; ++i) {
+                auto s = open();
+                require(send_all(s.get(), huge_hdr, Clock::now() + 5s, {}), "Send huge slow header");
+                slow.push_back(std::move(s));
+            }
+            require(http_get("/health").starts_with("HTTP/1.1 200"),
+                    "D3: slow oversized headers must not block /health");
+            require(http_post("/v1/completions", R"({"prompt":"ok","max_tokens":1})").starts_with("HTTP/1.1 200"),
+                    "D3: slow oversized headers must not block small POST requests");
+        }
+
+        // D7: specific fallback reasons when speculation is enabled.
+        const auto scratch_resp = http_post("/v1/completions", R"({"prompt":"scratch","max_tokens":4})");
+        require(scratch_resp.find("\"speculative_disabled_reason\":\"insufficient_scratch\"") != std::string::npos,
+                "D7: insufficient_scratch must propagate to diagnostics");
+        const auto skip_resp = http_post("/v1/completions", R"({"prompt":"skip","max_tokens":4})");
+        require(skip_resp.find("\"speculative_disabled_reason\":\"not_activated\"") != std::string::npos,
+                "D7: enabled-but-inactive speculation must not report disabled");
+
+        // D1: /health returns HTTP 503 with status=stalled when watchdog trips.
+        auto hung = open();
+        const std::string hang_body = R"({"prompt":"hang","max_tokens":2})";
+        const std::string hang_req = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                     std::to_string(hang_body.size()) + "\r\n\r\n" + hang_body;
+        require(send_all(hung.get(), hang_req, Clock::now() + 5s, {}), "Send hang request");
+        bool saw_503_stalled = false;
+        const auto dl = Clock::now() + 12s;
+        while (Clock::now() < dl) {
+            const auto h = http_get("/health");
+            if (h.starts_with("HTTP/1.1 503") &&
+                h.find("\"status\":\"stalled\"") != std::string::npos &&
+                h.find("\"service_ready\":false") != std::string::npos &&
+                h.find("\"stall_turn_id\"") != std::string::npos) {
+                saw_503_stalled = true;
+                break;
+            }
+            std::this_thread::sleep_for(250ms);
+        }
+        release_hang.store(true, std::memory_order_release);
+        require(saw_503_stalled, "D1: /health must return 503 status=stalled when a turn stalls");
+        (void)read_until(hung, 5s);
+    });
+
+    // D7: when speculation is truly disabled, diagnostics still reports "disabled".
+    run_mock(ServeSpeculation{}, [&](auto&, auto&, auto&, auto& http_post, auto&) {
+        const auto resp = http_post("/v1/completions", R"({"prompt":"ok","max_tokens":4})");
+        require(resp.find("\"speculative_disabled_reason\":\"disabled\"") != std::string::npos,
+                "D7: unconfigured speculation must report disabled");
+    });
+
+    std::cout << "  [PASS] Wave 2 RC-4 server reliability (D1/D3/D4/D5/D6/D7/D9)\n";
+}
+
 }  // namespace
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -873,6 +1172,7 @@ void test_wave1_inputs() {
     test_http_response_pipe_budget();
     test_profile_discovery();
     test_auto_mmproj_identity();
+    test_wave2_rc4_server_contracts();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
                           .l2_bytes = 32 * 1024 * 1024};
     cost_detail::MmqResidency residency{65536, 48, 16, 1024};

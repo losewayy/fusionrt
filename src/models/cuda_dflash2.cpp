@@ -537,7 +537,8 @@ DraftObservation CudaDFlash2::observe(CudaContext& ctx, int position, int rows) 
     if (kept_rows <= g().width) {
         return {g().target_layers, observed_.slice_dim0(0, kept_rows), skipped_rows_};
     }
-    const size_t need = static_cast<size_t>(kept_rows) * static_cast<size_t>(feature_width()) * sizeof(float);
+    const size_t row_bytes = static_cast<size_t>(feature_width()) * sizeof(float);
+    const size_t need = static_cast<size_t>(kept_rows) * row_bytes;
     const size_t trunk_reserve = std::max<size_t>(
         48ULL << 20, static_cast<size_t>(std::min(rows, 4096)) * 72ULL * 1024ULL);
     auto& arena = ctx.scratch_arena();
@@ -547,10 +548,50 @@ DraftObservation CudaDFlash2::observe(CudaContext& ctx, int position, int rows) 
         prefill_observed_in_scratch_ = true;
         return {g().target_layers, prefill_observed_, skipped_rows_};
     }
-    prefill_observed_ = Tensor::make_contiguous({kept_rows, feature_width()}, DType::F32, Backend::CUDA);
-    FUSIONRT_CUDA_CHECK(cudaMalloc(&prefill_observed_ptr_, prefill_observed_.nbytes()));
-    prefill_observed_.data = prefill_observed_ptr_;
-    return {g().target_layers, prefill_observed_, skipped_rows_};
+    void* ptr = nullptr;
+    auto status = cudaMalloc(&ptr, need);
+    if (status == cudaSuccess) {
+        prefill_observed_ptr_ = ptr;
+        prefill_observed_ = Tensor::make_contiguous({kept_rows, feature_width()}, DType::F32, Backend::CUDA);
+        prefill_observed_.data = prefill_observed_ptr_;
+        return {g().target_layers, prefill_observed_, skipped_rows_};
+    }
+    if (status != cudaErrorMemoryAllocation) FUSIONRT_CUDA_CHECK(status);
+    (void)cudaGetLastError();
+
+    // Out of VRAM for the full observation window: shrink toward what fits
+    // (scratch first, then halved cudaMalloc, finally the persistent ring buffer).
+    if (avail > trunk_reserve) {
+        const int scratch_rows = static_cast<int>((avail - trunk_reserve) / row_bytes);
+        if (scratch_rows > g().width) {
+            const int shrunk = std::min(kept_rows, scratch_rows);
+            skipped_rows_ = rows - shrunk;
+            std::clog << "warning: DFlash 2 observe OOM for " << kept_rows
+                      << " rows; shrinking to " << shrunk << " scratch rows\n";
+            prefill_observed_ = cuda_scratch(ctx, {shrunk, feature_width()});
+            prefill_observed_in_scratch_ = true;
+            return {g().target_layers, prefill_observed_, skipped_rows_};
+        }
+    }
+    for (int shrunk = kept_rows / 2; shrunk > g().width; shrunk /= 2) {
+        status = cudaMalloc(&ptr, static_cast<size_t>(shrunk) * row_bytes);
+        if (status == cudaSuccess) {
+            skipped_rows_ = rows - shrunk;
+            std::clog << "warning: DFlash 2 observe OOM for " << kept_rows
+                      << " rows; shrinking to " << shrunk << " device rows\n";
+            prefill_observed_ptr_ = ptr;
+            prefill_observed_ = Tensor::make_contiguous({shrunk, feature_width()}, DType::F32, Backend::CUDA);
+            prefill_observed_.data = prefill_observed_ptr_;
+            return {g().target_layers, prefill_observed_, skipped_rows_};
+        }
+        if (status != cudaErrorMemoryAllocation) FUSIONRT_CUDA_CHECK(status);
+        (void)cudaGetLastError();
+    }
+    const int fallback_rows = std::min(rows, g().width);
+    skipped_rows_ = rows - fallback_rows;
+    std::clog << "warning: DFlash 2 observe OOM for " << kept_rows
+              << " rows; falling back to " << fallback_rows << " persistent ring rows\n";
+    return {g().target_layers, observed_.slice_dim0(0, fallback_rows), skipped_rows_};
 }
 
 void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<const int32_t> tokens) {

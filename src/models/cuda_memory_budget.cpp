@@ -6,6 +6,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <dxgi1_4.h>
 #include <nvml.h>
 #if __has_include(<d3dkmthk.h>)
@@ -50,35 +52,154 @@ public:
         if (module_) FreeLibrary(module_);
     }
 
-    std::optional<size_t> free_bytes(const cudaDeviceProp& props) const {
-        if (!memory_info_) return std::nullopt;
+    bool available() const noexcept { return memory_info_ != nullptr; }
+
+    nvmlDevice_t get_device(const cudaDeviceProp& props) const noexcept {
+        if (!device_by_pci_) return nullptr;
         char pci[] = "00000000:00:00.0";
         std::snprintf(pci, sizeof(pci), "%08x:%02x:%02x.0", static_cast<unsigned>(props.pciDomainID),
                       static_cast<unsigned>(props.pciBusID), static_cast<unsigned>(props.pciDeviceID));
         nvmlDevice_t device{};
+        if (device_by_pci_(pci, &device) != NVML_SUCCESS) return nullptr;
+        return device;
+    }
+
+    std::optional<size_t> query_free(nvmlDevice_t device) const noexcept {
+        if (!memory_info_ || !device) return std::nullopt;
         nvmlMemory_t memory{};
-        if (device_by_pci_(pci, &device) != NVML_SUCCESS || memory_info_(device, &memory) != NVML_SUCCESS ||
+        if (memory_info_(device, &memory) != NVML_SUCCESS ||
             !memory.total || memory.free > memory.total) return std::nullopt;
         return static_cast<size_t>(memory.free);
     }
 };
 
-std::optional<fit_offload::WddmMemory> query_segment(const cudaDeviceProp& props, DXGI_MEMORY_SEGMENT_GROUP segment) {
-    if (!props.luidDeviceNodeMask) return std::nullopt;
-    LUID luid{};
-    static_assert(sizeof(luid) == sizeof(props.luid));
-    std::memcpy(&luid, props.luid, sizeof(luid));
-    IDXGIFactory4* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return std::nullopt;
-    IDXGIAdapter3* adapter = nullptr;
-    const auto found = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
-    factory->Release();
-    if (FAILED(found)) return std::nullopt;
-    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
-    const auto queried = adapter->QueryVideoMemoryInfo(std::countr_zero(props.luidDeviceNodeMask), segment, &memory);
-    adapter->Release();
-    if (FAILED(queried)) return std::nullopt;
-    return fit_offload::WddmMemory{static_cast<size_t>(memory.Budget), static_cast<size_t>(memory.CurrentUsage)};
+class DeviceBudgetCache {
+    struct Entry {
+        bool props_valid = false;
+        cudaDeviceProp props{};
+        bool luid_valid = false;
+        LUID luid{};
+        uint32_t luid_node_index = 0;
+        nvmlDevice_t nvml_device = nullptr;
+        IDXGIAdapter3* dxgi_adapter = nullptr;
+    };
+
+    NvmlMemoryQuery nvml_;
+    std::mutex mutex_;
+    std::unordered_map<int, Entry> entries_;
+
+    bool ensure_props_locked(int device_id, Entry& entry) noexcept {
+        if (entry.props_valid) return true;
+        if (cudaGetDeviceProperties(&entry.props, device_id) != cudaSuccess) return false;
+        entry.props_valid = true;
+        if (entry.props.luidDeviceNodeMask) {
+            static_assert(sizeof(entry.luid) == sizeof(entry.props.luid));
+            std::memcpy(&entry.luid, entry.props.luid, sizeof(entry.luid));
+            entry.luid_node_index = std::countr_zero(entry.props.luidDeviceNodeMask);
+            entry.luid_valid = true;
+        }
+        return true;
+    }
+
+    bool ensure_luid_locked(int device_id, Entry& entry) noexcept {
+        if (entry.luid_valid) return true;
+        if (ensure_props_locked(device_id, entry) && entry.luid_valid) return true;
+        unsigned mask = 0;
+        if (cuDeviceGetLuid(reinterpret_cast<char*>(&entry.luid), &mask, device_id) != CUDA_SUCCESS || !mask)
+            return false;
+        entry.luid_node_index = std::countr_zero(mask);
+        entry.luid_valid = true;
+        return true;
+    }
+
+    bool ensure_dxgi_adapter_locked(Entry& entry) noexcept {
+        if (entry.dxgi_adapter) return true;
+        if (!entry.luid_valid) return false;
+        IDXGIFactory4* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+        IDXGIAdapter3* adapter = nullptr;
+        const auto found = factory->EnumAdapterByLuid(entry.luid, IID_PPV_ARGS(&adapter));
+        factory->Release();
+        if (FAILED(found) || !adapter) return false;
+        entry.dxgi_adapter = adapter;
+        return true;
+    }
+
+    std::optional<fit_offload::WddmMemory> query_segment_locked(Entry& entry, DXGI_MEMORY_SEGMENT_GROUP segment) noexcept {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_dxgi_adapter_locked(entry)) return std::nullopt;
+            DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+            const auto queried = entry.dxgi_adapter->QueryVideoMemoryInfo(entry.luid_node_index, segment, &memory);
+            if (SUCCEEDED(queried)) {
+                return fit_offload::WddmMemory{static_cast<size_t>(memory.Budget), static_cast<size_t>(memory.CurrentUsage)};
+            }
+            entry.dxgi_adapter->Release();
+            entry.dxgi_adapter = nullptr;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<size_t> query_nvml_free_locked(Entry& entry) noexcept {
+        if (!nvml_.available() || !entry.props_valid) return std::nullopt;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!entry.nvml_device) {
+                entry.nvml_device = nvml_.get_device(entry.props);
+                if (!entry.nvml_device) return std::nullopt;
+            }
+            if (auto free = nvml_.query_free(entry.nvml_device)) return free;
+            entry.nvml_device = nullptr;
+        }
+        return std::nullopt;
+    }
+
+public:
+    DeviceBudgetCache() = default;
+    DeviceBudgetCache(const DeviceBudgetCache&) = delete;
+    DeviceBudgetCache& operator=(const DeviceBudgetCache&) = delete;
+    ~DeviceBudgetCache() {
+        for (auto& [id, entry] : entries_) {
+            (void)id;
+            if (entry.dxgi_adapter) {
+                entry.dxgi_adapter->Release();
+                entry.dxgi_adapter = nullptr;
+            }
+        }
+    }
+
+    bool sample_wddm(int device_id, bool& uses_wddm, std::optional<size_t>& nvml_free,
+                     std::optional<fit_offload::WddmMemory>& wddm) {
+        std::lock_guard lock(mutex_);
+        auto& entry = entries_[device_id];
+        if (!ensure_props_locked(device_id, entry)) return false;
+        uses_wddm = !entry.props.tccDriver;
+        if (!uses_wddm) return true;
+        nvml_free = query_nvml_free_locked(entry);
+        if (auto local = query_segment_locked(entry, DXGI_MEMORY_SEGMENT_GROUP_LOCAL); local && local->budget)
+            wddm = local;
+        return true;
+    }
+
+    bool query_luid(int device_id, LUID& out_luid) {
+        std::lock_guard lock(mutex_);
+        auto& entry = entries_[device_id];
+        if (!ensure_luid_locked(device_id, entry)) return false;
+        out_luid = entry.luid;
+        return true;
+    }
+
+    std::optional<fit_offload::WddmMemory> query_nonlocal(int device_id) {
+        std::lock_guard lock(mutex_);
+        auto& entry = entries_[device_id];
+        if (!ensure_props_locked(device_id, entry) || entry.props.tccDriver)
+            return std::nullopt;
+        // A reported zero budget leaves no room for pinned experts.
+        return query_segment_locked(entry, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+    }
+};
+
+DeviceBudgetCache& budget_cache() {
+    static DeviceBudgetCache cache;
+    return cache;
 }
 
 }  // namespace
@@ -93,14 +214,7 @@ CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required) {
     if (required) FUSIONRT_CUDA_CHECK(status);
     if (status != cudaSuccess) return sample;
 #ifdef _WIN32
-    cudaDeviceProp props{};
-    if (cudaGetDeviceProperties(&props, ctx.info().device_id) != cudaSuccess) return sample;
-    sample.uses_wddm = !props.tccDriver;
-    if (!sample.uses_wddm) return sample;
-    static const NvmlMemoryQuery nvml;
-    sample.nvml_free = nvml.free_bytes(props);
-    if (auto local = query_segment(props, DXGI_MEMORY_SEGMENT_GROUP_LOCAL); local && local->budget)
-        sample.wddm = local;
+    budget_cache().sample_wddm(ctx.info().device_id, sample.uses_wddm, sample.nvml_free, sample.wddm);
 #else
     (void)ctx;
 #endif
@@ -110,9 +224,7 @@ CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required) {
 std::optional<size_t> cuda_local_demotion(const CudaContext& ctx) {
 #if defined(_WIN32) && defined(DXGKDDI_INTERFACE_VERSION_WDDM2_1) && DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_1
     D3DKMT_QUERYSTATISTICS q{};
-    unsigned mask = 0;
-    if (cuDeviceGetLuid(reinterpret_cast<char*>(&q.AdapterLuid), &mask, ctx.info().device_id) != CUDA_SUCCESS ||
-        !mask) return std::nullopt;
+    if (!budget_cache().query_luid(ctx.info().device_id, q.AdapterLuid)) return std::nullopt;
     q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP;
     q.hProcess = GetCurrentProcess();
     q.QueryProcessSegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
@@ -131,11 +243,7 @@ std::optional<size_t> cuda_local_demotion(const CudaContext& ctx) {
 
 std::optional<fit_offload::WddmMemory> query_wddm_nonlocal_memory(int device_id) {
 #ifdef _WIN32
-    cudaDeviceProp props{};
-    if (cudaGetDeviceProperties(&props, device_id) != cudaSuccess || props.tccDriver)
-        return std::nullopt;
-    // A reported zero budget leaves no room for pinned experts.
-    return query_segment(props, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+    return budget_cache().query_nonlocal(device_id);
 #else
     (void)device_id;
     return std::nullopt;

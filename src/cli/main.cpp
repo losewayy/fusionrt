@@ -97,9 +97,9 @@ void print_usage(std::string_view command = {}) {
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
-                           "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
+                           "  [--moe-gpu-experts N] [--moe-pcie-frac auto|0..1] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
                            "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE|--no-moe-fprof] [--save-moe-fprof FILE]\n"
-                           "  [--vram-reserve-mib N] [--ram-reserve-mib N] (extra placement reserves; default 0)\n"
+                           "  [--ngram-table FILE] [--vram-reserve-mib N] [--ram-reserve-mib N] (extra placement reserves; default 0)\n"
                            "  [--pin-l2 auto|0|GiB|--no-pin-l2] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -127,7 +127,7 @@ void print_usage(std::string_view command = {}) {
         << sampling << seed_option << chat_options << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
         << sampling << seed_option << chat_options << placement;
-    if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
+    if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N (default 4096)] [--slots N]\n"
         << "  [--dashboard-port N] (extra read-only loopback port for the bundled dashboard)\n"
         << "  [--max-identical-token-run N] (abort identical-token loop after N tokens; 0 disables, default 256)\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj PATH|--no-mmproj] [--image PATH]...\n" << vision_source
@@ -365,25 +365,25 @@ struct CudaPlacementOptions {
             fit_explicit = specified = cuda_only = true;
             return true;
         }
-        if (option == "--moe-dynamic-cache") return specified = dynamic_cache = true;
-        if (option == "--moe-global-arena") return specified = global_arena = true;
+        if (option == "--moe-dynamic-cache") return specified = cuda_only = dynamic_cache = true;
+        if (option == "--moe-global-arena") return specified = cuda_only = global_arena = true;
         if (option == "--no-moe-global-arena") {
             global_arena = false;
-            return specified = true;
+            return specified = cuda_only = true;
         }
         if (option == "--no-moe-fprof") {
             no_heat_profile = true;
             heat_profile.clear();
-            return specified = true;
+            return specified = cuda_only = true;
         }
         if (option == "--no-pin-l2") {
             pin_l2_gib = 0;
             return specified = cuda_only = true;
         }
-        if (option == "--hc8") return specified = hc8 = true;
+        if (option == "--hc8") return specified = cuda_only = hc8 = true;
         if (option == "--no-hc8") {
             hc8 = false;
-            return specified = true;
+            return specified = cuda_only = true;
         }
         if (option == "--mtp-draft-q2") return specified = cuda_only = mtp_draft_q2 = true;
         return false;
@@ -1233,7 +1233,13 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             model.set_moe_gpu_experts(ctx, placement.experts);
             model.enable_native_mtp(ctx, speculative.mtp);
             BpeTokenizer tokenizer;
-            load_tokenizer(tokenizer, path);
+            int trained_context = 0;
+            load_tokenizer(tokenizer, path, &trained_context);
+            if (trained_context > 0 && max_seq < trained_context) {
+                std::clog << "note: --max-seq " << max_seq
+                          << " is below model context_length " << trained_context
+                          << "; pass --max-seq N to expand\n";
+            }
             apply_chat_template_cli(tokenizer, chat_template_name, chat_template_file);
             const auto draft = load_vulkan_draft(ctx, tokenizer, speculative, max_seq);
             load_vulkan_model(ctx, model, path, max_seq);
@@ -1276,10 +1282,13 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     // The eager server can parse the independent tokenizer JSON in parallel
     // with CUDA initialization. An external draft needs the vocabulary first.
     BpeTokenizer tokenizer;
+    int trained_context = 0;
     std::future<void> vocabulary;
     if (cmd == "serve" && !lazy && !preflight && speculative.draft_path.empty() && !is_gguf(path)) {
         try {
-            vocabulary = std::async(std::launch::async, [&tokenizer, &path] { load_tokenizer(tokenizer, path); });
+            vocabulary = std::async(std::launch::async, [&tokenizer, &path, &trained_context] {
+                load_tokenizer(tokenizer, path, &trained_context);
+            });
         } catch (const std::system_error&) {
             // Fall back to the normal synchronous load if no thread is available.
         } catch (const std::bad_alloc&) {
@@ -1343,7 +1352,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         std::cout << JsonValue(cuda_placement_json(report)).dump(0) << '\n';
         return 0;
     }
-    if (cmd != "inspect" && !vocabulary.valid()) load_tokenizer(tokenizer, path);
+    if (cmd != "inspect" && !vocabulary.valid()) load_tokenizer(tokenizer, path, &trained_context);
     std::unique_ptr<FusionModel> draft;
     std::unique_ptr<VisionEncoder> vision;
     auto load_cuda_assets = [&] {
@@ -1366,6 +1375,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "serve" || !lazy) load_cuda_assets();
     if (vocabulary.valid()) vocabulary.get();
     if (cmd == "serve" || cmd == "chat") apply_chat_template_cli(tokenizer, chat_template_name, chat_template_file);
+    if (cmd == "serve" && trained_context > 0 && max_seq < trained_context) {
+        std::clog << "note: --max-seq " << max_seq
+                  << " is below model context_length " << trained_context
+                  << "; pass --max-seq N to expand\n";
+    }
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;

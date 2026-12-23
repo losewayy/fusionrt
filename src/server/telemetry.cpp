@@ -166,6 +166,15 @@ void Telemetry::Turn::finish(const char* phase, const char* error_category) {
     owner_.changed_.notify_all();
 }
 
+void Telemetry::Turn::discard() {
+    if (finished_) return;
+    std::lock_guard lock(owner_.mutex_);
+    owner_.active_.erase(row_);
+    finished_ = true;
+    ++owner_.epoch_;
+    owner_.changed_.notify_all();
+}
+
 JsonObject Telemetry::Row::json(Time now) const {
     const auto at = end == Time{} ? now : end;
     JsonObject out{{"id", static_cast<int64_t>(id)}, {"phase", phase}, {"elapsed_ms", ms(at - admitted)},
@@ -234,6 +243,8 @@ JsonObject Telemetry::Row::json(Time now) const {
         if (s.decode_ms > 0) {
             out["decode_ms"] = s.decode_ms;
             if (s.generated_tokens > 1) out["decode_tok_s"] = s.decode_tok_per_s;
+        } else {
+            out.erase("decode_ms");
         }
     }
     return out;
@@ -283,7 +294,11 @@ JsonObject Telemetry::snapshot() const {
 
 void Telemetry::stream(SocketHandle fd, std::stop_token stop) const {
     auto send = [&](std::string_view bytes) { return send_all(fd, bytes, Clock::now() + 2s, stop); };
-    if (!send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+    if (!send("HTTP/1.1 200 OK\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+              "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+              "Content-Type: text/event-stream\r\nCache-Control: no-store\r\n"
               "X-Accel-Buffering: no\r\nConnection: close\r\n\r\nretry: 1000\n\n")) return;
     std::optional<uint64_t> seen;
     uint64_t epoch = 0;

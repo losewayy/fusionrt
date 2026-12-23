@@ -35,6 +35,8 @@ public:
         void token(const GenerationStats& live, int resident = -1);
         void result(const GenerationStats& stats, int reasoning_tokens);
         void finish(const char* phase, const char* error_category = nullptr);
+        // Remove an unadmitted turn (e.g. 503 queue_full) without counting it as finished/cancelled.
+        void discard();
     private:
         friend class Telemetry;
         Turn(Telemetry& owner, std::list<Row>::iterator row) : owner_(owner), row_(row) {}

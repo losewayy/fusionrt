@@ -15,6 +15,7 @@ inline constexpr size_t max_request_body = 64 * 1024 * 1024;
 struct RequestHead {
     std::string method, path;
     size_t content_length = 0;
+    bool expect_continue = false;
 };
 
 struct PayloadTooLarge : std::invalid_argument {
