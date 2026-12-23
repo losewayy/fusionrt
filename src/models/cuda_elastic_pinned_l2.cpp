@@ -316,6 +316,7 @@ void ElasticPinnedL2::release() {
     stores_.clear();
     retry_available_ = 0;
     eviction_guard_ = 0;
+    post_trim_avail_ = 0;
     slabs_.clear();
     swap_spare_slab_ = {};
     swap_free_slots_.clear();
@@ -501,10 +502,30 @@ bool ElasticPinnedL2::trim_due(size_t available, bool simulated) const {
     return pressure_locked(available, simulated).release(tail.allocation_bytes);
 }
 
+void ElasticPinnedL2::maybe_clear_eviction_guard_locked(size_t available) const {
+    if (eviction_guard_ == 0 || !budget_) return;
+    const size_t min_hysteresis = bytes_for_slots(kTrickleSlabSlots);
+    if (!pin_l2_eviction_guard_recovered(available, floor_bytes_, post_trim_avail_,
+                                         eviction_guard_, min_hysteresis)) {
+        return;
+    }
+    budget_->eviction_slack.fetch_sub(eviction_guard_);
+    eviction_guard_ = 0;
+    post_trim_avail_ = 0;
+}
+
+void ElasticPinnedL2::maybe_clear_eviction_guard(size_t available) const {
+    if (!budget_) return;
+    std::lock_guard lock(mu_);
+    maybe_clear_eviction_guard_locked(available);
+}
+
 bool ElasticPinnedL2::maintenance_due() const {
     if (!enabled()) return false;
     const size_t available = budget_->available();
-    return available && (trim_due(available, false) || refill_bytes(available));
+    if (!available) return false;
+    maybe_clear_eviction_guard(available);
+    return trim_due(available, false) || refill_bytes(available);
 }
 
 bool ElasticPinnedL2::refill(std::vector<PinL2Candidate> candidates) {
@@ -514,6 +535,7 @@ bool ElasticPinnedL2::refill(std::vector<PinL2Candidate> candidates) {
     std::unique_lock admission(budget_->admission, std::try_to_lock);
     if (!admission) return false;
     const size_t avail = budget_->available();
+    if (avail) maybe_clear_eviction_guard(avail);
     const size_t grant = refill_bytes(avail);
     if (!grant) return false;
     stop_worker();
@@ -571,9 +593,12 @@ bool ElasticPinnedL2::spare_busy_locked() const {
     return false;
 }
 
-size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated) {
+size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated,
+                                          TrimOutcome* outcome) {
+    if (outcome) *outcome = TrimOutcome::none;
     if (!enabled()) return 0;
     size_t avail = force_simulated ? simulated_avail_bytes : budget_->available();
+    if (avail) maybe_clear_eviction_guard(avail);
     if (!trim_due(avail, force_simulated)) return 0;
 
     if (!force_simulated) {
@@ -583,6 +608,7 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
         // check as the inference path before touching the working set.
         elastic_host::reclaim_after_inference_phase();
         avail = budget_->available();
+        if (avail) maybe_clear_eviction_guard(avail);
         if (!trim_due(avail, false)) return 0;
     }
 
@@ -592,6 +618,7 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
 
     if (!force_simulated) {
         avail = budget_->available();
+        if (avail) maybe_clear_eviction_guard(avail);
         if (!avail || avail >= floor_bytes_) return 0;
     }
     std::lock_guard lock(mu_);
@@ -605,6 +632,7 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
             if (!revoke_registration(tail)) return 0;
             for (int i = 0; i < tail.count; ++i)
                 slot_pinned_[static_cast<size_t>(tail.slot_begin + i)].store(0, std::memory_order_release);
+            if (outcome) *outcome = TrimOutcome::unpinned;
             return 0;
         }
     }
@@ -677,7 +705,11 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
         if (slack > eviction_guard_) budget_->eviction_slack.fetch_add(slack - eviction_guard_);
         if (slack < eviction_guard_) budget_->eviction_slack.fetch_sub(eviction_guard_ - slack);
         eviction_guard_ = slack;
+        post_trim_avail_ = freed_bytes > std::numeric_limits<size_t>::max() - avail
+            ? std::numeric_limits<size_t>::max()
+            : avail + freed_bytes;
         retry_available_ = 0;
+        if (outcome) *outcome = TrimOutcome::evicted;
         target_slots_.store(ready_slots(), std::memory_order_release);
         std::clog << "MoE elastic pinned L2 trim: freed_slabs=" << freed_slabs
                   << " freed_mib=" << (freed_bytes >> 20)

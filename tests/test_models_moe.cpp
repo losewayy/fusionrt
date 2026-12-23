@@ -1776,6 +1776,12 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         available.fetch_sub(unit);
         require(other.ready_slots() == 1 && !l2.maintenance_due() && !other.maintenance_due(),
                 "A partial refill must still leave the observed eviction slack untouched");
+        // B4: once independent host RAM recovery clears floor + guard + hysteresis,
+        // maintenance_due() must release eviction_slack so sibling pools are not starved.
+        require(budget->eviction_slack.load() > 0, "Expected non-zero eviction_slack before host recovery");
+        available.store(floor + budget->eviction_slack.load() + ElasticPinnedL2::kSlabSlots * unit);
+        require(l2.maintenance_due() && budget->eviction_slack.load() == 0,
+                "Independent host RAM recovery must clear PinL2HostBudget::eviction_slack");
     }
     l2.release();
     require(!budget->eviction_slack.load(), "A released pool cannot leave its trim charged");
@@ -1873,13 +1879,17 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     budget->unregister_pages = cuda_host_unregister;
     if (floor > anon_floor) {
         available.store(floor - 1);
-        require(l2.maintenance_due() && !l2.trim_if_pressured() &&
+        ElasticPinnedL2::TrimOutcome unpin_outcome = ElasticPinnedL2::TrimOutcome::none;
+        require(l2.maintenance_due() && !l2.trim_if_pressured(0, false, &unpin_outcome) &&
+                unpin_outcome == ElasticPinnedL2::TrimOutcome::unpinned &&
                 l2.has(0, kCandExperts - 1) && !l2.is_slot_pinned(l2.slot_of(0, kCandExperts - 1)) &&
                 !l2.try_repin() && budget->resident.load() == resident,
                 "Moderate pressure must undo a registration without discarding expert data");
         available.store(recovered);
     }
-    require(l2.trim_if_pressured(0, true) > 0 &&
+    ElasticPinnedL2::TrimOutcome evict_outcome = ElasticPinnedL2::TrimOutcome::none;
+    require(l2.trim_if_pressured(0, true, &evict_outcome) > 0 &&
+            evict_outcome == ElasticPinnedL2::TrimOutcome::evicted &&
             cuda_pinned_host_usage().live_bytes == live_pins,
             "A retry must release the previously refused registrations");
     l2.release();
@@ -1964,6 +1974,107 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     l2.release();
     require(!budget->resident.load(), "Releasing a partial wave must refund its charge");
     std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, trim and recovery\n";
+}
+
+static void test_elastic_regrow_policy() {
+    auto require = [](bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    };
+    constexpr size_t MiB = size_t{1} << 20;
+    constexpr size_t GiB = size_t{1} << 30;
+    // B1/A3: Planned KV shrink with VMM chunk rounding must not latch regrow_margin_.
+    require(ElasticRegrowPolicy::unplanned_pressure_margin(0, 128 * MiB, 64 * MiB, 64 * MiB, 0) == 0,
+            "Chunk rounding on planned KV shrink must not latch regrow_margin_");
+    // Pressure overrun covered by recoverable KV/QSA backing must not deadlock regrowth.
+    require(ElasticRegrowPolicy::unplanned_pressure_margin(0, 2 * GiB, 512 * MiB, 64 * MiB, 6 * GiB) == 0,
+            "Overrun covered by recoverable KV/QSA backing must not latch regrow_margin_");
+    // Uncovered external overrun without recoverable backing is clamped by released bytes.
+    require(ElasticRegrowPolicy::unplanned_pressure_margin(0, 256 * MiB, 600 * MiB, 100 * MiB, 0) == 256 * MiB,
+            "External pressure beyond recoverable KV/QSA should latch up to released bytes");
+    // Local demotion latches displaced bytes, and freeing KV/QSA backing reduces/clears the margin.
+    const size_t latched = ElasticRegrowPolicy::unplanned_pressure_margin(512 * MiB, 512 * MiB, 512 * MiB, 0, 6 * GiB);
+    require(latched == 512 * MiB, "Local WDDM demotion must latch displaced bytes");
+    require(ElasticRegrowPolicy::reduce_margin_on_reclaim(latched, 200 * MiB) == 312 * MiB &&
+            ElasticRegrowPolicy::reduce_margin_on_reclaim(latched, 6 * GiB) == 0,
+            "Discarding KV/QSA backing must reduce/clear regrow_margin_ without underflow");
+    // Equal-length cache-miss retry (freed_qsa == 0) must still trigger post-prefix regrow.
+    require(ElasticRegrowPolicy::should_regrow_after_prefix(true, 0, false, false, 0, 4096),
+            "Equal-length cache-miss retry must trigger regrow even when freed_qsa == 0");
+    require(ElasticRegrowPolicy::should_regrow_after_prefix(true, 0, true, false, 0, 0),
+            "Reclaimable KV slabs must trigger regrow even when freed_qsa == 0");
+    require(ElasticRegrowPolicy::should_regrow_after_prefix(true, 0, false, true, 0, 0),
+            "Pool below min_l1_slots must trigger regrow even when freed_qsa == 0");
+    require(!ElasticRegrowPolicy::should_regrow_after_prefix(true, 0, false, false, 4096, 4096),
+            "Full cache hit with no reclaimable backing should not force regrow");
+    require(!ElasticRegrowPolicy::should_regrow_after_prefix(false, 64 * MiB, true, true, 0, 4096),
+            "Non-elastic pools must not trigger elastic regrow");
+    std::cout << "  [PASS] Elastic regrow margin lifecycle and equal-length retry policy\n";
+}
+
+static void test_elastic_regrow_three_banks_and_rollback(CudaContext& ctx) {
+    if (!sample_cuda_memory(ctx).uses_wddm || !ctx.device_profile().elastic_vram ||
+        !VmmElasticKv::is_supported(ctx.info().device_id)) return;
+    const auto unit = VmmElasticKv::allocation_granularity(ctx.info().device_id);
+    if (!unit || (unit % sizeof(float)) != 0) return;
+    const auto first_chunk = static_cast<int>(1 + (detail::kMoeBankChunkBytes - 1) / unit);
+    const int slots = first_chunk + 1;
+    CudaMoePool pool;
+    pool.E = slots;
+    pool.layers.resize(1);
+    pool.readonly_cache = std::make_shared<CudaExpertCache>(ctx);
+    pool.arena = GlobalExpertArena({.num_layers = 1, .experts_per_layer = slots, .l1_slots = slots});
+    std::vector<int32_t> ids;
+    for (int i = 0; i < slots; ++i) ids.push_back(i);
+    if (!pool.arena.set_resident(ids) ||
+        !pool.init_vmm_banks(ctx, slots, slots, 0, 1, 1, DType::F32, 1, 1, DType::F32,
+                             1, 1, DType::F32, unit, unit, unit) ||
+        !pool.has_elastic_vmm() || !pool.vmm_gate || !pool.vmm_up || !pool.vmm_down) {
+        throw std::runtime_error("Failed to initialize 3-bank elastic MoE pool");
+    }
+    const auto full_bytes = pool.elastic_vram_bytes();
+    pool.host_copy_begin = first_chunk;
+    if (pool.yield_elastic_vram(ctx, full_bytes, true) != 3 * unit)
+        throw std::runtime_error("3-bank yield did not release one chunk per bank");
+    const auto shrunk_bytes = pool.elastic_vram_bytes();
+    const int shrunk_slots = pool.l1_slots;
+    if (shrunk_slots != first_chunk || full_bytes - shrunk_bytes != 3 * unit)
+        throw std::runtime_error("Unexpected 3-bank shrunk state");
+
+    // B2: exception during upload must roll back all 3 banks' backed_bytes() to old_slots.
+    pool.layers[0].layer = nullptr;
+    bool threw = false;
+    try {
+        (void)pool.regrow_elastic_vram(ctx, 0, full_bytes - shrunk_bytes);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    if (!threw || pool.l1_slots != shrunk_slots || pool.elastic_vram_bytes() != shrunk_bytes ||
+        pool.vmm_gate->backed_bytes() != shrunk_bytes / 3 ||
+        pool.vmm_up->backed_bytes() != shrunk_bytes / 3 ||
+        pool.vmm_down->backed_bytes() != shrunk_bytes / 3) {
+        throw std::runtime_error("regrow_elastic_vram failed to roll back all 3 VMM banks on upload exception");
+    }
+
+    // B2: tight-budget regrowth must succeed across all 3 banks without stay_free self-abort.
+    const int64_t cols = static_cast<int64_t>(unit / sizeof(float));
+    const auto make_plane = [&] {
+        return HostTensor({slots, 1, cols}, DType::F32);
+    };
+    CudaSparseMoELayer layer;
+    layer.cfg.num_experts = slots;
+    layer.expert_store = std::make_shared<ExpertStore>(make_plane(), make_plane(), make_plane());
+    layer.gpu_gate_up_w = pool.gpu_gate_up_w;
+    layer.gpu_up_w = pool.gpu_up_w;
+    layer.gpu_down_w = pool.gpu_down_w;
+    layer.expert_to_slot.resize(static_cast<size_t>(slots), -1);
+    pool.layers[0].layer = &layer;
+    pool.layers[0].E = slots;
+
+    const size_t regrown = pool.regrow_elastic_vram(ctx, 0, full_bytes - shrunk_bytes);
+    if (regrown != 3 * unit || pool.l1_slots != slots || pool.elastic_vram_bytes() != full_bytes) {
+        throw std::runtime_error("3-bank regrow_elastic_vram failed under tight budget");
+    }
+    std::cout << "  [PASS] Elastic 3-bank regrow tight budget and exception rollback\n";
 }
 
 static void test_elastic_decode_pool(CudaContext& ctx) {
@@ -2595,7 +2706,9 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         expect_close(std::vector<float>(h2.data<float>(), h2.data<float>() + mc.hidden_size), ref, 1e-4, 1e-4, "MoE GPU-resident vs CPU-offload parity");
     }
     test_elastic_two_tier_l2_and_swap_recycling();
+    test_elastic_regrow_policy();
     test_elastic_decode_pool(ctx);
+    test_elastic_regrow_three_banks_and_rollback(ctx);
     test_shared_prefill_finish_and_non_donor_preservation(ctx);
 }
 #endif

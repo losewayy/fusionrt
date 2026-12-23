@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_memory_budget.h"
 #include "cuda_dma_coalesce.h"
 #include "cuda_moe_async_dispatcher.h"
 #include "cuda_ranked_moe.h"
@@ -941,7 +942,22 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
     if (readonly_cache) {
         const int double_slots = full_prefill_borrow_slots(*this, 2);
         if (!borrower.enter_prefill_slots(total_tokens, double_slots, 2)) {
-            const int single_slots = full_prefill_borrow_slots(*this, 1);
+            int single_slots = full_prefill_borrow_slots(*this, 1);
+            if (single_slots == 0 && has_elastic_vmm() && l1_slots < max_l1_slots) {
+                const auto room = sample_cuda_memory(ctx).expert_room(
+                    ctx.device_profile().elastic_vram, /*graph=*/false, /*pending_kv=*/0);
+                if (room.grow_bytes > 0 && regrow_elastic_vram(ctx, 0, room.grow_bytes) > 0) {
+                    const double grown_frac = (layers.size() >= 3 && l1_slots > 2 * E + 32)
+                        ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
+                        : 0.60;
+                    borrower = ElasticSlotBorrower(arena, ElasticSlotBorrower::Config{
+                        .min_prefill_tokens = shared ? 1 : kMoePrefillLayerTileRows,
+                        .min_fraction = std::min(0.5, grown_frac),
+                        .max_fraction = grown_frac,
+                    });
+                    single_slots = full_prefill_borrow_slots(*this, 1);
+                }
+            }
             if (!borrower.enter_prefill_slots(total_tokens, single_slots, 1)) {
                 std::clog << "MoE readonly prefill: no whole-layer window fits "
                           << "l1_slots=" << l1_slots << " layers=" << layers.size() << '\n';
@@ -1953,7 +1969,9 @@ void CudaMoePool::maintain_pinned_l2(cudaStream_t stream, bool after_prefill) {
     if (swap_in_flight) return;
     if (prefetch) prefetch->drain_l2_source(*this);
     pinned_l2.reclaim_quarantined_spares();
-    if (!pinned_l2.trim_if_pressured() && !pinned_l2.packing())
+    ElasticPinnedL2::TrimOutcome trim_outcome = ElasticPinnedL2::TrimOutcome::none;
+    const size_t freed = pinned_l2.trim_if_pressured(0, false, &trim_outcome);
+    if (!freed && trim_outcome == ElasticPinnedL2::TrimOutcome::none && !pinned_l2.packing())
         pinned_l2.refill(pin_l2_candidates());
 }
 

@@ -181,6 +181,37 @@ inline int pin_l2_tail_begin(int slots, int kv_minimum, int layers, int retained
     return retained >= 0 ? std::min(kv, retained) : kv;
 }
 
+// Deduct already-planned host reservations that haven't allocated RAM yet
+// (host KV spillover, checkpoint pool, lazy tier-3 PLE/ngram RAM LRU) so
+// ElasticPinnedL2 cannot double-count them against host headroom.
+inline size_t pin_l2_host_available_after_reservations(size_t available,
+                                                       size_t host_kv_budget,
+                                                       size_t host_checkpoint_budget,
+                                                       size_t tier3_ram_lru_budget) noexcept {
+    auto sat_add = [](size_t a, size_t b) noexcept {
+        return b > std::numeric_limits<size_t>::max() - a ? std::numeric_limits<size_t>::max() : a + b;
+    };
+    const size_t reserved = sat_add(sat_add(host_kv_budget, host_checkpoint_budget), tier3_ram_lru_budget);
+    return available > reserved ? (available - reserved) : 0;
+}
+
+// Clear a trim's eviction_slack guard once independent host RAM recovery rises
+// above the floor + guard + hysteresis band (or well above the post-trim sample),
+// preventing one past overshoot from permanently withholding RAM across siblings.
+inline bool pin_l2_eviction_guard_recovered(size_t available,
+                                            size_t floor_bytes,
+                                            size_t post_trim_avail,
+                                            size_t eviction_guard,
+                                            size_t min_hysteresis) noexcept {
+    if (eviction_guard == 0) return false;
+    auto sat_add = [](size_t a, size_t b) noexcept {
+        return b > std::numeric_limits<size_t>::max() - a ? std::numeric_limits<size_t>::max() : a + b;
+    };
+    const size_t recover_floor = sat_add(sat_add(floor_bytes, eviction_guard), min_hysteresis);
+    const size_t recover_post = sat_add(post_trim_avail, std::max(eviction_guard, min_hysteresis));
+    return available >= recover_floor || available > recover_post;
+}
+
 // Each slab plane is a separate CUDA host allocation. Adjacent virtual
 // addresses alone cannot establish that a single DMA covers both slots.
 struct PinnedL2Run {
@@ -414,7 +445,9 @@ public:
     // CPU MoE workers are synchronized/idle) so no consumer holds slab pointers.
     // Trim at physical slab boundaries. Explicit reserves, simulated pressure
     // and a low-memory notification take priority over the soft watermarks.
-    size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false);
+    enum class TrimOutcome { none, unpinned, evicted };
+    size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false,
+                             TrimOutcome* outcome = nullptr);
     // Probe before synchronizing. Mutate only at the same quiescent boundaries
     // as trimming, using a fresh snapshot of L1 placement (including swaps).
     bool maintenance_due() const;
@@ -434,6 +467,8 @@ private:
     bool spare_busy_locked() const;
     PinL2Pressure pressure_locked(size_t available, bool simulated) const;
     bool trim_due(size_t available, bool simulated) const;
+    void maybe_clear_eviction_guard(size_t available) const;
+    void maybe_clear_eviction_guard_locked(size_t available) const;
 
     bool revoke_registration(Slab& slab);
 
@@ -462,7 +497,8 @@ private:
     std::vector<std::shared_ptr<const ExpertStore>> stores_;
     size_t retry_available_ = 0;
     size_t pin_failures_ = 0, pin_skip_ = 0;
-    size_t eviction_guard_ = 0;
+    mutable size_t eviction_guard_ = 0;
+    mutable size_t post_trim_avail_ = 0;
     size_t resident_bytes_ = 0;  // includes plane padding and the swap allocation
 
     std::atomic<bool> active_{false};

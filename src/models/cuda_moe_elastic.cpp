@@ -224,9 +224,18 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live
     sync_pool_slot_maps(*this, ctx, new_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
-    (void)vmm_gate->shrink_to_cells(new_slots);
-    if (vmm_up) (void)vmm_up->shrink_to_cells(new_slots);
-    (void)vmm_down->shrink_to_cells(new_slots);
+    if (!vmm_gate->shrink_to_cells(new_slots))
+        std::clog << "MoE VMM elastic shrink retained gate backing: target_slots=" << new_slots
+                  << " backed_cells=" << vmm_gate->backed_cells()
+                  << " status=" << vmm_gate->status() << '\n';
+    if (vmm_up && !vmm_up->shrink_to_cells(new_slots))
+        std::clog << "MoE VMM elastic shrink retained up backing: target_slots=" << new_slots
+                  << " backed_cells=" << vmm_up->backed_cells()
+                  << " status=" << vmm_up->status() << '\n';
+    if (!vmm_down->shrink_to_cells(new_slots))
+        std::clog << "MoE VMM elastic shrink retained down backing: target_slots=" << new_slots
+                  << " backed_cells=" << vmm_down->backed_cells()
+                  << " status=" << vmm_down->status() << '\n';
 
     const size_t after_bytes = elastic_vram_bytes();
     const size_t freed = before_bytes > after_bytes ? (before_bytes - after_bytes) : 0;
@@ -249,14 +258,24 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     const auto device = ctx.activate();
     finish_async_step(ctx, ctx.stream(), true);
     drain_swaps(ctx.stream());
-    const size_t live = vmm_gate->device_free_bytes();
-    const size_t stay_free = live - std::min(live, grow_bytes);
+    size_t remaining_budget = grow_bytes;
     // Preserve the loan boundary after a pressure-only shrink. A mapping
     // crossing it could otherwise pin a partial chunk at the next repayment.
+    // Re-sample live free memory per bank and deduct each bank's actual growth
+    // from remaining_budget so sequential banks do not self-abort on stale stay_free.
     const auto grow = [&](VmmElasticKv& bank) {
+        const size_t bank_before = bank.backed_bytes();
+        const size_t live_now = bank.device_free_bytes();
+        const size_t bank_keep_free = live_now > remaining_budget ? (live_now - remaining_budget) : 0;
         if (l1_slots < min_l1_slots && target_slots > min_l1_slots &&
-            !bank.ensure_cells(min_l1_slots, stay_free)) return;
-        (void)bank.ensure_cells(target_slots, stay_free);
+            !bank.ensure_cells(min_l1_slots, bank_keep_free)) {
+            const size_t used = bank.backed_bytes() > bank_before ? (bank.backed_bytes() - bank_before) : 0;
+            remaining_budget -= std::min(remaining_budget, used);
+            return;
+        }
+        (void)bank.ensure_cells(target_slots, bank_keep_free);
+        const size_t used = bank.backed_bytes() > bank_before ? (bank.backed_bytes() - bank_before) : 0;
+        remaining_budget -= std::min(remaining_budget, used);
     };
     grow(*vmm_gate);
     if (vmm_up) grow(*vmm_up);
@@ -266,13 +285,41 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     if (vmm_up) backed = std::min(backed, vmm_up->backed_cells());
     const int actual_slots = std::clamp(backed, l1_slots, target_slots);
     if (actual_slots < target_slots) {
-        (void)vmm_gate->shrink_to_cells(actual_slots);
-        if (vmm_up) (void)vmm_up->shrink_to_cells(actual_slots);
-        (void)vmm_down->shrink_to_cells(actual_slots);
+        if (!vmm_gate->shrink_to_cells(actual_slots))
+            std::clog << "MoE VMM elastic regrow partial shrink retained gate backing: target_slots=" << actual_slots
+                      << " status=" << vmm_gate->status() << '\n';
+        if (vmm_up && !vmm_up->shrink_to_cells(actual_slots))
+            std::clog << "MoE VMM elastic regrow partial shrink retained up backing: target_slots=" << actual_slots
+                      << " status=" << vmm_up->status() << '\n';
+        if (!vmm_down->shrink_to_cells(actual_slots))
+            std::clog << "MoE VMM elastic regrow partial shrink retained down backing: target_slots=" << actual_slots
+                      << " status=" << vmm_down->status() << '\n';
         if (actual_slots <= l1_slots) return 0;
     }
 
     const int old_slots = l1_slots;
+    bool committed = false;
+    struct RegrowRollback {
+        CudaMoePool& pool;
+        CudaContext& ctx;
+        int old_slots;
+        bool& committed;
+        ~RegrowRollback() {
+            if (committed) return;
+            (void)cudaStreamSynchronize(ctx.stream());
+            (void)cudaGetLastError();
+            if (!pool.vmm_gate->shrink_to_cells(old_slots))
+                std::clog << "MoE VMM elastic regrow rollback failed for gate bank: "
+                          << pool.vmm_gate->status() << '\n';
+            if (pool.vmm_up && !pool.vmm_up->shrink_to_cells(old_slots))
+                std::clog << "MoE VMM elastic regrow rollback failed for up bank: "
+                          << pool.vmm_up->status() << '\n';
+            if (!pool.vmm_down->shrink_to_cells(old_slots))
+                std::clog << "MoE VMM elastic regrow rollback failed for down bank: "
+                          << pool.vmm_down->status() << '\n';
+        }
+    } rollback{*this, ctx, old_slots, committed};
+
     // Prepare against backed capacity. Keep the live map intact until the new
     // weights are resident, including when packing or submitting an upload fails.
     auto next = arena;
@@ -293,6 +340,7 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     if (!uploads.empty()) readonly_cache->upload(uploads, ctx.stream(), ExpertUploadPhase::Restore);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     arena = std::move(next);
+    committed = true;
     sync_pool_slot_maps(*this, ctx, actual_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 

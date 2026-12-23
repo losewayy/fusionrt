@@ -1549,7 +1549,17 @@ void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, int next_tokens) {
     zero_cuda_gdn(ctx);
     invalidate_qwen4exp_graphs();
     ctx.synchronize();
-    trim_qsa_backing(active(), next_tokens);
+    const int keep_qsa_tokens = (has_elastic_vmm_pools() && next_tokens > 0)
+        ? elastic_prefill_rows(0, next_tokens)
+        : next_tokens;
+    trim_qsa_backing(active(), keep_qsa_tokens);
+    if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
+        std::vector<CudaKvPool::Table*> owners;
+        for (const auto& slot : cuda_slots_) if (slot) owners.push_back(&slot->pages);
+        for (auto& archived : archived_slots_) owners.push_back(&archived.pages);
+        cuda_kv_pool_.release_empty_slabs(owners);
+    }
+    regrow_margin_ = 0;
 }
 
 void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing,
@@ -1704,11 +1714,13 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
     const bool live = memory.uses_wddm && ctx.device_profile().elastic_vram;
     auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
     const auto previous = covered_demotion_;
+    std::optional<size_t> displaced_sample;
     if (live) {
-        if (const auto displaced = cuda_local_demotion(ctx)) {
-            room = room.account_demotion(*displaced, covered_demotion_);
+        displaced_sample = cuda_local_demotion(ctx);
+        if (displaced_sample) {
+            room = room.account_demotion(*displaced_sample, covered_demotion_);
             if (previous != covered_demotion_)
-                std::clog << "MoE WDDM local demotion: bytes=" << *displaced
+                std::clog << "MoE WDDM local demotion: bytes=" << *displaced_sample
                           << " yield_request_bytes=" << room.yield_bytes << '\n';
         }
     }
@@ -1728,16 +1740,24 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
         if (covered_demotion_ > previous)
             covered_demotion_ = previous + std::min(covered_demotion_ - previous, released);
         // Planned KV growth is a loan; once that KV is gone its backing
-        // can be reused in full. Keep only unplanned pressure as a margin.
+        // can be reused in full. Only latch actual unplanned external WDDM
+        // pressure (local demotion or overrun not covered by recoverable KV/QSA).
         const auto displaced = covered_demotion_ - std::min(covered_demotion_, previous);
-        const auto unplanned = std::max(displaced, released - std::min(pending, released));
-        if (resized && live) regrow_margin_ = std::max(regrow_margin_, unplanned);
-    } else if (regrow_commitment && room.grow_bytes > regrow_margin_) {
-        // Do not immediately borrow the bytes just returned to WDDM.
-        // Only independently recovered headroom finances new experts.
-        resized = CudaMoePool::regrow_elastic_pools(ctx, pools, *regrow_commitment,
-                                                   room.grow_bytes - regrow_margin_);
-        if (resized) regrow_margin_ = 0;
+        const auto recoverable_backing = fit_offload::add(cuda_kv_pool_.reserved_bytes(), extra_qsa_bytes(0));
+        const auto unplanned = ElasticRegrowPolicy::unplanned_pressure_margin(
+            displaced, released, room.yield_bytes, pending, recoverable_backing);
+        if (resized && live && unplanned > 0) regrow_margin_ = std::max(regrow_margin_, unplanned);
+    } else {
+        if (live && displaced_sample.has_value() && *displaced_sample == 0 && regrow_margin_ > 0) {
+            regrow_margin_ = 0;
+        }
+        if (regrow_commitment && room.grow_bytes > regrow_margin_) {
+            // Do not immediately borrow the bytes just returned to WDDM.
+            // Only independently recovered headroom finances new experts.
+            resized = CudaMoePool::regrow_elastic_pools(ctx, pools, *regrow_commitment,
+                                                       room.grow_bytes - regrow_margin_);
+            if (resized) regrow_margin_ = 0;
+        }
     }
     if (resized) {
         invalidate_graph_();
@@ -2525,6 +2545,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     }
     select_slot(target);
     auto& slot = active();
+    const int old_cached_tokens = static_cast<int>(slot.cached_tokens.size());
     int prefix = best.prefix;
     const size_t best_qsa_layers = best.snapshot ? best.snapshot->qsa_tail_rope.size() : 0;
     const int qsa_block = weights_.config().qwen4exp.qsa_block_tokens;
@@ -2594,11 +2615,30 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     }
     spill_orphaned_archive_pages(ctx);
     slot.pending_archive_cow = prefix % kKvPageTokens != 0 && !archived_slots_.empty();
-    // The old history is now either archived or discarded. Reserve only what
-    // the incoming prompt can reuse, including the last incomplete block.
-    // Never trim below prefix for in-place QSA pooled_k reuse.
-    if (trim_qsa_backing(slot, std::max(prefix, length), &ctx) && has_elastic_vmm_pools())
-        promote_cuda_expert_slabs(ctx, length, weights_.borrowable_experts(), true);
+    // The old history is now either archived or discarded. Reserve only the
+    // first prefill phase's QSA extent (always >= prefix so in-place pooled_k
+    // reuse for [0, prefix) stays valid).
+    const int phase_qsa_tokens = std::max(
+        prefix, prefix + elastic_prefill_rows(prefix, std::max(0, length - prefix)));
+    const size_t freed_qsa = trim_qsa_backing(slot, phase_qsa_tokens, &ctx);
+    if (has_elastic_vmm_pools()) {
+        const size_t reclaimable_kv = cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()
+            ? (cuda_kv_pool_.reserved_bytes() - cuda_kv_pool_.bytes())
+            : 0;
+        const bool below_min_l1 = std::ranges::any_of(weights_.moe_pools(), [](const auto& pool) {
+            return pool && pool->has_elastic_vmm() && pool->l1_slots < pool->min_l1_slots;
+        });
+        if (ElasticRegrowPolicy::should_regrow_after_prefix(
+                true, freed_qsa, reclaimable_kv > 0, below_min_l1, prefix, old_cached_tokens)) {
+            const size_t freed_backing = fit_offload::add(freed_qsa, reclaimable_kv);
+            if (freed_backing > 0) {
+                regrow_margin_ = ElasticRegrowPolicy::reduce_margin_on_reclaim(regrow_margin_, freed_backing);
+            }
+            promote_cuda_expert_slabs(
+                ctx, elastic_kv_lookahead_tokens(phase_qsa_tokens, length),
+                weights_.borrowable_experts(), true);
+        }
+    }
     if (same_slot_live_pooled_valid) {
         for (const auto& qs : std::span(slot.qwen4exp.qsa).first(best_qsa_layers)) {
             if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && qs.pooled_k_vmm->backed_cells() < best_pooled_cells) {

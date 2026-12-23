@@ -43,6 +43,30 @@ struct CudaMoePrefillTile {
     int source_rows = 0;  // Original router/shared tile if expert projections are paired.
 };
 
+// Pure policy helpers for elastic VRAM regrow_margin_ lifecycle (used by
+// CudaSessionManager::balance_elastic_experts, reset_kv_and_state, prepare_prefix).
+struct ElasticRegrowPolicy {
+    static size_t unplanned_pressure_margin(size_t displaced, size_t released,
+                                            size_t yield_bytes, size_t pending_kv,
+                                            size_t recoverable_backing) noexcept {
+        const size_t overrun = yield_bytes > pending_kv ? (yield_bytes - pending_kv) : 0;
+        const size_t external_overrun = overrun > recoverable_backing ? (overrun - recoverable_backing) : 0;
+        const size_t clamped_external = released < external_overrun ? released : external_overrun;
+        return displaced > clamped_external ? displaced : clamped_external;
+    }
+
+    static size_t reduce_margin_on_reclaim(size_t margin, size_t freed_backing) noexcept {
+        return margin > freed_backing ? (margin - freed_backing) : 0;
+    }
+
+    static bool should_regrow_after_prefix(bool has_elastic_vmm, size_t freed_qsa,
+                                           bool has_reclaimable_kv, bool below_min_l1,
+                                           int prefix, int old_cached_tokens) noexcept {
+        return has_elastic_vmm &&
+               (freed_qsa > 0 || has_reclaimable_kv || below_min_l1 || prefix < old_cached_tokens);
+    }
+};
+
 struct CudaMoePool {
     struct LayerRef {
         CudaSparseMoELayer* layer = nullptr;

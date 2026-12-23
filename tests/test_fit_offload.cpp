@@ -1230,6 +1230,33 @@ void direct_io_l2_reader_and_parity() {
     }
 #endif
 }
+void pin_l2_host_budget_and_eviction_recovery() {
+    constexpr size_t GiB = size_t{1} << 30;
+    // B3: deduct unallocated KV, checkpoint, and tier-3 RAM LRU reservations cleanly.
+    require(fusionrt::pin_l2_host_available_after_reservations(24 * GiB, 4 * GiB, 2 * GiB, 3 * GiB) == 15 * GiB,
+            "ElasticPinnedL2 must deduct planned KV, checkpoint, and tier-3 LRU budgets");
+    require(fusionrt::pin_l2_host_available_after_reservations(5 * GiB, 4 * GiB, 2 * GiB, 3 * GiB) == 0,
+            "ElasticPinnedL2 reservation deduction must saturate at zero without underflow");
+    require(fusionrt::pin_l2_host_available_after_reservations(10 * GiB, unlimited, 1 * GiB, 1 * GiB) == 0,
+            "ElasticPinnedL2 reservation deduction must not overflow on huge reservations");
+
+    // B4: eviction_slack guard stays held on trim overshoot and tiny bumps, clears on true recovery.
+    const size_t floor = 4 * GiB;
+    const size_t guard = 256 * MiB;
+    const size_t hysteresis = 64 * MiB;
+    const size_t post_trim = 3 * GiB + 255 * MiB;
+    require(!fusionrt::pin_l2_eviction_guard_recovered(post_trim, floor, post_trim, 0, hysteresis),
+            "Zero guard should report no recovery needed");
+    require(!fusionrt::pin_l2_eviction_guard_recovered(post_trim, floor, post_trim, guard, hysteresis),
+            "Post-trim overshoot sample must not clear eviction_slack");
+    require(!fusionrt::pin_l2_eviction_guard_recovered(post_trim + 16 * MiB, floor, post_trim, guard, hysteresis),
+            "Small bump below guard hysteresis must not clear eviction_slack");
+    require(fusionrt::pin_l2_eviction_guard_recovered(post_trim + guard + 1, floor, post_trim, guard, hysteresis),
+            "Recovery well above post-trim + guard must clear eviction_slack");
+    require(fusionrt::pin_l2_eviction_guard_recovered(floor + guard + hysteresis, floor, floor + guard, guard, hysteresis),
+            "Recovery to floor + guard + hysteresis must clear eviction_slack");
+}
+
 }  // namespace
 
 int main() {
@@ -1247,6 +1274,7 @@ int main() {
         mapped_expert_backing();
         unified_cost_planner_tests();
         direct_io_l2_reader_and_parity();
+        pin_l2_host_budget_and_eviction_recovery();
         std::cout << "Fit planner: 10 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {

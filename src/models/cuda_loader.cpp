@@ -724,7 +724,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      bool gather_tok_embeddings = false,
                                      int vmm_elastic_min_slots = 0,
                                      size_t vmm_elastic_kv_floor_bytes = 0,
-                                     std::span<const int> vmm_pool_min_slots = {}) {
+                                     std::span<const int> vmm_pool_min_slots = {},
+                                     size_t reserved_host_bytes = 0) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     deepseek_v4 = {};
@@ -1378,10 +1379,17 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // pools so concurrent buckets cannot double-count avail - floor.
             (void)elastic_host::reclaim_if_pressured(/*force=*/true);
             const size_t avail = query_host_available_memory_bytes();
+            const size_t avail_for_l2 = pin_l2_host_available_after_reservations(avail, reserved_host_bytes, 0, 0);
             const size_t pinned_floor = compute_pin_l2_floor_bytes(cfg_out.moe.ram_reserve_mib);
             const size_t anon_floor = std::min(pinned_floor, compute_pageable_l2_floor_bytes(cfg_out.moe.ram_reserve_mib));
-            size_t comfort_budget = (avail > pinned_floor) ? (avail - pinned_floor) : 0;
-            size_t cold_extend_budget = (avail > anon_floor) ? (avail - anon_floor) : 0;
+            size_t comfort_budget = (avail_for_l2 > pinned_floor) ? (avail_for_l2 - pinned_floor) : 0;
+            size_t cold_extend_budget = (avail_for_l2 > anon_floor) ? (avail_for_l2 - anon_floor) : 0;
+            if (reserved_host_bytes > 0) {
+                std::clog << "MoE elastic pinned L2 host reservation deducted: reserved_mib="
+                          << (reserved_host_bytes >> 20)
+                          << " avail_mib=" << (avail >> 20)
+                          << " avail_for_l2_mib=" << (avail_for_l2 >> 20) << '\n';
+            }
             const size_t user_cap = pin_l2_user_limit(cfg_out.moe.pin_l2_gib);
             comfort_budget = std::min(comfort_budget, user_cap);
             cold_extend_budget = std::min(cold_extend_budget, user_cap);
@@ -2010,6 +2018,10 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
 #else
     (void)win_mapped_reads;
 #endif
+    const size_t planned_host_reserved = fit_offload::add(
+        fit_offload::add(weight_placement.report.host_kv_budget_bytes,
+                         weight_placement.report.host_checkpoint_budget_bytes),
+        weight_placement.report.tier3_ram_lru_bytes);
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, embedding_norm_w_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, deepseek_v4_, hooks,
@@ -2020,7 +2032,8 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
                                     weight_placement.gather_tok_embeddings,
                                     use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
                                     use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0,
-                                    weight_placement.elastic_pool_min_slots)) {
+                                    weight_placement.elastic_pool_min_slots,
+                                    planned_host_reserved)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
         sync_warmup_pools();
     } else {
