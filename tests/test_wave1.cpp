@@ -929,6 +929,91 @@ void test_wave2_rc4_server_contracts() {
         const auto& ended_eps = snap.at("recent").as_array().front().as_object();
         require(!ended_eps.contains("decode_ms") && !ended_eps.contains("decode_tok_s"),
                 "1-token completion with zero decode steps must omit decode_ms and decode_tok_s");
+
+        // P1 telemetry parity: prefix_prepare_ms, speculative_disabled_reason, draft_* fields,
+        // and omitting prefill_tok_s when prefilled_tokens == 0.
+        auto full_hit = tel.enqueue();
+        full_hit->configure("draft");
+        full_hit->prepare();
+        full_hit->prefill(32);
+        full_hit->prefilled(32, 32, -1);
+        GenerationStats draft_stats;
+        draft_stats.prompt_tokens = 32;
+        draft_stats.prefilled_tokens = 0;
+        draft_stats.prefill_ms = 2.0;
+        draft_stats.prefill_tok_per_s = 0.0;
+        draft_stats.prefix_prepare_ms = 1.5;
+        draft_stats.generated_tokens = 4;
+        draft_stats.decode_ms = 20.0;
+        draft_stats.decode_tok_per_s = 150.0;
+        draft_stats.speculative_active = false;
+        draft_stats.draft_fallback = DraftFallback::insufficient_scratch;
+        draft_stats.draft_cached_tokens = 16;
+        draft_stats.draft_prefilled_tokens = 16;
+        draft_stats.draft_prefill_ms = 3.25;
+        draft_stats.draft_cutoff_position = 12;
+        full_hit->result(draft_stats, 0);
+        full_hit->finish("completed");
+        snap = tel.snapshot();
+        const auto& draft_row = snap.at("recent").as_array().front().as_object();
+        require(!draft_row.contains("prefill_tok_s"),
+                "Telemetry must omit prefill_tok_s when prefilled_tokens == 0");
+        require(draft_row.at("prefix_prepare_ms").as_double() == 1.5 &&
+                draft_row.at("speculative_disabled_reason").as_string() == "insufficient_scratch" &&
+                draft_row.at("draft_cached_tokens").as_int() == 16 &&
+                draft_row.at("draft_prefilled_tokens").as_int() == 16 &&
+                draft_row.at("draft_prefill_ms").as_double() == 3.25 &&
+                draft_row.at("draft_cutoff_position").as_int() == 12 &&
+                draft_row.at("draft_cutoff_reason").as_string() == "insufficient_scratch",
+                "Telemetry must forward prefix_prepare_ms, speculative_disabled_reason, and draft fields");
+
+        auto plain_turn = tel.enqueue();
+        plain_turn->configure("none");
+        plain_turn->prepare();
+        GenerationStats plain_stats;
+        plain_stats.prompt_tokens = 8;
+        plain_stats.prefilled_tokens = 8;
+        plain_stats.prefill_ms = 1.0;
+        plain_stats.prefill_tok_per_s = 8000.0;
+        plain_stats.generated_tokens = 3;
+        plain_stats.decode_ms = 10.0;
+        plain_stats.decode_tok_per_s = 200.0;
+        plain_turn->result(plain_stats, 0);
+        plain_turn->finish("completed");
+        snap = tel.snapshot();
+        const auto& plain_row = snap.at("recent").as_array().front().as_object();
+        require(!plain_row.contains("prefix_prepare_ms") &&
+                plain_row.at("speculative_disabled_reason").as_string() == "disabled" &&
+                !plain_row.contains("draft_cached_tokens") &&
+                !plain_row.contains("draft_cutoff_position"),
+                "Telemetry must omit zero prefix_prepare_ms and draft fields when unused");
+
+        auto inactive_ngram = tel.enqueue();
+        inactive_ngram->configure("ngram");
+        inactive_ngram->prepare();
+        GenerationStats ngram_stats = plain_stats;
+        ngram_stats.speculative_active = false;
+        ngram_stats.draft_fallback = DraftFallback::none;
+        inactive_ngram->result(ngram_stats, 0);
+        inactive_ngram->finish("completed");
+        snap = tel.snapshot();
+        const auto& ngram_row = snap.at("recent").as_array().front().as_object();
+        require(ngram_row.at("speculative_disabled_reason").as_string() == "not_activated",
+                "Telemetry must report not_activated for multi-token inactive speculation with no fallback");
+
+        auto single_ngram = tel.enqueue();
+        single_ngram->configure("ngram");
+        single_ngram->prepare();
+        ngram_stats.generated_tokens = 1;
+        ngram_stats.decode_ms = 0.0;
+        single_ngram->result(ngram_stats, 0);
+        single_ngram->finish("completed");
+        snap = tel.snapshot();
+        const auto& single_ngram_row = snap.at("recent").as_array().front().as_object();
+        require(single_ngram_row.at("speculative_disabled_reason").as_string() == "single_token" &&
+                !single_ngram_row.contains("decode_ms") &&
+                !single_ngram_row.contains("decode_tok_s"),
+                "Telemetry must report single_token and omit decode timing for 1-token speculative turn");
     }
 
     // D5: Per-turn StallWatchdog tracking — busy turn B must not mask hung turn A.
@@ -1125,6 +1210,46 @@ void test_wave2_rc4_server_contracts() {
                     "D3: slow oversized headers must not block /health");
             require(http_post("/v1/completions", R"({"prompt":"ok","max_tokens":1})").starts_with("HTTP/1.1 200"),
                     "D3: slow oversized headers must not block small POST requests");
+        }
+
+        // R315 #7: Expect: 100-continue must reject with 503 BEFORE sending 100 Continue
+        // when declared Content-Length exceeds remaining in-flight body budget.
+        {
+            std::vector<Socket> holders;
+            const std::string hdr = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Length: 67108864\r\n\r\n";
+            const std::string chunk(1024 * 1024, 'x');
+            for (int i = 0; i < 4; ++i) {
+                auto s = open();
+                require(send_all(s.get(), hdr, Clock::now() + 5s, {}), "Send holder header");
+                for (int m = 0; m < 55; ++m) {
+                    require(send_all(s.get(), chunk, Clock::now() + 5s, {}), "Send holder body chunk");
+                }
+                holders.push_back(std::move(s));
+            }
+            // Wait briefly for server reader threads to reserve the streamed chunks (~220 MiB > 192 MiB).
+            bool rejected_early = false;
+            const auto dl = Clock::now() + 3s;
+            while (Clock::now() < dl) {
+                auto probe = open();
+                const std::string probe_hdr = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                              "Expect: 100-continue\r\nContent-Length: 67108864\r\n\r\n";
+                require(send_all(probe.get(), probe_hdr, Clock::now() + 5s, {}), "Send 100-continue probe");
+                const auto first = read_until(probe, 5s, "\r\n\r\n");
+                if (first.starts_with("HTTP/1.1 503")) {
+                    require(first.find("100 Continue") == std::string::npos,
+                            "R315 #7: must reject with 503 before sending 100 Continue");
+                    rejected_early = true;
+                    break;
+                }
+                std::this_thread::sleep_for(25ms);
+            }
+            require(rejected_early,
+                    "R315 #7: Expect: 100-continue must reject oversized body when remaining budget is insufficient");
+            // Bypassed small POST still succeeds while 220 MiB is reserved.
+            require(http_post("/v1/completions", R"({"prompt":"ok","max_tokens":1})").starts_with("HTTP/1.1 200"),
+                    "R315 #7: small bypassed POST must succeed under partial body budget pressure");
+            holders.clear();
         }
 
         // D7: specific fallback reasons when speculation is enabled.

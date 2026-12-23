@@ -163,7 +163,9 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     data.erase(0, end + 4);
     if (data.size() > head.content_length) data.resize(head.content_length);
     if (head.expect_continue && head.content_length > 0 && data.empty()) {
-        if (!bypass && RequestBodyReservation::in_flight_bytes() >= RequestBodyReservation::limit_bytes())
+        const size_t limit = RequestBodyReservation::limit_bytes();
+        const size_t used = std::min(limit, RequestBodyReservation::in_flight_bytes());
+        if (!bypass && head.content_length > limit - used)
             throw RequestBodyBusy{};
         if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", Clock::now() + 2s, stop))
             return std::nullopt;
@@ -461,7 +463,16 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     const auto& stats = completion.stats;
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
               << " cached_tokens=" << completion.cached_tokens
-              << " prefill_ms=" << stats.prefill_ms << " decode_ms=" << stats.decode_ms
+              << " prefill_ms=" << stats.prefill_ms;
+    if (stats.prefix_prepare_ms > 0.0)
+        std::clog << " prefix_prepare_ms=" << stats.prefix_prepare_ms;
+    if (stats.prefilled_tokens > 0 && stats.prefill_ms > 0.0) {
+        const double prefill_tok_s = stats.prefill_tok_per_s > 0.0
+            ? stats.prefill_tok_per_s
+            : (stats.prefilled_tokens * 1000.0 / stats.prefill_ms);
+        std::clog << " prefill_tok/s=" << prefill_tok_s;
+    }
+    std::clog << " decode_ms=" << stats.decode_ms
               << " decode_tok/s=" << stats.decode_tok_per_s << " spec_proposed=" << stats.spec_proposed
               << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens;
     if (backend.slots > 1) std::clog << " fused_decode_steps=" << stats.fused_decode_steps;
@@ -690,6 +701,20 @@ SocketHandle listen_on(const std::string& host, int port) {
             listen(sock.get(), SOMAXCONN) == 0) return sock.release();
     }
     throw std::runtime_error("Cannot listen on " + host + ":" + std::to_string(port));
+}
+
+JsonObject device_profile_json(const DeviceProfile& p) {
+    JsonObject obj{
+        {"source", p.loaded_from_file ? "file" : "builtin_heuristic"},
+        {"loaded_from_file", p.loaded_from_file},
+        {"calibrated", p.calibrated},
+        {"hbm_gbps", p.measured_hbm_bw_gbps},
+        {"h2d_gbps", p.pcie_h2d_gbps},
+        {"cpu_q4_gemv_gbps", p.cpu_q4_gemv_gbps},
+        {"mmq_measurements", static_cast<int64_t>(p.mmq_measurements.size())},
+    };
+    if (!p.generated_at.empty()) obj["generated_at"] = p.generated_at;
+    return obj;
 }
 
 }  // namespace
@@ -1344,6 +1369,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
             {"attempts", static_cast<int64_t>(mem.disk_prefix.attempts)},
             {"hits", static_cast<int64_t>(mem.disk_prefix.hits)},
             {"restored_tokens", static_cast<int64_t>(mem.disk_prefix.restored_tokens)}};
+        health["device_profile"] = device_profile_json(ctx.device_profile());
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;
     };
@@ -1432,6 +1458,7 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
         health["loaded"] = true;
         health["kv_dtype_requested"] = ctx.kv_dtype() ? dtype_name(*ctx.kv_dtype()) : "auto";
         health["kv_dtype"] = cache.dtype ? dtype_name(*cache.dtype) : "none";
+        health["device_profile"] = device_profile_json(ctx.device_profile());
         return health;
     };
     http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);

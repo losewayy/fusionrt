@@ -13,6 +13,17 @@ namespace {
 double ms(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
 }
+
+const char* draft_fallback_name(DraftFallback reason) {
+    switch (reason) {
+        case DraftFallback::state_not_rewindable: return "state_not_rewindable";
+        case DraftFallback::no_proposals: return "no_proposals";
+        case DraftFallback::context_limit: return "draft_context_limit";
+        case DraftFallback::kv_capacity: return "draft_kv_capacity";
+        case DraftFallback::insufficient_scratch: return "insufficient_scratch";
+        default: return "";
+    }
+}
 }
 
 void append_draft_window(JsonObject& out, const GenerationStats& stats) {
@@ -225,6 +236,26 @@ JsonObject Telemetry::Row::json(Time now) const {
         out["speculative_active"] = s.speculative_active;
         out["spec_proposed"] = s.spec_proposed;
         out["spec_accepted"] = s.spec_accepted;
+        const char* fallback = draft_fallback_name(s.draft_fallback);
+        const char* disabled_reason = "";
+        if (!s.speculative_active) {
+            if (*fallback) disabled_reason = fallback;
+            else if (std::string_view(mode) == "none") disabled_reason = "disabled";
+            else if (s.generated_tokens <= 1) disabled_reason = "single_token";
+            else disabled_reason = "not_activated";
+        }
+        out["speculative_disabled_reason"] = disabled_reason;
+        if (std::string_view(mode) == "draft" || s.draft_cached_tokens > 0 ||
+            s.draft_prefilled_tokens > 0 || s.draft_prefill_ms > 0.0 || s.draft_cutoff_position > 0) {
+            out["draft_cached_tokens"] = s.draft_cached_tokens;
+            out["draft_prefilled_tokens"] = s.draft_prefilled_tokens;
+            out["draft_prefill_ms"] = s.draft_prefill_ms;
+            if (s.draft_cutoff_position) {
+                out["draft_cutoff_position"] = s.draft_cutoff_position;
+                out["draft_cutoff_reason"] = fallback;
+            }
+        }
+        if (s.prefix_prepare_ms > 0.0) out["prefix_prepare_ms"] = s.prefix_prepare_ms;
         append_draft_window(out, s);
         out["cuda_graph"] = graph;
         out["fused_decode_steps"] = s.fused_decode_steps;
@@ -234,6 +265,7 @@ JsonObject Telemetry::Row::json(Time now) const {
             out["pcie_hit_routes"] = s.pcie_hit_routes;
             out["cpu_fallback_routes"] = s.cpu_fallback_routes;
         }
+        out.erase("prefill_tok_s");
         if (s.prefill_ms > 0) {
             out["prefill_ms"] = s.prefill_ms;
             out["prefilled_tokens"] = s.prefilled_tokens;
