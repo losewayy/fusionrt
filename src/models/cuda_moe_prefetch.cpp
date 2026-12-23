@@ -289,12 +289,23 @@ struct CudaMoePrefetch::State {
                 return;
             }
             layer.issued = layer.generation;
+            // The read-only pool can also submit H2D from an elastic slab.
+            // Announce that lease before finish() can retire this generation;
+            // drain_l2_source() must fence it before any slab gets trimmed.
+            if (from_pinned_l2) {
+                slot.lease = pool.pinned_l2.slot_of(layer.local, slot.expert);
+                if (slot.lease < 0) {
+                    drop();
+                    return;
+                }
+                pool.prefetch_l2_lease.store(slot.lease, std::memory_order_release);
+            }
         }
 
         if (from_pinned_l2) {
             const int dst_slot = pool.l1_slots + slot.relative;
             if (!pool.try_copy_expert_from_pinned_l2(layer.local, slot.expert, dst_slot,
-                                                     pool.l1_slots + pool.prefetch_slots, copy)) {
+                                                     pool.l1_slots + pool.prefetch_slots, copy, slot.lease)) {
                 drop();
                 return;
             }

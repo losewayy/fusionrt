@@ -19,6 +19,7 @@
 #include "../src/models/expert_store.h"
 #include <chrono>
 #include <cstdlib>
+#include <new>
 #include <thread>
 #endif
 
@@ -1389,7 +1390,8 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     constexpr int kLayers = 1;
     constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 128 pinned + 128 anon
     constexpr int kExperts = kCandExperts + 32;
-    const auto desc = Tensor::make_contiguous({kExperts, 2, 256}, DType::Q4_K, Backend::CPU);
+    // Keep each plane 64-byte aligned even at an odd OS-page split.
+    const auto desc = Tensor::make_contiguous({kExperts, 4, 256}, DType::Q4_K, Backend::CPU);
     auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
     for (size_t i = 0; i < bytes->size(); ++i) {
         (*bytes)[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xffu);
@@ -1409,9 +1411,29 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     const size_t pinned_cap = static_cast<size_t>(ElasticPinnedL2::kSlabSlots + ElasticPinnedL2::kSwapSpareSlots) * unit;
     const size_t total_cap = static_cast<size_t>(kCandExperts + ElasticPinnedL2::kSwapSpareSlots) * unit;
 
+    const size_t floor = compute_pin_l2_floor_bytes(0);
+    const size_t anon_floor = std::min(floor, compute_pageable_l2_floor_bytes(0));
+    const size_t recovered = floor + total_cap + ElasticPinnedL2::kSlabSlots * unit;
+    const PinL2Share share{total_cap, 0, total_cap, 0, total_cap};
+    std::atomic<size_t> available{recovered};
+    auto budget = std::make_shared<PinL2HostBudget>();
+    budget->available = [&available] { return available.load(); };
+    budget->wddm = true;
+    // NON_LOCAL reports remaining capacity, including the separate physical
+    // page charge of the swap allocation. A constant sample would grant those
+    // same pages again to the next slab after recovery.
+    const auto initial_pins = cuda_pinned_host_usage().live_bytes;
+    const auto window = cuda_host_page_span(ElasticPinnedL2::kSwapSpareSlots * unit) +
+                        cuda_host_page_span(ElasticPinnedL2::kSlabSlots * unit);
+    budget->nonlocal_room = [initial_pins, window](int, bool) {
+        const auto used = cuda_pinned_host_usage().live_bytes;
+        return window - std::min(window, used - std::min(used, initial_pins));
+    };
+
     ElasticPinnedL2 l2;
-    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, std::move(cands), pinned_cap, total_cap);
-    if (!l2.enabled()) return;
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+             pinned_cap, total_cap, share, budget);
+    require(l2.enabled(), "Two-tier fixture must start with a usable budget");
     while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     require(l2.ready_slots() == kCandExperts, "Two-tier L2 must populate both pinned and anonymous slabs");
 
@@ -1490,7 +1512,12 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
 
     constexpr int kVictimE = kCandExperts;
     require(!l2.has(0, kVictimE), "Victim expert must start unmapped in L2");
+    const auto* leased_gate = l2.ptr(0, promo_e, 0);
+    const auto* leased_down = l2.ptr(0, promo_e, 2);
     l2.commit_swap(0, kVictimE, dst_slot, 0, promo_e, promo_slot);
+    require(leased_gate && leased_down && l2.slot_ptr(promo_slot, 0) == leased_gate &&
+            l2.slot_ptr(promo_slot, 2) == leased_down,
+            "Prefetch must retain both physical planes across a concurrent expert remap");
     require(l2.slot_of(0, kVictimE) == dst_slot, "Victim expert must publish into dst_slot");
     require(!l2.has(0, promo_e), "Promoted expert must be unmapped from L2 on commit_swap");
     const uint8_t* victim_g = l2.ptr(0, kVictimE, 0, nullptr, /*require_pinned=*/true);
@@ -1507,6 +1534,10 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
     spares.clear();
 
+    l2.reclaim_quarantined_spares(promo_slot);
+    const auto other_spare = l2.acquire_swap_spare();
+    require(other_spare >= 0 && other_spare != promo_slot, "Prefetch lease must prevent recycling a live H2D source");
+    l2.release_unused_swap_spare(other_spare);
     l2.reclaim_quarantined_spares();
     while (true) {
         const int32_t sp = l2.acquire_swap_spare();
@@ -1557,6 +1588,9 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
     spares.clear();
 
+    l2.reclaim_quarantined_spares(dem_dst);
+    require(l2.slot_of(0, kDemVictimE) == dem_dst,
+            "A pending demotion must keep the prefetched victim mapped until H2D retires");
     l2.reclaim_quarantined_spares();
     require(l2.slot_of(0, kDemVictimE) == anon_slot,
             "reclaim_quarantined_spares must move demoted victim into anon_slot");
@@ -1585,8 +1619,6 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
 
     // Anonymous tail slab uses the lower pageable floor; pinned slab and swap_spare_slab_ remain intact
     // until free RAM drops further under the pinned floor.
-    const size_t floor = compute_pin_l2_floor_bytes(0);
-    const size_t anon_floor = std::min(floor, compute_pageable_l2_floor_bytes(0));
     if (anon_floor > 0) {
         if (anon_floor < floor) {
             const size_t freed_above_anon = l2.trim_if_pressured(anon_floor + 1, /*force_simulated=*/true);
@@ -1603,22 +1635,293 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
                 "Anonymous experts must be unmapped after tail trim");
         require(l2.slot_of(0, kVictimE) == dst_slot, "Victim in swap_spare_slab_ must survive tail trim");
 
-        // Trimming the pinned slab must also scrub any recycled slots from swap_free_slots_.
-        const size_t big_deficit = static_cast<size_t>(ElasticPinnedL2::kSlabSlots) * unit;
-        l2.trim_if_pressured(floor > big_deficit ? floor - big_deficit : 0, /*force_simulated=*/true);
+        // Recover with current L1 placement: keep the surviving victim, read
+        // only the missing half and never republish either promoted expert.
+        auto current = cands;
+        current[promo_e].e = kVictimE;
+        current[anon_e].e = kDemVictimE;
+        require(l2.target_slots() == l2.ready_slots() && l2.maintenance_due() && l2.refill(current),
+                "A pressure-trimmed L2 must be able to refill without restarting the model");
+        while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        require(l2.ready_slots() == kCandExperts && !l2.maintenance_due() && !l2.refill(current),
+                "A full cache must not requeue reads at every boundary");
+        require(l2.ptr(0, kVictimE, 0) == victim_g && victim_g[0] == 0x5a &&
+                !l2.has(0, promo_e) && !l2.has(0, anon_e) && l2.has(0, kDemVictimE),
+                "Refill lost a surviving victim or reloaded a promoted expert");
+        for (const auto& c : current)
+            require(l2.has(c.pl, c.e), "Refill must cover all current cold experts");
+
+        // Simulate a checked-out destination in the separate spare slab.
+        // Trim must retain it but scrub all recycled ordinary-slab slots.
+        int32_t held_spare = -1;
+        while (held_spare < 0) {
+            const int32_t sp = l2.acquire_swap_spare();
+            require(sp >= 0, "A live spare destination must be available");
+            if (sp >= kCandExperts) held_spare = sp;
+            else spares.push_back(sp);
+        }
+        for (const auto sp : spares) l2.release_unused_swap_spare(sp);
+        spares.clear();
+        l2.trim_if_pressured(0, /*force_simulated=*/true);
         require(l2.ready_slots() == 0, "Severe trim must release pinned slab after anonymous slab");
-        require(l2.slot_of(0, kVictimE) == dst_slot, "swap_spare_slab_ must remain live until release()");
+        require(l2.slot_of(0, kVictimE) == dst_slot && l2.writable_ptr(held_spare, 0) &&
+                budget->resident.load() == ElasticPinnedL2::kSwapSpareSlots * unit,
+                "A checked-out spare must protect the complete DMA allocation");
+        l2.release_unused_swap_spare(held_spare);
         int spare_remaining = 0;
         while (true) {
             const int32_t sp = l2.acquire_swap_spare();
             if (sp < 0) break;
             require(sp >= kCandExperts, "Trimmed pinned slab slot must be scrubbed from swap_free_slots_");
             ++spare_remaining;
+            spares.push_back(sp);
         }
         require(spare_remaining == ElasticPinnedL2::kSwapSpareSlots - 1,
                 "All unallocated swap_spare_slab_ slots must remain valid after trimming slabs_");
+        for (const auto sp : spares) l2.release_unused_swap_spare(sp);
+        spares.clear();
+        available.store(1);
+        require(l2.maintenance_due() && l2.trim_if_pressured(0, true) == ElasticPinnedL2::kSwapSpareSlots * unit &&
+                !l2.has(0, kVictimE) && !l2.writable_ptr(held_spare, 0) && l2.acquire_swap_spare() < 0 &&
+                !budget->resident.load() && !l2.maintenance_due(),
+                "Once quiescent under pressure even a spare-only pool must drop all mappings and charges");
+        available.store(recovered);
     }
-    std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, quarantine demotion, and trim\n";
+    l2.release();
+    require(!budget->resident.load(), "A released swap slab must return its charge");
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands, 0, 0, share, budget);
+    require(l2.enabled() && !l2.active() && !l2.packing() && l2.target_slots() == 0,
+            "A zero startup share must remain dormant without allocating any slab");
+    budget->workers.store(1);
+    require(!l2.maintenance_due() && !l2.refill(cands), "Sibling packing must block competing refill");
+    budget->workers.store(0);
+    require(l2.maintenance_due() && l2.refill(cands), "Dormant startup must recover on a later safe boundary");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == kCandExperts && budget->resident.load() <= total_cap &&
+            !l2.maintenance_due(), "Dormant recovery must finish within its share");
+    l2.release();
+    require(!budget->workers.load() && !budget->resident.load(), "Release must return all shared budget charges");
+    // Non-zero caps but real admission logic sees no usable bytes. A later
+    // sample must recover the exact pin/pageable split, not just total slots.
+    available.store(anon_floor);
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+             pinned_cap, total_cap, share, budget);
+    require(l2.enabled() && !l2.active() && !l2.packing() && !l2.ready_slots() &&
+            !l2.target_slots() && !budget->resident.load() && l2.acquire_swap_spare() < 0 &&
+            !l2.maintenance_due() && !l2.refill(cands), "Pressure must prevent initial allocation and busy retries");
+    available.store(recovered);
+    require(l2.maintenance_due() && l2.refill(cands), "A recovered memory sample must enable refill");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == kCandExperts && budget->resident.load() == total_cap &&
+            !l2.maintenance_due() && !l2.refill(cands), "Recovery must fill exactly one complete two-tier share");
+    for (int e = 0; e < kCandExperts; ++e) {
+        const int slot = l2.slot_of(0, e);
+        const auto* gate = l2.ptr(0, e, 0, nullptr, false);
+        const auto* down = l2.ptr(0, e, 2, nullptr, false);
+        require(slot >= 0 && l2.is_slot_pinned(slot) == (e < ElasticPinnedL2::kSlabSlots),
+                "Recovered expert tier must reflect remaining physical pages after swap allocation");
+        require(gate && down &&
+                !std::memcmp(gate, bytes->data() + e * unit_plane, unit_plane) &&
+                !std::memcmp(down, bytes->data() + e * unit_plane, unit_plane),
+                "A recovered expert must retain both original weight planes");
+    }
+    for (int i = 0; i < ElasticPinnedL2::kSwapSpareSlots; ++i)
+        require(l2.acquire_swap_spare() >= kCandExperts, "Recovery must restore the complete DMA spare pool");
+    require(l2.acquire_swap_spare() < 0, "Recovery duplicated a DMA spare");
+    l2.release();
+    require(!budget->workers.load() && !budget->resident.load(), "Recovery left live memory charges");
+    // A dormant pool has not evicted a slab. A window smaller than even
+    // the trickle size must be usable without paying the idle slab guard.
+    constexpr int small = ElasticPinnedL2::kTrickleSlabSlots / 2;
+    available.store(anon_floor);
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+             pinned_cap, total_cap, share, budget);
+    available.store(anon_floor + small * unit);
+    // Another application consumes the grant after the scheduler observed it.
+    // The refill worker must leave the active process alone and try again
+    // when a slot becomes available.
+    const auto scheduler = std::this_thread::get_id();
+    const auto reclaims = elastic_host::reclaim_count();
+    budget->available = [scheduler, anon_floor, &available] {
+        return scheduler == std::this_thread::get_id() ? available.load() : anon_floor;
+    };
+    require(l2.refill(cands), "Lost grant test did not start");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(!l2.ready_slots() && !budget->resident.load() &&
+            elastic_host::reclaim_count() == reclaims,
+            "Optional refill must not trim the process working set to obtain a slab");
+    budget->available = [&available] { return available.load(); };
+    require(l2.maintenance_due() && l2.refill(cands), "A narrow window must wake an empty pool");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == small && budget->resident.load() == small * unit &&
+            !budget->pending_pageable, "A narrow refill must take exactly the available cold slots");
+    if (anon_floor) {
+        require(l2.trim_if_pressured(anon_floor - 1, true) == small * unit, "Small slab must remain trimmable");
+        available.store(anon_floor - 1 + small * unit);
+        require(!l2.maintenance_due(), "Releasing a small slab cannot fund its own immediate re-read");
+        ElasticPinnedL2 other;
+        other.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands, 0, 0, share, budget);
+        require(!other.maintenance_due(), "A sibling cannot re-spend another pool's trim");
+        available.fetch_add(unit);
+        require(other.refill(cands), "A real free expert slot must still permit sibling recovery");
+        while (other.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        available.fetch_sub(unit);
+        require(other.ready_slots() == 1 && !l2.maintenance_due() && !other.maintenance_due(),
+                "A partial refill must still leave the observed eviction slack untouched");
+    }
+    l2.release();
+    require(!budget->eviction_slack.load(), "A released pool cannot leave its trim charged");
+    // Fail the second pageable slab. A packer, including a helper thread,
+    // can detect the missing source; no row from that slab may be published.
+    available.store(recovered);
+    auto broken = cands;
+    broken.back().e = kExperts;
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, std::move(broken),
+             0, total_cap, share, budget);
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto* published = l2.ptr(0, 0, 0);
+    const auto intact = [&] {
+        return published && l2.ptr(0, 0, 0) == published && !l2.has(0, ElasticPinnedL2::kSlabSlots) &&
+               l2.ready_slots() == ElasticPinnedL2::kSlabSlots && l2.target_slots() == l2.ready_slots() &&
+               !budget->workers.load() && !budget->pending_pageable &&
+               budget->resident.load() == ElasticPinnedL2::kSlabSlots * unit;
+    };
+    require(intact(), "A failed range must leave the prior slab intact and refund its pageable reservation");
+    budget->available = [scheduler, &available] {
+        if (std::this_thread::get_id() != scheduler) throw std::bad_alloc();
+        return available.load();
+    };
+    require(l2.refill(cands), "Could not exercise worker allocation failure");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(intact(), "Worker allocation failure must return the model-wide admission credit");
+    budget->available = [&available] { return available.load(); };
+    require(l2.refill(cands), "A failed worker must not prevent a later refill");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == kCandExperts && l2.ptr(0, 0, 0) == published &&
+            l2.has(0, kCandExperts - 1) && !budget->workers.load() && !budget->pending_pageable,
+            "Retry must publish only the missing slab");
+    l2.release();
+    // A WDDM budget loss after loader planning must include the spare.
+    available.store(recovered);
+    budget->nonlocal_room = [](int, bool) { return size_t{0}; };
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+             pinned_cap, total_cap, share, budget);
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == kCandExperts && l2.acquire_swap_spare() < 0 &&
+            budget->resident.load() == kCandExperts * unit && !budget->pending_pageable,
+            "A stale pin allowance must not allocate even the spare under NON_LOCAL pressure");
+    for (int e = 0; e < kCandExperts; ++e)
+        require(l2.has(0, e) && !l2.is_slot_pinned(l2.slot_of(0, e)),
+                "NON_LOCAL pressure must preserve pageable cold coverage");
+    // A full cache has no capacity work. Recover DMA in place without
+    // reconstructing candidates or rereading weight data.
+    const auto resident = budget->resident.load();
+    const auto live_pins = cuda_pinned_host_usage().live_bytes;
+    const auto* first = l2.ptr(0, 0, 0);
+    require(first && !l2.maintenance_due() && !l2.try_repin(),
+            "A full cache must stay pageable while NON_LOCAL is unavailable");
+    budget->nonlocal_room = [recovered](int, bool) { return recovered; };
+    budget->register_pages = [](void*, size_t, unsigned) { return cudaErrorMemoryAllocation; };
+    require(l2.try_repin(), "Recovered NON_LOCAL must schedule an in-place registration");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ptr(0, 0, 0) == first && !l2.is_slot_pinned(l2.slot_of(0, 0)) &&
+            l2.ready_slots() == kCandExperts && budget->resident.load() == resident &&
+            cuda_pinned_host_usage().live_bytes == live_pins && !l2.try_repin(),
+            "Failed registration must keep every CPU hit and back off without leaking pins");
+    budget->register_pages = cuda_host_register;
+    budget->workers.store(1);
+    require(!l2.try_repin(), "Do not compete with a sibling recovery worker");
+    budget->workers.store(0);
+    require(l2.try_repin(), "A transient registration failure must not permanently disable DMA");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ptr(0, 0, 0, nullptr, true) == first &&
+            !l2.is_slot_pinned(l2.slot_of(0, kCandExperts - 1)) &&
+            cuda_pinned_host_usage().live_bytes > live_pins && budget->resident.load() == resident,
+            "Register one full cold slab per boundary, retaining its address and memory charge");
+    require(l2.try_repin(), "A second safe boundary must cover the remaining pageable tail");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(!l2.try_repin() && budget->resident.load() == resident,
+            "A fully registered cache must not schedule more work");
+    for (const auto& c : cands) {
+        const auto* ptr = l2.ptr(c.pl, c.e, 2, nullptr, true);
+        require(ptr && !std::memcmp(ptr, bytes->data() + c.e * unit_plane, unit_plane),
+                "Registration must retain byte-exact weights");
+    }
+    // A failed unpin must not leave an address registered after freeing
+    // its backing allocation, even on the full-slab eviction path.
+    const auto pins_before_trim = cuda_pinned_host_usage().live_bytes;
+    budget->unregister_pages = [](void*) { return cudaErrorUnknown; };
+    available.store(0);
+    require(!l2.trim_if_pressured() && l2.ready_slots() == kCandExperts &&
+            budget->resident.load() == resident && cuda_pinned_host_usage().live_bytes == pins_before_trim,
+            "A refused unpin must retain the complete allocation and both memory charges");
+    for (const auto& c : cands)
+        require(l2.ptr(c.pl, c.e, 2, nullptr, true), "A refused unpin must keep DMA lookups valid");
+    budget->unregister_pages = cuda_host_unregister;
+    available.store(recovered);
+    if (floor > anon_floor) {
+        available.store(floor - 1);
+        require(l2.maintenance_due() && !l2.trim_if_pressured() &&
+                l2.has(0, kCandExperts - 1) && !l2.is_slot_pinned(l2.slot_of(0, kCandExperts - 1)) &&
+                !l2.try_repin() && budget->resident.load() == resident,
+                "Moderate pressure must undo a registration without discarding expert data");
+        available.store(recovered);
+    }
+    l2.release();
+    require(!budget->workers.load() && !budget->resident.load() &&
+            cuda_pinned_host_usage().live_bytes == live_pins, "Pageable recovery leaked its budget");
+    // Two startup workers planned a full pin slab apiece. Only one
+    // narrow NON_LOCAL window remains by their first live allocation.
+    ElasticPinnedL2 sibling;
+    const PinL2Share half{total_cap, 0, 2 * total_cap, 0, 2 * total_cap};
+    available.store(floor + 2 * total_cap);
+    const auto shared_window = cuda_host_page_span(small * unit);
+    std::atomic<size_t> remaining_room{2 * shared_window};
+    budget->pending_pins = [shared_window] { return shared_window; };
+    budget->nonlocal_room = [&remaining_room](int, bool) { return remaining_room.exchange(0); };
+    for (auto* pool : {&l2, &sibling}) {
+        pool->start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+                    ElasticPinnedL2::kSlabSlots * unit, total_cap, half, budget);
+    }
+    while (l2.packing() || sibling.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    int pinned = 0;
+    for (auto* pool : {&l2, &sibling}) {
+        require(pool->ready_slots() == kCandExperts, "Both pools must keep pageable coverage");
+        for (const auto& c : cands)
+            if (pool->is_slot_pinned(pool->slot_of(c.pl, c.e))) ++pinned;
+    }
+    require(static_cast<size_t>(pinned) == shared_window / unit && !budget->pending_pageable &&
+            budget->resident.load() == 2 * kCandExperts * unit,
+            "Mixed pools must share the last narrow pin window without skipping or duplicating slots");
+    sibling.release();
+    l2.release();
+    require(!budget->workers.load() && !budget->resident.load(), "Sibling recovery leaked its budget");
+    // Only one pool donated scratch. Report its measured cutoff even if
+    // startup packing is still active, then use the ordinary refill path.
+    const size_t cold_bytes = small * unit;
+    const PinL2Share lean{cold_bytes, 0, 2 * cold_bytes, 0, 4 * cold_bytes};
+    std::vector<PinL2Candidate> cold(cands.begin(), cands.begin() + small);
+    for (auto* pool : {&l2, &sibling})
+        pool->start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cold,
+                    0, cold_bytes, lean, budget);
+    l2.observe_tail(kExperts - 3 * small);
+    sibling.observe_tail(kExperts - small);
+    while (l2.packing() || sibling.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(budget->resident.load() == 2 * cold_bytes && budget->observed_tail.load() == 2 * cold_bytes &&
+            l2.maintenance_due() && !sibling.maintenance_due(), "Startup must not preallocate a speculative tail");
+    for (int e = small; e < 3 * small; ++e) cold.push_back({0, e, 2, kExperts - e - 1, 0.0});
+    require(l2.refill(cold), "A measured donor must be able to grow beyond its initial candidate count");
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.ready_slots() == 3 * small && sibling.ready_slots() == small &&
+            budget->resident.load() == lean.user_cap, "Only the donor may consume the remaining room");
+    l2.observe_tail(kExperts - small);
+    sibling.observe_tail(kExperts - 3 * small);
+    require(!sibling.maintenance_due() && !sibling.refill(cold),
+            "Changing donors cannot spend a still-resident replica twice");
+    sibling.release();
+    l2.release();
+    require(!budget->observed_tail.load() && !budget->resident.load(), "Donor recovery leaked a shared charge");
+    std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, trim and recovery\n";
 }
 
 static void test_elastic_decode_pool(CudaContext& ctx) {

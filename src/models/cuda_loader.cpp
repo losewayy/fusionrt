@@ -341,6 +341,7 @@ struct L2HostBudget {
     size_t owned_remaining = 0;
     size_t pinned_bytes = 0;
     size_t owned_bytes = 0;
+    std::shared_ptr<PinL2HostBudget> pins = std::make_shared<PinL2HostBudget>();
 };
 
 std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes) {
@@ -1369,30 +1370,19 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             const size_t anon_floor = std::min(pinned_floor, compute_pageable_l2_floor_bytes(cfg_out.moe.ram_reserve_mib));
             size_t comfort_budget = (avail > pinned_floor) ? (avail - pinned_floor) : 0;
             size_t cold_extend_budget = (avail > anon_floor) ? (avail - anon_floor) : 0;
-            if (cfg_out.moe.pin_l2_gib > 0) {
-                const size_t user_cap = static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30;
-                comfort_budget = std::min(comfort_budget, user_cap);
-                cold_extend_budget = std::min(cold_extend_budget, user_cap);
-            }
-            size_t pinned_budget = comfort_budget;
-            // On Windows WDDM, cudaHostAlloc consumes DXGI NON_LOCAL (shared GPU)
-            // memory; reserve headroom for host KV archival, checkpoints, and staging
-            // so pinning L2 experts cannot exhaust WDDM commit on long-context turns.
-            // Anonymous CPU-only L2 slabs do not consume DXGI NON_LOCAL headroom.
-            size_t wddm_nonlocal_cap = pinned_budget;
-            bool has_wddm_nonlocal = false;
-            size_t wddm_budget_mib = 0, wddm_used_mib = 0;
-            if (const auto nl = query_wddm_nonlocal_memory(ctx.info().device_id)) {
-                const size_t nl_free = nl->budget > nl->usage ? (nl->budget - nl->usage) : 0;
-                // Reserve ~20% (min 2.5 GiB) of WDDM non-local pinned budget for host KV
-                // archival, checkpoints, NVMe staging, and runtime pinned buffers.
-                const size_t reserve = std::max(size_t{2560} << 20, nl->budget / 5);
-                wddm_nonlocal_cap = nl_free > reserve ? (nl_free - reserve) : 0;
-                pinned_budget = std::min(pinned_budget, wddm_nonlocal_cap);
-                has_wddm_nonlocal = true;
-                wddm_budget_mib = nl->budget >> 20;
-                wddm_used_mib = nl->usage >> 20;
-            }
+            const size_t user_cap = cfg_out.moe.pin_l2_gib > 0
+                ? static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30
+                : std::numeric_limits<size_t>::max();
+            comfort_budget = std::min(comfort_budget, user_cap);
+            cold_extend_budget = std::min(cold_extend_budget, user_cap);
+            const auto host_budget = l2 ? l2->pins : std::make_shared<PinL2HostBudget>();
+            const auto nl = query_wddm_nonlocal_memory(ctx.info().device_id);
+            // An unavailable WDDM sample only pauses pinning. Anonymous CPU
+            // slabs keep their full coverage and can be registered later.
+            host_budget->wddm = ctx.info().wddm || nl.has_value();
+            const size_t shared_free = nl ? nl->budget - std::min(nl->budget, nl->usage)
+                                          : host_budget->wddm ? 0 : std::numeric_limits<size_t>::max();
+            const size_t pin_cap = host_budget->net_pin_room(shared_free);
             const size_t n_pools = built_pools.size();
             std::vector<size_t> cold_demands(n_pools, 0);
             std::vector<size_t> tail_demands(n_pools, 0);
@@ -1405,9 +1395,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 const size_t total_exps = p->layers.size() * static_cast<size_t>(p->E);
                 const size_t cold = total_exps > static_cast<size_t>(p->l1_slots)
                     ? (total_exps - static_cast<size_t>(p->l1_slots)) : 0;
-                const size_t tail = static_cast<size_t>(std::max(0, p->l1_slots -
-                    compute_pin_l2_borrow_cover(p->l1_slots, p->E, unit,
-                        static_cast<size_t>(p->l1_slots) * unit / 2)));
+                const size_t tail = static_cast<size_t>(p->l1_slots - p->pin_l2_begin());
                 cold_demands[bi] = cold * unit;
                 tail_demands[bi] = tail * unit;
                 total_cold += cold_demands[bi];
@@ -1417,54 +1405,21 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // finish covering true cold experts (reaching 0% cold_mmap); never spend
             // below pinned_floor on redundant L1 borrow-cover tail backups.
             const size_t host_total_budget = std::max(comfort_budget, std::min(cold_extend_budget, total_cold));
-            pinned_budget = std::min(pinned_budget, host_total_budget);
-            if (has_wddm_nonlocal) {
-                std::clog << "MoE WDDM non-local pinned budget: budget_mib=" << wddm_budget_mib
-                          << " used_mib=" << wddm_used_mib
-                          << " cap_mib=" << (wddm_nonlocal_cap >> 20)
+            const size_t pinned_budget = std::min(pin_cap, comfort_budget);
+            if (nl) {
+                std::clog << "MoE WDDM non-local pinned budget: budget_mib=" << (nl->budget >> 20)
+                          << " used_mib=" << (nl->usage >> 20)
+                          << " cap_mib=" << (pin_cap >> 20)
                           << " pinned_mib=" << (pinned_budget >> 20)
                           << " host_total_mib=" << (host_total_budget >> 20) << '\n';
             }
-            // Prioritize 100% of cold experts across all pools before spending
-            // leftover RAM on L1 borrow-cover tails so differing tail ratios
-            // cannot starve one pool into cold_mmap faults.
-            auto split_cold_then_tail = [&](size_t budget, std::vector<size_t>& out_caps) {
-                if (budget == 0) return;
-                if (total_cold > 0) {
-                    if (budget >= total_cold) {
-                        for (size_t bi = 0; bi < n_pools; ++bi) out_caps[bi] = cold_demands[bi];
-                        budget -= total_cold;
-                    } else {
-                        const double share_scale = static_cast<double>(budget) / static_cast<double>(total_cold);
-                        for (size_t bi = 0; bi < n_pools; ++bi) {
-                            if (cold_demands[bi] == 0) continue;
-                            out_caps[bi] = std::min(cold_demands[bi],
-                                static_cast<size_t>(static_cast<double>(cold_demands[bi]) * share_scale));
-                        }
-                        return;
-                    }
-                }
-                if (budget > 0 && total_tail > 0) {
-                    if (budget >= total_tail) {
-                        for (size_t bi = 0; bi < n_pools; ++bi) out_caps[bi] += tail_demands[bi];
-                    } else {
-                        const double share_scale = static_cast<double>(budget) / static_cast<double>(total_tail);
-                        for (size_t bi = 0; bi < n_pools; ++bi) {
-                            if (tail_demands[bi] == 0) continue;
-                            out_caps[bi] += std::min(tail_demands[bi],
-                                static_cast<size_t>(static_cast<double>(tail_demands[bi]) * share_scale));
-                        }
-                    }
-                }
-            };
-            std::vector<size_t> total_caps(n_pools, 0);
-            std::vector<size_t> pinned_caps(n_pools, 0);
-            split_cold_then_tail(host_total_budget, total_caps);
-            split_cold_then_tail(pinned_budget, pinned_caps);
             for (size_t bi = 0; bi < n_pools; ++bi) {
-                if (total_caps[bi] == 0 && pinned_caps[bi] == 0) continue;
-                pinned_caps[bi] = std::min(pinned_caps[bi], total_caps[bi]);
-                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.ram_reserve_mib, pinned_caps[bi], total_caps[bi]);
+                const PinL2Share share{cold_demands[bi], tail_demands[bi], total_cold, total_tail, user_cap};
+                // A transient lack of room at load time leaves an empty cache
+                // eligible for refill; only the configured cap is permanent.
+                if (share.bytes(user_cap) == 0) continue;
+                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.ram_reserve_mib,
+                    share.bytes(pinned_budget), share.bytes(host_total_budget), share, host_budget);
             }
         }
         *out_pools = std::move(built_pools);
@@ -2009,6 +1964,19 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     mapped_tok_embeddings_.reset();
     if (!private_weights) gguf_weights_.release();
     hooks.set_placement(kv_dtype, budget);
+    if (hooks.host_credit) {
+        // Snapshot the placement after it has been applied. Workers may
+        // outlive the session; only the shared atomic counters stay live.
+        l2_host.pins->pending_pins = [usage = hooks.host_credit(), page = budget.kv_page_bytes,
+            window = budget.active_kv_bytes, checkpoints = budget.host_pinned_bytes.value_or(budget.recurrent_bytes)] {
+            const auto staging = CudaKvPool::cold_nvme_staging_bytes(page, usage.cold_nvme_budget());
+            return usage.pending_pins(page, window, checkpoints, staging, cuda_host_page_span(page));
+        };
+    }
+    if (l2_host.enabled) {
+        l2_host.pins->wddm = ctx.info().wddm;
+        l2_host.pinned_remaining = std::min(l2_host.pinned_remaining, l2_host.pins->pin_room(ctx.info().device_id));
+    }
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
         else weights.reset();

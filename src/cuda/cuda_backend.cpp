@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -133,7 +135,7 @@ void CudaKvPool::set_kv_vram_budget_bytes(size_t bytes) {
 void CudaKvPool::set_kv_host_budget_bytes(size_t bytes) {
     if (checkpoints_.kv_capacity(bytes) < checkpoints_.kv_pinned() || bytes < checkpoints_.borrowed())
         throw std::invalid_argument("Host KV budget is below existing allocation");
-    host_budget_bytes_ = bytes;
+    checkpoints_.set_kv_budget(bytes);
 }
 
 size_t CudaKvPool::pin_room(size_t available) const {
@@ -186,7 +188,7 @@ void CudaKvPool::set_kv_nvme_budget_bytes(size_t bytes) {
         static_cast<size_t>(nvme_pages_) > (bytes - nvme_auxiliary_bytes_) / nvme_store_->aligned_page_bytes()))
         throw std::invalid_argument("NVMe KV budget is below existing allocation");
     nvme_budget_bytes_ = bytes;
-    if (nvme_store_) nvme_store_->set_budget_bytes(std::max(size_t{1}, bytes - std::min(bytes, nvme_auxiliary_bytes_)));
+    update_nvme_budget();
 }
 
 void CudaKvPool::set_kv_nvme_dir(std::filesystem::path dir) {
@@ -207,6 +209,24 @@ static size_t nvme_page_stride(size_t bytes) {
     return ((bytes + sector - 1) / sector) * sector;
 }
 
+static size_t nvme_batch_target(size_t stride, size_t free_pages) {
+    constexpr size_t batch_bytes = size_t{8} << 20;  // Existing NVMe transfer window.
+    return std::min(std::max(size_t{1}, batch_bytes / stride), free_pages);
+}
+
+size_t CudaKvPool::cold_nvme_staging_bytes(size_t page_bytes, size_t disk_bytes) {
+    constexpr auto padding = NvmePageStore::kSectorBytes - 1;
+    if (!page_bytes || disk_bytes < page_bytes || page_bytes > std::numeric_limits<size_t>::max() - padding) return 0;
+    const auto stride = nvme_page_stride(page_bytes);
+    const auto count = nvme_batch_target(stride, disk_bytes / stride);
+    if (!count) return 0;
+    constexpr auto buffers = std::tuple_size_v<decltype(nvme_staging_)>;
+    constexpr auto ceiling = std::numeric_limits<size_t>::max();
+    if (count * stride > ceiling / buffers - padding) return ceiling;
+    const auto bytes = cuda_host_page_span(count * stride + padding);
+    return bytes && bytes <= ceiling / buffers ? buffers * bytes : ceiling;
+}
+
 bool CudaKvPool::ensure_nvme_tier(size_t keep_ram_bytes) {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return false;
     if (!nvme_store_) {
@@ -217,13 +237,12 @@ bool CudaKvPool::ensure_nvme_tier(size_t keep_ram_bytes) {
         nvme_store_ = std::move(store);
     }
     if (!nvme_staging_[0]) {
-        constexpr size_t batch_bytes = size_t{8} << 20;
         const auto stride = nvme_store_->aligned_page_bytes();
         const auto room = pin_room(available_host_());
         const auto per_buffer = (room - std::min(room, keep_ram_bytes)) / nvme_staging_.size();
         const auto padding = NvmePageStore::kSectorBytes - 1;
         const auto fits = (per_buffer - std::min(per_buffer, padding)) / stride;
-        const auto count = std::min({std::max(size_t{1}, batch_bytes / stride), fits, nvme_free_pages()});
+        const auto count = std::min(nvme_batch_target(stride, nvme_free_pages()), fits);
         if (!count) return false;
         const auto bytes = count * stride + padding;
         std::array<PinnedPage, 2> buffers{PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
@@ -237,6 +256,7 @@ bool CudaKvPool::ensure_nvme_tier(size_t keep_ram_bytes) {
             buffer.reset(ptr);
         }
         nvme_staging_ = std::move(buffers);
+        checkpoints_.set_cold_nvme_budget(0);
         nvme_batch_pages_ = count;
     }
     return true;
@@ -621,8 +641,13 @@ size_t CudaKvPool::nvme_auxiliary_capacity() const {
 void CudaKvPool::set_nvme_auxiliary_bytes(size_t bytes) {
     if (bytes == nvme_auxiliary_bytes_) return;
     nvme_auxiliary_bytes_ = bytes;
+    update_nvme_budget();
+}
+
+void CudaKvPool::update_nvme_budget() {
+    const auto remaining = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_);
+    checkpoints_.set_cold_nvme_budget(nvme_staging_[0] ? 0 : remaining);
     if (nvme_store_) {
-        const auto remaining = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_);
         // NvmePageStore's public zero ceiling means unlimited; use a sub-sector ceiling to disable writes.
         nvme_store_->set_budget_bytes(std::max(size_t{1}, remaining));
     }
@@ -1150,6 +1175,7 @@ void CudaKvPool::release() {
     nvme_store_.reset();
     for (auto& buffer : nvme_staging_) buffer.reset();
     nvme_batch_pages_ = 0;
+    update_nvme_budget();
 }
 
 CudaArena::~CudaArena() {

@@ -1101,7 +1101,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     report.host_kv_budget_bytes = host_kv_budget;
     report.host_checkpoint_budget_bytes = host_checkpoint_budget;
     return {{pool_budget(report), budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
-             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
+             host_commit.host_pinned_bytes, kv_page_bytes, std::min(kv_bytes, checked_host_mul(max_pages, kv_page_bytes)),
+             recurrent_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
              readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena),
              readonly_cache ? elastic_vmm_min_slots : 0,
              readonly_cache ? elastic_kv_floor_bytes : 0,

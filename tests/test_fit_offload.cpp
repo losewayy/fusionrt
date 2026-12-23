@@ -660,17 +660,46 @@ void unified_cost_planner_tests() {
                 pin_l2_budget_bytes(5 * gib, 4 * gib, 2 * gib) == gib &&
                 pin_l2_budget_bytes(0, 4 * gib, gib) == 0,
                 "Pinned L2 must respect a zero shared cap and recheck current host headroom");
+        require(pin_l2_check_due(31, 35, 16) && pin_l2_check_due(62, 70, 32) &&
+                !pin_l2_check_due(35, 39, 16) && !pin_l2_check_due(64, 64, 32) &&
+                pin_l2_check_due(4, 11, 5) && pin_l2_check_due(10, 0, 11),
+                "L2 polling must detect crossed boundaries without double charging a step");
+        const PinL2Share first{3 * gib, gib, 4 * gib, 4 * gib, 6 * gib};
+        const PinL2Share second{gib, 3 * gib, 4 * gib, 4 * gib, 6 * gib};
+        require(first.bytes(2 * gib) == 3 * gib / 2 && second.bytes(2 * gib) == gib / 2 &&
+                first.bytes(8 * gib) == 7 * gib / 2 && second.bytes(8 * gib) == 5 * gib / 2,
+                "Mixed pools must share one user cap and prioritize cold experts before L1 replicas");
+        require(pin_l2_refill_bytes(first, 3 * gib, 4 * gib, 2 * gib, gib, 0, 0) == 0 &&
+                pin_l2_refill_bytes(first, 4 * gib, 4 * gib, 2 * gib, gib, 0, 0) == 3 * gib / 4 &&
+                pin_l2_refill_bytes(first, 4 * gib, 4 * gib, 2 * gib, gib, 4 * gib, 3 * gib) == 0,
+                "A just-freed slab cannot fund its own refill; only cold coverage can use the lower floor");
+        require(pin_l2_refill_bytes(second, 7 * gib, 4 * gib, 2 * gib, gib, 4 * gib, gib) == 3 * gib / 2 &&
+                pin_l2_refill_bytes(first, 7 * gib, 8 * gib, 8 * gib, gib, 0, 0) == 0,
+                "Refill must account for resident siblings and respect an explicit higher user reserve");
+        require(pin_l2_room(4 * gib, 8 * gib, gib, 2 * gib) == 2 * gib &&
+                pin_l2_room(4 * gib, 8 * gib, 6 * gib, gib) == gib &&
+                pin_l2_room(unlimited, 8 * gib, 6 * gib, gib) == gib &&
+                pin_l2_room(unlimited, unlimited, 0, 0) == unlimited &&
+                pin_l2_room(0, unlimited, 0, 0) == 0 &&
+                pin_l2_room(8 * gib, 8 * gib, 9 * gib, 0) == 0 &&
+                pin_l2_room(unlimited, 8 * gib, 0, unlimited) == 0,
+                "Pinned L2 must honor outstanding allocations and the tighter of DXGI and process headroom");
         require(fits_prefetched_window(5 * gib, 4 * gib, gib) &&
                 !fits_prefetched_window(5 * gib, 4 * gib, gib + 1) &&
                 !fits_prefetched_window(0, 4 * gib, gib) &&
                 !fits_prefetched_window(5 * gib, 8 * gib, gib),
                 "Mapped prefill must preserve the RAM floor and fall back when headroom is unknown");
-        require(compute_pin_l2_borrow_cover(5000, 256) == 5000 - 512,
-                "Pinned L2 borrow cover must derive from 2*E rather than hardcoded 1500");
-        require(compute_pin_l2_borrow_cover(5000, 256, 2 * mib, 512 * mib) == 5000 - (512 + 256),
-                "Pinned L2 borrow cover must account for extra single-sweep scratch borrow bytes");
-        require(compute_pin_l2_borrow_cover(300, 256) == 0,
-                "Pinned L2 borrow cover must clamp cleanly to 0 for small pools");
+        require(pin_l2_tail_begin(4096, 0, 40) == 4096 && pin_l2_tail_begin(4096, 4000, 40) == 4000 &&
+                pin_l2_tail_begin(4096, 32, 40) == 40 && pin_l2_tail_begin(900, 1000, 40) == 900,
+                "Only the real KV shrink interval can request L1 replicas at load time");
+        require(pin_l2_tail_begin(4096, 4000, 40, 3300) == 3300 &&
+                pin_l2_tail_begin(4096, 3200, 40, 3300) == 3200 && pin_l2_tail_begin(796, 1077, 40, 15) == 15,
+                "Union overlapping KV and prefill tails by actual retained slots, even below the KV floor");
+        const auto donor = first.observed(4 * gib, 4 * gib), peer = second.observed(0, 4 * gib);
+        require(donor.bytes(6 * gib) == 17 * gib / 4 && peer.bytes(6 * gib) == 7 * gib / 4 &&
+                pin_l2_refill_bytes(donor, 7 * gib, 4 * gib, 2 * gib, 0, 11 * gib / 2, 3 * gib) == gib / 2 &&
+                pin_l2_refill_bytes(donor, 7 * gib, 4 * gib, 2 * gib, 0, 6 * gib, 3 * gib) == 0,
+                "Changing donors must preserve the shared byte cap while a peer retains earlier replicas");
         const auto t1 = pin_l2_tier_budgets(16 * gib, 4 * gib, 5 * gib, 10 * gib);
         require(t1.pinned_bytes == 5 * gib && t1.total_bytes == 10 * gib,
                 "Two-tier budget must allow anonymous CPU-L2 headroom beyond pinned cap");

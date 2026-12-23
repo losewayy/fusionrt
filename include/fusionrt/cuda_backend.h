@@ -70,14 +70,15 @@ public:
     size_t page_ins() const { return page_ins_; }
     size_t page_outs() const { return page_outs_; }
     size_t vram_budget_bytes() const { return vram_budget_bytes_; }
-    size_t host_budget_bytes() const { return host_budget_bytes_; }
-    size_t host_capacity_bytes() const { return checkpoints_.kv_capacity(host_budget_bytes_); }
+    size_t host_budget_bytes() const { return checkpoints_.kv_budget(); }
+    size_t host_capacity_bytes() const { return checkpoints_.kv_capacity(host_budget_bytes()); }
     size_t host_available_bytes() const { return available_host_(); }
     bool reserve_lease_pages(size_t count, size_t page_bytes);
     size_t lease_pages() const { return lease_pages_; }
     HostCheckpointBudget& checkpoints() { return checkpoints_; }
     const HostCheckpointBudget& checkpoints() const { return checkpoints_; }
     size_t nvme_budget_bytes() const { return nvme_budget_bytes_; }
+    static size_t cold_nvme_staging_bytes(size_t page_bytes, size_t disk_bytes);
     size_t bytes() const { return pages_ * page_bytes_; }
     int pages() const { return pages_; }
     size_t reserved_bytes() const { return physical_.size() * page_bytes_; }
@@ -121,6 +122,7 @@ private:
         int64_t nvme_slot = -1;
     };
     bool ensure_nvme_tier(size_t keep_ram_bytes = 0);
+    void update_nvme_budget();
     size_t nvme_free_pages() const;
     size_t ram_free_pages(size_t room) const;
     size_t pin_room(size_t available) const;
@@ -155,7 +157,6 @@ private:
     size_t page_outs_ = 0;
     std::function<size_t()> available_host_;
     size_t host_reserve_bytes_ = 0;
-    size_t host_budget_bytes_ = 0;
     HostCheckpointBudget checkpoints_;
     // Only a deficit not covered by resident pages needs spare backing.
     size_t lease_pages_ = 0;

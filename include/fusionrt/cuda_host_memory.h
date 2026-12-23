@@ -14,6 +14,8 @@ struct CudaPinnedHostUsage {
 };
 
 CudaPinnedHostUsage cuda_pinned_host_usage();
+// Same page charge as cuda_host_alloc, or zero on overflow.
+size_t cuda_host_page_span(size_t bytes);
 cudaError_t cuda_host_alloc(void** address, size_t bytes, unsigned int flags = cudaHostAllocDefault);
 template<typename T>
 cudaError_t cuda_host_alloc(T** address, size_t bytes, unsigned int flags = cudaHostAllocDefault) {

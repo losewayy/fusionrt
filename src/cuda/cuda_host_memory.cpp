@@ -150,6 +150,10 @@ CudaPinnedHostUsage cuda_pinned_host_usage() {
     return pinned_allocations().usage();
 }
 
+size_t cuda_host_page_span(size_t bytes) {
+    return charge_bytes(bytes);
+}
+
 cudaError_t cuda_host_alloc(void** address, size_t bytes, unsigned int flags) {
     if (!address) return cudaErrorInvalidValue;
     void* data = nullptr;

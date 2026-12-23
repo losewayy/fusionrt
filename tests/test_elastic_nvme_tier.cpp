@@ -336,15 +336,19 @@ static void test_host_checkpoint_credit() {
     CHECK(capacity == budget.target + page + 13);
     CHECK(budget.limit(kv, 5 * page) == budget.target);
     const auto observer = budget;
+    CHECK(observer.pending_pins(0, 0, page, 0) == page);
+    CHECK(observer.pending_pins(0, 0, 0, 0) == 0);  // A pageable target does not reserve pins.
     {
         auto anchor = budget.reserve(page, capacity);
         CHECK(anchor);
         anchor->pin(page);
         CHECK(observer.pinned() == page && !budget.borrowed());
+        CHECK(observer.pending_pins(0, 0, page, 0) == 0);
         // One byte beyond the last spare partial page must not be promised.
         CHECK(!budget.reserve(2 * page + 14, capacity));
         auto prompt = budget.reserve(2 * page + 13, capacity);
         CHECK(prompt && budget.kv_capacity(kv) == 3 * page);
+        CHECK(!observer.pending_pins(0, 0, 2 * page, 0));  // No free target for another pin.
         auto in_transit = prompt;
         prompt.reset();
         CHECK(budget.used() == capacity && budget.pinned() == page);
@@ -357,6 +361,7 @@ static void test_host_checkpoint_credit() {
     CHECK(!budget.reserve(1, budget.limit(0, 0)));
     budget.target = std::numeric_limits<size_t>::max() - 1;
     CHECK(budget.limit(kv, 0) == std::numeric_limits<size_t>::max());
+    CHECK(budget.pending_pins(0, 0, budget.target, page) == std::numeric_limits<size_t>::max());
 }
 
 static void test_kv_disk_cache_integrity() {
@@ -654,6 +659,16 @@ static void test_cuda_kv_pool_nvme_tier() {
     // Both tiers must contribute or this already admitted table cannot park.
     pool.set_nvme_auxiliary_bytes(2 * page_bytes + 1);
     const size_t staging = 2 * (page_bytes + NvmePageStore::kSectorBytes - 1);
+    pool.checkpoints().target = page_bytes;
+    const auto observer = pool.checkpoints();
+    CHECK(!CudaKvPool::cold_nvme_staging_bytes(page_bytes, 0));
+    CHECK(!CudaKvPool::cold_nvme_staging_bytes(page_bytes, page_bytes - 1));
+    CHECK(CudaKvPool::cold_nvme_staging_bytes(page_bytes, observer.cold_nvme_budget()) ==
+          2 * cuda_host_page_span(staging / 2));
+    CHECK(observer.pending_pins(page_bytes, 2 * page_bytes, 0, staging) == page_bytes + staging);
+    CHECK(observer.pending_pins(page_bytes, 2 * page_bytes, 0, 0, page_bytes + 1) == page_bytes + 1);
+    constexpr auto unlimited = std::numeric_limits<size_t>::max();
+    CHECK(observer.pending_pins(1, page_bytes, 0, 0, unlimited) == unlimited);
     pool.set_host_reserve_bytes(pressured - staging - page_bytes);
     CHECK(pool.spill_table_to_host(ctx, tab_a));
     CHECK(pool.pages() == 0);
@@ -676,13 +691,20 @@ static void test_cuda_kv_pool_nvme_tier() {
     };
     // Recycle a resident pin for a protected turn. Restore both tiers before
     // demotion, then park again without any new RAM or pin headroom.
-    const auto observer = pool.checkpoints();
+    CHECK(!observer.cold_nvme_budget() && !observer.pending_pins(page_bytes, 2 * page_bytes, 0, 0));
     pool.set_host_reserve_bytes(pressured);
     CHECK(pool.reserve_lease_pages(1, page_bytes) && observer.kv_pinned() == page_bytes);
     pool.ensure(ctx, la, tab_a, 2 * kKvPageTokens, 2 * kKvPageTokens);
     check_a();
     CHECK(!pool.host_pages() && !pool.nvme_pages() && observer.kv_pinned() == page_bytes);
     pool.set_kv_host_budget_bytes(2 * page_bytes);
+    CHECK(observer.pending_pins(page_bytes, 2 * page_bytes, 0, 0) == page_bytes);
+    CHECK(!observer.pending_pins(page_bytes, page_bytes, 0, 0));  // Explicit quota exceeds one window.
+    {
+        auto loan = observer.reserve(page_bytes + 1, page_bytes + 1);
+        CHECK(loan && !observer.pending_pins(page_bytes, 2 * page_bytes, 0, 0));
+    }
+    CHECK(observer.pending_pins(page_bytes, 2 * page_bytes, 0, 0) == page_bytes);
     CHECK(!pool.reserve_lease_pages(2, page_bytes));
     CHECK(pool.spill_table_to_host(ctx, tab_a));
     CHECK(pool.host_pages() == 1 && pool.nvme_pages() == 1 && observer.kv_pinned() == page_bytes);

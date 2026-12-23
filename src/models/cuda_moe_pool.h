@@ -203,7 +203,15 @@ struct CudaMoePool {
     mutable std::vector<int32_t> pin_l2_cpu_scratch_map_;
 
     void init_pinned_l2(CudaContext& ctx, int ram_reserve_mib,
-                        size_t pinned_cap_bytes, size_t total_cap_bytes = 0);
+                        size_t pinned_cap_bytes, size_t total_cap_bytes = 0,
+                        PinL2Share share = {}, std::shared_ptr<PinL2HostBudget> budget = {});
+    std::vector<PinL2Candidate> pin_l2_candidates();
+    int pin_l2_begin(int retained = -1) const noexcept {
+        return pin_l2_tail_begin(l1_slots, has_elastic_vmm() ? min_l1_slots : 0,
+                                 static_cast<int>(layers.size()), retained);
+    }
+    void maintain_pinned_l2(cudaStream_t stream, bool after_prefill);
+    int64_t l2_last_check_ = 0;
     void release_pinned_l2();
     bool pin_l2_active() const noexcept { return pinned_l2.active(); }
     bool pin_l2_has(int pool_layer, int expert) const noexcept { return pinned_l2.has(pool_layer, expert); }
@@ -214,7 +222,7 @@ struct CudaMoePool {
     bool try_copy_expert_plane_from_pinned_l2(int pool_layer, int expert, size_t plane,
                                               void* dst, cudaStream_t stream) const;
     bool try_copy_expert_from_pinned_l2(int pool_layer, int expert, int dst_slot,
-                                        int capacity, cudaStream_t stream) const;
+                                        int capacity, cudaStream_t stream, int leased_slot = -1) const;
     bool fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
                                   const int32_t* mapping, std::span<const int32_t> offloaded,
                                   CpuMoeL2Slabs& out, bool allow_partial = false) const;

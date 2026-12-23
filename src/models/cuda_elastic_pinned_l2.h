@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,59 @@ struct PinL2TierBudgets {
     size_t total_bytes = 0;
 };
 
+// One partition for both startup and recovery. Reserve every pool's share of
+// true cold experts before spending any residual budget on replicas of L1.
+struct PinL2Share {
+    size_t cold = 0, tail = 0, all_cold = 0, all_tail = 0;
+    size_t user_cap = std::numeric_limits<size_t>::max();
+
+    PinL2Share observed(size_t own, size_t total) const noexcept {
+        return {cold, tail + own, all_cold, all_tail + total, user_cap};
+    }
+
+    size_t bytes(size_t budget) const noexcept {
+        budget = std::min(budget, user_cap);
+        auto part = [](size_t room, size_t demand, size_t total) -> size_t {
+            if (!total || !demand) return 0;
+            if (room >= total) return demand;
+            return static_cast<size_t>(static_cast<double>(demand) *
+                (static_cast<double>(room) / static_cast<double>(total)));
+        };
+        return part(budget, cold, all_cold) +
+            (budget > all_cold ? part(budget - all_cold, tail, all_tail) : 0);
+    }
+};
+
+// One CUDA pin consumes both the process pin allowance and, on WDDM, shared
+// GPU memory. Charge outstanding commitments once against the tighter limit.
+inline size_t pin_l2_room(size_t nonlocal_free, size_t pin_limit, size_t pin_reserved, size_t pending) noexcept {
+    const auto room = std::min(nonlocal_free, pin_limit - std::min(pin_limit, pin_reserved));
+    return room - std::min(room, pending);
+}
+
+inline bool pin_l2_check_due(int64_t previous, int64_t current, int period) noexcept {
+    // Each arena's placement interval is a natural point to reconsider
+    // backing. Verification can cross an interval without landing on it.
+    return previous > current || previous / period != current / period;
+}
+
+// Growth leaves one eviction unit untouched. Releasing a slab to cover a
+// deficit therefore cannot itself trigger a read of that same slab.
+inline size_t pin_l2_refill_bytes(const PinL2Share& share, size_t available,
+        size_t floor, size_t anon_floor, size_t eviction_unit,
+        size_t resident, size_t pool_resident) noexcept {
+    if (available <= eviction_unit || resident < pool_resident || resident >= share.user_cap) return 0;
+    const size_t free = available - eviction_unit;
+    const size_t comfort = free > floor ? free - floor : 0;
+    const size_t cold = free > anon_floor ? free - anon_floor : 0;
+    // A sibling can still hold slabs admitted under an earlier distribution.
+    // Charge actual residency even when this pool's proportional share grows.
+    const size_t room = std::min(share.user_cap - resident, std::max(comfort, std::min(cold,
+        share.all_cold > resident ? share.all_cold - resident : 0)));
+    const size_t assigned = share.bytes(resident + room);
+    return assigned > pool_resident ? std::min(room, assigned - pool_resident) : 0;
+}
+
 // Two-tier host L2 budget split: total_bytes covers both DMA-pinned slabs and
 // anonymous CPU-only L2 slabs; pinned_bytes is further capped by WDDM NON_LOCAL
 // headroom so CPU-only workers can use free host RAM beyond the DXGI pin cap.
@@ -70,19 +124,12 @@ inline bool fits_prefetched_window(size_t available, size_t floor, size_t window
     return available > floor && window <= available - floor;
 }
 
-// Physical prefill-borrow tail width: double-buffered prefill borrows up to ~2*E
-// slots for its two cold-expert windows plus any transient single-sweep scratch
-// and aux tail borrowed from the end of L1.
-inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts,
-                                       size_t unit_bytes = 0,
-                                       size_t extra_borrow_bytes = 0) noexcept {
-    if (l1_slots <= 0) return 0;
-    size_t cover_width = static_cast<size_t>(std::max(0, num_experts)) * 2;
-    if (unit_bytes > 0 && extra_borrow_bytes > 0) {
-        cover_width += (extra_borrow_bytes + unit_bytes - 1) / unit_bytes;
-    }
-    const size_t slots = static_cast<size_t>(l1_slots);
-    return cover_width >= slots ? 0 : static_cast<int>(slots - cover_width);
+// KV and prefill borrow overlapping suffixes of the same slots. The normal KV
+// floor excludes emergency-only WDDM eviction. Only count a wider prefill
+// suffix once the actual window/scratch layout identifies this pool as donor.
+inline int pin_l2_tail_begin(int slots, int kv_minimum, int layers, int retained = -1) noexcept {
+    const int kv = kv_minimum > 0 ? std::min(slots, std::max(layers, kv_minimum)) : slots;
+    return retained >= 0 ? std::min(kv, retained) : kv;
 }
 
 // Each slab plane is a separate CUDA host allocation. Adjacent virtual
@@ -99,6 +146,39 @@ struct PinnedL2Run {
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA
+
+struct PinL2HostBudget {
+    std::atomic<size_t> resident{0};
+    // One OS free-memory reading includes overshoot from every pool's last
+    // eviction. It cannot be spent again by any sibling on the next check.
+    std::atomic<size_t> eviction_slack{0};
+    std::atomic<size_t> observed_tail{0};
+    std::atomic<int> workers{0};
+    std::mutex admission;
+    // Serialize the final live probe + allocation across startup and refill.
+    // Anonymous allocations need not fault pages in until packing is complete.
+    std::mutex allocation;
+    size_t pending_pageable = 0;
+    size_t room_locked() const {
+        const size_t free = available();
+        return free > pending_pageable ? free - pending_pageable : 0;
+    }
+    bool wddm = false;
+    // Keep startup, background admission and later recovery on the same
+    // per-model memory probes. Production uses live OS and driver samples.
+    static size_t live_nonlocal_room(int device, bool required);
+    std::function<size_t()> available = query_host_available_memory_bytes;
+    std::function<size_t(int, bool)> nonlocal_room = live_nonlocal_room;
+    std::function<size_t()> pending_pins;
+    size_t net_pin_room(size_t nonlocal_free) const {
+        const auto pending = pending_pins ? pending_pins() : 0;
+        const auto pins = cuda_pinned_host_usage();
+        return pin_l2_room(nonlocal_free, pins.limit_bytes, pins.reserved_bytes, pending);
+    }
+    size_t pin_room(int device) const { return net_pin_room(nonlocal_room(device, wddm)); }
+    std::function<cudaError_t(void*, size_t, unsigned)> register_pages = cuda_host_register;
+    std::function<cudaError_t(void*)> unregister_pages = cuda_host_unregister;
+};
 
 struct PinL2Candidate {
     int pl = 0;
@@ -124,10 +204,21 @@ public:
     struct Slab {
         int slot_begin = 0;
         int count = 0;
-        bool pinned = true;
-        std::shared_ptr<uint8_t> gate_host;
-        std::shared_ptr<uint8_t> up_host;
-        std::shared_ptr<uint8_t> down_host;
+        size_t allocation_bytes = 0;
+        // One allocation, three non-owning plane views. Keep registration
+        // with the allocation so a move or a failed unpin cannot separate them.
+        enum class Kind { cuda, pageable, registered };
+        struct Free {
+            Kind kind;
+            void operator()(uint8_t* ptr) const noexcept;
+        };
+        std::unique_ptr<uint8_t, Free> backing{nullptr, Free{Kind::pageable}};
+        uint8_t* gate_host = nullptr;
+        uint8_t* up_host = nullptr;
+        uint8_t* down_host = nullptr;
+        Kind& kind() noexcept { return backing.get_deleter().kind; }
+        bool pinned() const noexcept { return backing.get_deleter().kind != Kind::pageable; }
+        bool allocate(size_t bytes, bool pin);
     };
 
     ~ElasticPinnedL2() { release(); }
@@ -142,9 +233,13 @@ public:
                std::vector<std::shared_ptr<const ExpertStore>> stores,
                std::vector<PinL2Candidate> candidates,
                size_t pinned_budget_cap_bytes,
-               size_t total_budget_cap_bytes = 0);
+               size_t total_budget_cap_bytes = 0,
+               PinL2Share share = {},
+               std::shared_ptr<PinL2HostBudget> budget = {});
 
     void release();
+    void observe_tail(int retained) noexcept;
+    int retained_slots() const noexcept { return retained_slots_; }
 
     bool active() const noexcept {
         return active_.load(std::memory_order_acquire) && ready_slots_.load(std::memory_order_acquire) > 0;
@@ -167,15 +262,15 @@ public:
         heat_dirty_.store(true, std::memory_order_release);
     }
     bool can_stage_prefetched_window(size_t bytes) const noexcept {
-        return active() && !packing() && fits_prefetched_window(query_host_available_memory_bytes(), floor_bytes_, bytes);
+        return active() && !packing() && fits_prefetched_window(budget_->available(), floor_bytes_, bytes);
     }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
-    int target_slots() const noexcept { return target_slots_; }
+    int target_slots() const noexcept { return target_slots_.load(std::memory_order_acquire); }
     size_t bytes_for_slots(int slots) const noexcept {
         return static_cast<size_t>(std::max(0, slots)) * (unit_gate_ + unit_up_ + unit_down_);
     }
     size_t target_bytes() const noexcept {
-        return bytes_for_slots(target_slots_);
+        return bytes_for_slots(target_slots());
     }
 
     int32_t slot_of(int pool_layer, int expert) const noexcept {
@@ -188,7 +283,7 @@ public:
     bool is_slot_pinned(int32_t slot) const noexcept {
         if (slot < 0) return false;
         const size_t s = static_cast<size_t>(slot);
-        return s < slot_pinned_.size() && slot_pinned_[s] != 0;
+        return s < slot_pinned_.size() && slot_pinned_[s].load(std::memory_order_acquire) != 0;
     }
 
     bool has(int pool_layer, int expert) const noexcept {
@@ -197,10 +292,16 @@ public:
 
     const uint8_t* ptr(int pool_layer, int expert, size_t plane,
                        size_t* slab_tail = nullptr, bool require_pinned = false) const noexcept {
-        const int32_t slot = slot_of(pool_layer, expert);
+        return slot_ptr(slot_of(pool_layer, expert), plane, slab_tail, require_pinned);
+    }
+
+    // Look up all planes of a leased DMA source by its physical slot, even
+    // if a concurrent promotion has already retired its expert mapping.
+    const uint8_t* slot_ptr(int32_t slot, size_t plane, size_t* slab_tail = nullptr,
+                            bool require_pinned = true) const noexcept {
         if (slot < 0) return nullptr;
         const size_t s = static_cast<size_t>(slot);
-        if (require_pinned && (s >= slot_pinned_.size() || slot_pinned_[s] == 0)) return nullptr;
+        if (s >= slot_pinned_.size() || (require_pinned && !is_slot_pinned(slot))) return nullptr;
         if (slab_tail) *slab_tail = s < slab_tail_.size() ? slab_tail_[s] : 0;
         if (plane == 0) return s < gate_ptrs_.size() ? gate_ptrs_[s] : nullptr;
         if (plane == 1) return s < up_ptrs_.size() ? up_ptrs_[s] : nullptr;
@@ -217,7 +318,7 @@ public:
     uint8_t* writable_ptr(int32_t slot, size_t plane) noexcept;
     void commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
                      int promo_pl, int promo_e, int32_t src_slot) noexcept;
-    void reclaim_quarantined_spares() noexcept;
+    void reclaim_quarantined_spares(int32_t leased_slot = -1) noexcept;
 
     // Populates `out` for cold routed experts resident in pinned L2.
     // When `allow_partial` is false, requires EVERY cold expert in `routes` to be
@@ -266,12 +367,25 @@ public:
     // below the active tail tier's floor (anon_floor_bytes_ for pageable tails,
     // floor_bytes_ for pinned tails).
     size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false);
+    // Probe before synchronizing. Mutate only at the same quiescent boundaries
+    // as trimming, using a fresh snapshot of L1 placement (including swaps).
+    bool maintenance_due() const;
+    // In-place upgrades leave addresses and map entries stable. They never
+    // need an upload fence; each slab is published only after registration.
+    bool try_repin();
+    bool refill(std::vector<PinL2Candidate> candidates);
 
 private:
     void stop_worker();
+    bool launch(std::vector<PinL2Candidate> candidates, Slab* upgrade = nullptr);
+    void register_slab(Slab& slab);
+    bool pin_room(size_t bytes) const;
+    size_t refill_bytes(size_t available) const noexcept;
+    void install_spares(Slab spare_slab);
+    bool allocate_spares(Slab& slab, int device, size_t gate, size_t up, size_t down);
+    bool spare_busy_locked() const;
 
-    static std::shared_ptr<uint8_t> alloc_pinned(size_t bytes);
-    static std::shared_ptr<uint8_t> alloc_pageable(size_t bytes);
+    bool revoke_registration(Slab& slab);
 
     void populate_loop(std::stop_token stop,
                        const std::vector<std::shared_ptr<const ExpertStore>>& stores,
@@ -285,8 +399,20 @@ private:
     size_t unit_down_ = 0;
     size_t floor_bytes_ = 0;
     size_t anon_floor_bytes_ = 0;
-    int target_slots_ = 0;
+    std::atomic<int> target_slots_{0};
     int pinned_slots_cap_ = 0;
+    int capacity_slots_ = 0; // includes the spare allocation, excludes pointer metadata
+    int candidate_count_ = 0;
+    PinL2Share share_;
+    int retained_slots_ = -1;
+    size_t observed_tail_ = 0;
+    size_t allocation_limit_ = 0; // immutable for the lifetime of each worker
+    std::shared_ptr<PinL2HostBudget> budget_;
+    std::vector<std::shared_ptr<const ExpertStore>> stores_;
+    size_t retry_available_ = 0;
+    size_t pin_failures_ = 0, pin_skip_ = 0;
+    size_t eviction_guard_ = 0;
+    size_t resident_bytes_ = 0;  // includes plane padding and the swap allocation
 
     std::atomic<bool> active_{false};
     std::atomic<bool> packing_{false};
@@ -313,7 +439,7 @@ private:
     std::vector<const uint8_t*> gate_ptrs_;
     std::vector<const uint8_t*> up_ptrs_;
     std::vector<const uint8_t*> down_ptrs_;
-    std::vector<uint8_t> slot_pinned_;
+    std::vector<std::atomic<uint8_t>> slot_pinned_;
     // Number of subsequent slots in the same allocation, published with map_.
     static_assert(std::max({kSlabSlots, kTrickleSlabSlots, kSwapSpareSlots}) - 1 <= std::numeric_limits<uint8_t>::max());
     std::vector<uint8_t> slab_tail_;

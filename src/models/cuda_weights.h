@@ -9,6 +9,7 @@
 #include "../core/global_expert_arena.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "fusionrt/host_checkpoint_budget.h"
 #include "../cuda/matmul/moe_device_dispatch.cuh"
 
 namespace fusionrt {
@@ -66,6 +67,9 @@ struct CudaPlacementCommitment {
     std::optional<size_t> host_kv_bytes;
     std::optional<size_t> host_checkpoint_bytes;
     std::optional<size_t> host_pinned_bytes;
+    size_t kv_page_bytes = 0;
+    size_t active_kv_bytes = 0;
+    size_t recurrent_bytes = 0;
 };
 
 struct CudaLoadHooks {
@@ -74,6 +78,7 @@ struct CudaLoadHooks {
     std::function<void(CudaArena&, int, int, int)> allocate_workspace;
     std::function<void(DType, size_t)> start_sessions;
     std::function<void(CudaArena&, int)> allocate_mtp_seed;
+    std::function<HostCheckpointBudget()> host_credit = {};
 };
 
 struct CudaDeepseekV4LayerWeights {

@@ -108,6 +108,7 @@ public:
         adaptive_host_budget_ = false;
     }
     void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
+    HostCheckpointBudget host_credit() const { return cuda_kv_pool_.checkpoints(); }
     void set_gdn_state_dtype(DType dtype) {
         if (dtype != DType::F32 && dtype != DType::BF16)
             throw std::invalid_argument("GDN recurrent state supports fp32 or bf16");

@@ -308,36 +308,46 @@ void CudaMoePool::stage_readonly_upload(std::vector<ExpertUpload>& copies, const
 
 void CudaMoePool::release_pinned_l2() {
     pinned_l2.release();
+    l2_last_check_ = 0;
     pin_l2_cpu_scratch_map_.clear();
     if (readonly_cache) readonly_cache->set_direct_io_overflow(false);
 }
 
 void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib,
-                                 size_t pinned_cap_bytes, size_t total_cap_bytes) {
+                                 size_t pinned_cap_bytes, size_t total_cap_bytes,
+                                 PinL2Share share, std::shared_ptr<PinL2HostBudget> budget) {
     release_pinned_l2();
     const size_t unit = slot_weight_bytes();
     const size_t effective_total = total_cap_bytes == 0 ? pinned_cap_bytes : total_cap_bytes;
-    if (!readonly_cache || layers.empty() || E <= 0 || unit == 0 || effective_total < unit) return;
+    if (!readonly_cache || layers.empty() || E <= 0 || unit == 0 ||
+        std::max(effective_total, share.bytes(share.user_cap)) < unit) return;
 
     device_id = ctx.info().device_id;
     std::vector<std::shared_ptr<const ExpertStore>> stores(layers.size());
+    for (size_t pl = 0; pl < layers.size(); ++pl) {
+        if (const auto* ml = layers[pl].layer) stores[pl] = ml->expert_store;
+    }
+    pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
+                    unit_gate, unit_up, unit_down, ram_reserve_mib,
+                    std::move(stores), pin_l2_candidates(), pinned_cap_bytes, effective_total,
+                    share, std::move(budget));
+    readonly_cache->set_direct_io_overflow(pinned_l2.enabled());
+}
+
+std::vector<PinL2Candidate> CudaMoePool::pin_l2_candidates() {
     std::vector<PinL2Candidate> cands;
     cands.reserve(layers.size() * static_cast<size_t>(E));
-    // Cover both the 2*E prefill double-window and the transient single-sweep
-    // scratch + aux tail borrowed from the end of L1 (tier 2: lowest priority,
-    // packed only into spare RAM above floor and trimmed first under pressure).
-    const size_t extra_borrow_bytes = static_cast<size_t>(l1_slots) * unit / 2;
-    const int borrow_cover = compute_pin_l2_borrow_cover(l1_slots, E, unit, extra_borrow_bytes);
+    const int kv_begin = pin_l2_begin();
+    const int borrow_cover = pin_l2_begin(pinned_l2.retained_slots());
     for (size_t pl = 0; pl < layers.size(); ++pl) {
         const auto* ml = layers[pl].layer;
         if (!ml || !ml->expert_store) continue;
-        stores[pl] = ml->expert_store;
         for (int e = 0; e < E; ++e) {
             const int l1_s = ml->expert_to_slot[static_cast<size_t>(e)];
             int tier = -1;
             if (l1_s < 0) {
                 tier = 0;
-            } else if (min_l1_slots > 0 && l1_s >= min_l1_slots && l1_s < l1_slots) {
+            } else if (l1_s >= kv_begin && l1_s < l1_slots) {
                 tier = 1;
             } else if (l1_s >= borrow_cover && l1_s < l1_slots) {
                 tier = 2;
@@ -347,10 +357,7 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib,
             cands.push_back({static_cast<int>(pl), e, tier, l1_s, arena.placement_heat(gid)});
         }
     }
-    pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
-                    unit_gate, unit_up, unit_down, ram_reserve_mib,
-                    std::move(stores), std::move(cands), pinned_cap_bytes, effective_total);
-    if (readonly_cache) readonly_cache->set_direct_io_overflow(pinned_l2.enabled());
+    return cands;
 }
 
 bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int expert, size_t plane,
@@ -365,30 +372,30 @@ bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int exper
 }
 
 bool CudaMoePool::try_copy_expert_from_pinned_l2(int pool_layer, int expert, int dst_slot,
-                                                 int capacity, cudaStream_t stream) const {
+                                                 int capacity, cudaStream_t stream, int leased_slot) const {
     if (pool_layer < 0 || dst_slot < 0 || dst_slot >= capacity) return false;
-    const int32_t slot = pinned_l2.slot_of(pool_layer, expert);
-    if (slot < 0 || !pinned_l2.is_slot_pinned(slot)) return false;
+    const int32_t slot = leased_slot >= 0 ? leased_slot : pinned_l2.slot_of(pool_layer, expert);
+    if (!pinned_l2.is_slot_pinned(slot)) return false;
+    // Resolve every plane before submitting any DMA. Never let a remap
+    // turn a partially submitted copy into an unfenced prefetch drop.
+    const auto* gate = pinned_l2.slot_ptr(slot, 0);
+    const auto* up = pinned_l2.slot_ptr(slot, 1);
+    const auto* down = pinned_l2.slot_ptr(slot, 2);
+    if ((unit_gate && !gate) || (unit_up && !up) || (unit_down && !down)) return false;
     if (unit_gate > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 0, /*require_pinned=*/true);
-        if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_gate_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_gate,
-            src, unit_gate, cudaMemcpyHostToDevice, stream));
+            gate, unit_gate, cudaMemcpyHostToDevice, stream));
     }
     if (unit_up > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 1, /*require_pinned=*/true);
-        if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_up,
-            src, unit_up, cudaMemcpyHostToDevice, stream));
+            up, unit_up, cudaMemcpyHostToDevice, stream));
     }
     if (unit_down > 0) {
-        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 2, /*require_pinned=*/true);
-        if (!src) return false;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             const_cast<uint8_t*>(gpu_down_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_down,
-            src, unit_down, cudaMemcpyHostToDevice, stream));
+            down, unit_down, cudaMemcpyHostToDevice, stream));
     }
     return true;
 }
@@ -779,7 +786,9 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         } else if (readonly_cache && pinned_l2.active() && !pinned_l2.packing() &&
                    !pinned_l2.has(v_layer, v_exp)) {
             const int32_t src_s = pinned_l2.slot_of(n_layer, n_exp);
-            if (src_s >= 0) {
+            // A late H2D prefetch may outlive the step. Keep its source
+            // mapped; the L1 promotion itself can still proceed normally.
+            if (src_s >= 0 && src_s != prefetch_l2_lease.load(std::memory_order_acquire)) {
                 const int32_t dst_s = pinned_l2.acquire_swap_spare();
                 if (dst_s >= 0) {
                     src_l2 = src_s;
@@ -1777,6 +1786,9 @@ void CudaMoePool::end_prefill(CudaContext& ctx, bool shared_phase_finish) {
     restored_tail_begin_ = (readonly_cache && !disjoint_l2 && preserve_ranks && fprof_seeded &&
                             !pinned_l2.active() &&
                             borrow_begin > 0 && borrow_begin < l1_slots) ? borrow_begin : 0;
+    // Shared plans expose each donor's true cutoff, including scratch/aux;
+    // per-pool windows report the restored interval through the same path.
+    pinned_l2.observe_tail(pin_l2_begin(borrow_begin));
     prefill_sync_pending_ = true;
     if (shared_phase_finish) return;
     finish_prefill_sync(ctx);
@@ -1785,7 +1797,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx, bool shared_phase_finish) {
 }
 
 void CudaMoePool::reclaim_after_prefill() {
-    (void)pinned_l2.trim_if_pressured();
+    maintain_pinned_l2(nullptr, true);
 #ifdef _WIN32
     if (restored_tail_begin_ > 0 && host_copy_begin >= 0 && has_elastic_vmm() &&
         !prefetch && elastic_host::host_memory_healthy()) {
@@ -1906,15 +1918,39 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
     if (prefetch) prefetch->begin(*this);
 }
 
+void CudaMoePool::maintain_pinned_l2(cudaStream_t stream, bool after_prefill) {
+    if (!pinned_l2.enabled() || prefill_active || async_step_in_flight || async_active_) return;
+    if (!after_prefill && !pin_l2_check_due(l2_last_check_, decode_ticks, arena.config().adapt_every)) return;
+    l2_last_check_ = decode_ticks;
+    if (!pinned_l2.maintenance_due()) {
+        if (!swap_in_flight) pinned_l2.try_repin();
+        return;
+    }
+    // finish_async_step(false) is also used by secondary pools and by
+    // already-synchronized callers. Only fence when mutation is needed.
+    if (!after_prefill) {
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        drain_swaps(stream);
+        if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    }
+    if (swap_in_flight) return;
+    if (prefetch) prefetch->drain_l2_source(*this);
+    pinned_l2.reclaim_quarantined_spares();
+    if (!pinned_l2.trim_if_pressured() && !pinned_l2.packing())
+        pinned_l2.refill(pin_l2_candidates());
+}
+
 void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream) {
     if (!async_ring || !async_ring->ready()) {
-        pinned_l2.reclaim_quarantined_spares();
+        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
         on_layer_step_begin(-1, stream);
+        maintain_pinned_l2(stream, false);
         return;
     }
     if (!async_step_in_flight) {
-        pinned_l2.reclaim_quarantined_spares();
+        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
         on_layer_step_begin(-1, stream);
+        maintain_pinned_l2(stream, false);
         return;
     }
     const auto status = sync_stream ? cudaStreamSynchronize(stream) : cudaSuccess;
@@ -1938,8 +1974,9 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
     }
     if (!any_fired) {
-        pinned_l2.reclaim_quarantined_spares();
+        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
         on_layer_step_begin(-1, stream);
+        maintain_pinned_l2(stream, false);
         return;
     }
 
@@ -2045,8 +2082,9 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
     }
 
-    pinned_l2.reclaim_quarantined_spares();
+    pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
     on_layer_step_begin(-1, stream);
+    maintain_pinned_l2(stream, false);
 
     auto& dp = decode_step_prof();
     auto* counters = ctx.moe_route_counters;
@@ -2174,11 +2212,6 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
                              counters ? static_cast<long long>(counters->total) : -1LL);
             }
         }
-    }
-    if (sync_stream && !swap_in_flight && pinned_l2.enabled() &&
-        (decode_ticks % 32 == 0) && elastic_host::under_pressure()) {
-        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
-        (void)pinned_l2.trim_if_pressured();
     }
 }
 

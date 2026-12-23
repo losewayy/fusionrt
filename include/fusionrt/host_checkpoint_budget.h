@@ -17,10 +17,16 @@ class HostCheckpointBudget {
         std::atomic<size_t> bytes{0};
         std::atomic<size_t> pinned{0};
         std::atomic<size_t> kv_pinned{0};
+        std::atomic<size_t> kv_budget{0};
+        std::atomic<size_t> cold_nvme_budget{0};
     };
     std::shared_ptr<Usage> usage_ = std::make_shared<Usage>();
     friend class CudaKvPool;
     void set_kv_pinned(size_t bytes) { usage_->kv_pinned.store(bytes, std::memory_order_relaxed); }
+    void set_kv_budget(size_t bytes) { usage_->kv_budget.store(bytes, std::memory_order_relaxed); }
+    void set_cold_nvme_budget(size_t bytes) { usage_->cold_nvme_budget.store(bytes, std::memory_order_relaxed); }
+    static size_t add(size_t a, size_t b) { return a + std::min(std::numeric_limits<size_t>::max() - a, b); }
+    static size_t remaining(size_t total, size_t used) { return total - std::min(total, used); }
 
 public:
     class Charge {
@@ -50,16 +56,34 @@ public:
     // KV pins include physical spare pages held for non-replayable leases.
     size_t pinned() const { return usage_->pinned.load(std::memory_order_relaxed); }
     size_t kv_pinned() const { return usage_->kv_pinned.load(std::memory_order_relaxed); }
+    size_t kv_budget() const { return usage_->kv_budget.load(std::memory_order_relaxed); }
+    size_t cold_nvme_budget() const { return usage_->cold_nvme_budget.load(std::memory_order_relaxed); }
     size_t borrowed() const {
         const auto bytes = used();
         return bytes > target ? bytes - target : 0;
     }
-    size_t kv_capacity(size_t kv) const { return kv - std::min(kv, borrowed()); }
+    size_t kv_capacity(size_t kv) const { return remaining(kv, borrowed()); }
+
+    // The driver's usage already includes resident pins. A pageable loan
+    // reduces the remaining KV allocation before clipping it to one window.
+    size_t pending_pins(size_t page, size_t window, size_t checkpoint_pins, size_t staging,
+                        size_t page_charge = 0) const {
+        const auto held = used();
+        const auto loan = remaining(held, target);
+        const auto kv = std::min(window, remaining(kv_budget(), loan));
+        // Each new KV page is a separate allocation, rounded by the OS.
+        const auto pages = page ? remaining(kv, kv_pinned()) / page : 0;
+        const auto unit = std::max(page, page_charge);
+        constexpr auto ceiling = std::numeric_limits<size_t>::max();
+        if (pages && unit > ceiling / pages) return ceiling;
+        const auto checkpoints = std::min(remaining(checkpoint_pins, pinned()), remaining(target, held));
+        return add(add(pages * unit, checkpoints), staging);
+    }
 
     // One physical pin is either occupied or spare, never both.
     size_t limit(size_t kv, size_t pinned_kv) const {
         const auto spare = kv - std::min(kv, pinned_kv);
-        return target + std::min(spare, std::numeric_limits<size_t>::max() - target);
+        return add(target, spare);
     }
     Ticket reserve(size_t bytes, size_t capacity) const {
         if (bytes > capacity || used() > capacity - bytes) return {};
