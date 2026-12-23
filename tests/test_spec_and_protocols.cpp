@@ -103,6 +103,26 @@ static void test_adaptive_draft() {
     if (auto_window.proposals(path, 1.f) != 7 || auto_window.proposals(path, 0.f) != 1)
         throw std::runtime_error("All-hot or cold-expert boundary failed");
     {
+        DraftRouteHistory routes;
+        AdaptiveDraft recent(true, true, 7);
+        if (routes.last_hit_rate() || recent.proposals(path, routes.last_hit_rate()) != 7 ||
+            recent.proposals(std::span(path).first(4), std::nullopt) != 3)
+            throw std::runtime_error("Unobserved routes must bootstrap within the available verification buckets");
+        routes.observe(10000, 10000);
+        if (routes.last_hit_rate() != 1.f) throw std::runtime_error("Initial all-hot window lost");
+        routes.observe(10004, 10000);
+        if (routes.last_hit_rate() != 0.f || recent.proposals(path, routes.last_hit_rate()) != 1)
+            throw std::runtime_error("Cumulative routing hid a cold verification");
+        routes.observe(10008, 10003);
+        if (routes.last_hit_rate() != 0.75f) throw std::runtime_error("Partial hit increment was mispriced");
+        routes.observe(10008, 10003);
+        if (routes.last_hit_rate()) throw std::runtime_error("No new observations must be distinct from a cold window");
+        routes.observe(0, 0);
+        if (routes.last_hit_rate()) throw std::runtime_error("Route counter reset must discard stale evidence");
+        routes.observe(4, 4);
+        if (routes.last_hit_rate() != 1.f) throw std::runtime_error("Route counter reset failed to resynchronize");
+    }
+    {
         auto likely = path;
         for (auto& token : likely) token.confidence = 0.87f;
         AdaptiveDraft timed(true, true, 7);
@@ -395,7 +415,7 @@ void test_device_profile_and_cost_model() {
         "sm_count":46,"vram_total_mb":12199.75,"measured_hbm_bw_gbps":548.5,"measured_l2_bw_gbps":2100,
         "reported_l2_bytes":37748736,"measured_fp16_tc_tflops":50.125,"measured_int8_tc_tflops":162.625,
         "launch_floor_us":4.125,"host_ram_mb":31965.8125,"cpu_ddr_bw_gbps":39.875,"cpu_q4_gemv_gbps":51.375,
-        "pcie_h2d_gbps":14.25,"pcie_d2h_gbps":14.5,"pcie_latency_us":12.0625})");
+        "pcie_h2d_gbps":14.25,"pcie_d2h_gbps":14.5,"pcie_latency_us":12.0625,"pcie_h2d_latency_us":9.25})");
     check(wave2.mmq_crossover_m == DeviceProfile{}.mmq_crossover_m && wave2.sm_count == 46 &&
           wave2.vram_total_mb == 12199.75 && wave2.measured_hbm_bw_gbps == 548.5 &&
           wave2.measured_l2_bw_gbps == 2100 && wave2.reported_l2_bytes == 37748736 &&
@@ -403,7 +423,8 @@ void test_device_profile_and_cost_model() {
           wave2.launch_floor_us == 4.125 && wave2.host_ram_mb == 31965.8125 &&
           wave2.cpu_ddr_bw_gbps == 39.875 && wave2.cpu_q4_gemv_gbps == 51.375 &&
           wave2.pcie_h2d_gbps == 14.25 && wave2.pcie_d2h_gbps == 14.5 &&
-          wave2.pcie_latency_us == 12.0625, "Wave 2 measurements and unmeasured crossover");
+          wave2.pcie_latency_us == 12.0625 && wave2.pcie_h2d_latency_us == 9.25,
+          "Wave 2 measurements and unmeasured crossover");
     if (const char* path = std::getenv("FUSIONRT_TEST_WAVE2_PROFILE"); path && *path) {
         const auto measured = DeviceProfile::load(path);
         check(measured.sm_count > 0 && measured.vram_total_mb > 0 && measured.measured_hbm_bw_gbps > 0 &&
@@ -457,6 +478,14 @@ void test_device_profile_and_cost_model() {
           "Rank donors by saved prefill net of restore; preserve exact logits and break ties in place");
 
     MtpDepthController depth;
+    static_assert(MtpDepthController::proposal_cap(0, true) == MtpDepthController::max_depth);
+    static_assert(MtpDepthController::proposal_cap(2, true) == 2);
+    static_assert(MtpDepthController::proposal_cap(19, true) == MtpDepthController::max_depth);
+    static_assert(MtpDepthController::proposal_cap(19, false) == 19);
+    static_assert(MtpDepthController::external_room(1, 3, false).context);
+    static_assert(MtpDepthController::external_room(1, 3, false).output);
+    static_assert(!MtpDepthController::external_room(1, 4, true).context);
+    static_assert(!MtpDepthController::external_room(2, 3, true).output);
     // Bonsai 2.5 PTQ1_0: measured widths 2, 4, 6 and 8, with intermediate widths interpolated.
     const double verify_ms[] = {1000 / 43.26, 27.97, 31, 33.72, 60, 87.04, 79, 71.30};
     // Conditional probabilities reconstructed from the observed acceptance fractions.
@@ -478,6 +507,60 @@ void test_device_profile_and_cost_model() {
     int next = 0;
     for (int step = 0; step < 256 && !next; ++step) next = probe.choose_depth(7);
     check(next > 0 && next <= 7 && next != first, "MTP did not eventually explore another legal depth");
+
+    // A graph-capable external draft can discard its first timing even
+    // though eager target verification already returned a usable sample.
+    MtpDepthController external;
+    auto cold = external;
+    check(cold.choose_external_depth(3, 0) == 0, "External draft skipped AR calibration");
+    cold.observe_verify(1, 200.);
+    auto edge = cold;
+    check(edge.choose_external_depth(1, 1) == 1, "Warmup consumed last reachable draft row");
+    check(cold.choose_external_depth(2, 1) == 0, "External draft trusted a cold AR timing");
+    cold.observe_verify(1, 2.);
+    check(cold.choose_external_depth(1, 2) == 1, "External draft stalled after AR replay");
+    external.begin_request(true);
+    check(external.choose_depth(7) == 0, "External auto must time ordinary decoding first");
+    external.observe_verify(1, 20);
+    check(external.choose_depth(7) == 1, "External auto must probe its draft");
+    external.observe_verify(2, 21);
+    external.observe_acceptance(1, true);
+    check(external.choose_depth(7) == 1, "A discarded draft timing needs immediate warm replay");
+    auto unavailable = external;
+    unavailable.observe_verify(2, 21);
+    unavailable.observe_acceptance(1, true);
+    check(unavailable.choose_depth(7) == 0, "Missing draft timing must not cause endless probes");
+    external.observe_draft(1);
+    external.observe_verify(2, 21);
+    external.observe_acceptance(1, true);
+    check(external.best_depth(1) == 1, "Warm external draft must be eligible");
+    auto behind = external;
+    MtpDepthController serial;
+    serial.observe_verify(1, 20.);
+    serial.observe_verify(2, 21.);
+    serial.observe_acceptance(1, true);
+    serial.observe_catchup(1, 15.);
+    serial.observe_draft(60.);
+    for (int i = 0; i < 32; ++i) {
+        serial.observe_verify(1, 20.);
+        check(serial.choose_depth(7, 4) == 0, "Refresh ignored serial proposal cost");
+    }
+    behind.observe_catchup(1, 10.);
+    for (int i = 0; i < 32; ++i) {
+        behind.observe_verify(1, 20.);
+        check(behind.choose_depth(7, 17 + i) == 0, "Stale draft bypassed the catch-up cost bound");
+    }
+    check(behind.best_depth(1, 0) == 1, "A synchronized draft should be eligible again");
+    // A deferred refresh samples ordinary decoding and confirms it once.
+    if (behind.choose_depth(1, 0) == 0) {
+        check(behind.is_probing(0), "A synchronized draft may only defer for a refresh");
+        behind.observe_verify(1, 20.);
+        check(behind.choose_depth(1, 0) == 0, "Deferred refresh lost confirmation");
+        behind.observe_verify(1, 20.);
+        check(behind.choose_depth(1, 0) == 1, "Refresh stalled a synchronized draft");
+    }
+    external.observe_rewind(1, 100);
+    check(external.best_depth(1) == 0, "Expensive recurrent rollback must count against speculation");
 
     MtpDepthController warm;
     warm.observe_draft(1);
@@ -1729,6 +1812,15 @@ void test_review_input_validation() {
     if (draft_text.draft_model != &draft || draft_text.draft_tokens != 6 ||
         draft_image.draft_model || draft_image.inputs_embeds.data() != &image)
         throw std::runtime_error("Serve draft model must bypass image embeddings");
+    cli::SpeculativeArgs external;
+    external.parse("--draft-tokens", "auto");
+    reject([&] { external.validate(true); });
+    external.parse("--draft-model", "draft.gguf");
+    external.validate(true);
+    reject([&] { external.validate(false); });
+    companion.draft_tokens = external.draft_tokens;
+    if (companion.for_inputs({}).draft_tokens != 0 || companion.for_inputs({&image, 1}).draft_tokens == 0)
+        throw std::runtime_error("External auto sentinel must reach text decoding only");
     ServeSpeculation dflash2;
     dflash2.dflash2_checkpoint = "dflash2-dir";
     dflash2.draft_tokens = 7;
@@ -2084,6 +2176,23 @@ void test_stage7a_speculative() {
             if (run(oversized) != expected || stats.speculative_active || stats.spec_proposed ||
                 stats.draft_fallback != DraftFallback::context_limit || stats.draft_prefilled_tokens)
                 throw std::runtime_error(std::string(arch) + " draft must skip prefill at its context limit");
+            const int saved_depth = options.draft_tokens;
+            options.draft_tokens = 0;
+            const auto trio = target.generate_cuda(ctx, prompt, 3, true, true, &stats, false, 0, -1, options);
+            if (!std::ranges::equal(trio, std::span(baseline).first(prompt.size() + 3)) ||
+                stats.speculative_active || stats.draft_prefilled_tokens || stats.draft_cached_tokens ||
+                stats.draft_prefill_ms || stats.draft_fallback != DraftFallback::none)
+                throw std::runtime_error("Auto CUDA cannot fit calibration, proposal and bonus in three outputs");
+            oversized.pop_back();
+            const auto one_left = target.generate_cuda(ctx, oversized, steps, true, true);
+            if (run(oversized) != one_left || stats.speculative_active || stats.spec_proposed ||
+                stats.draft_prefill_ms || stats.draft_fallback != DraftFallback::context_limit)
+                throw std::runtime_error("Auto CUDA must reserve a catch-up row before proposing");
+            options.draft_tokens = 1;
+            if (run(oversized) != one_left || stats.spec_proposed != 1 ||
+                stats.draft_cutoff_position != draft_cfg.dense.max_seq_len)
+                throw std::runtime_error("Fixed CUDA depth must still use the last available draft row");
+            options.draft_tokens = saved_depth;
             options.on_prefill = [](int, int) { return false; };
             options.on_token = [](int32_t) -> bool { throw std::runtime_error("Output after cancelled prefill"); };
             (void)run(prompt);

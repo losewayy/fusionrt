@@ -243,10 +243,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const bool native_mtp = options.spec_mtp;
     const bool sam_enabled = options.spec_ngram > 0;
     const bool stochastic = options.sampling.temperature > 0.f;
-    const bool auto_depth = native_mtp && (options.auto_draft_tokens || options.draft_tokens == 0);
+    const bool auto_depth = (native_mtp || options.draft_model) && (options.auto_draft_tokens || options.draft_tokens == 0);
     const int modes = (options.spec_ngram > 0) + (options.draft_model != nullptr) + native_mtp;
-    if (options.spec_ngram < 0 || modes > 1 || options.draft_tokens < 0 || (!native_mtp && options.draft_tokens == 0))
-        throw std::invalid_argument("Choose one speculative decoding mode. Auto draft depth requires native MTP");
+    if (options.spec_ngram < 0 || modes > 1 || options.draft_tokens < 0 || (!auto_depth && options.draft_tokens == 0))
+        throw std::invalid_argument("Choose one speculative decoding mode. Auto depth requires native MTP or a draft model");
     if (native_mtp && (!weights_.mtp().projection.vk_buffer || keep_state))
         throw std::invalid_argument("Vulkan native MTP requires a loaded NextN block and a fresh request");
     if (native_mtp && (!std::isfinite(options.spec_p_min) || options.spec_p_min < 0.f || options.spec_p_min > 1.f))
@@ -257,12 +257,17 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     if (modes && !options.inputs_embeds.empty())
         throw std::invalid_argument("Vulkan speculative decoding requires a text prompt");
     const int draft_cap = options.spec_ngram > 0 ? options.spec_ngram :
-        options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
-    int batch_limit = modes ? std::min(max_new_tokens, 1 + std::min(draft_cap, MtpDepthController::max_depth)) : 1;
+        MtpDepthController::proposal_cap(options.draft_tokens, auto_depth);
+    const int draft_context = draft ? draft->weights_.config().dense.max_seq_len : 0;
+    const auto room = MtpDepthController::external_room(draft_context - prompt_len, max_new_tokens, auto_depth);
+    const bool draft_eligible = !draft || (room.context && room.output);
+    int batch_limit = modes && draft_eligible
+        ? std::min(max_new_tokens, 1 + std::min(draft_cap, MtpDepthController::max_depth)) : 1;
     while (!sam_enabled && batch_limit > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, batch_limit, false, true)))
         --batch_limit;
     const bool speculative = batch_limit > 1;
     GenerationStats spec_stats;
+    if (draft && !room.context) spec_stats.draft_fallback = DraftFallback::context_limit;
     options.sampling.validate();
     const auto* json = options.json_constraint;
     const bool greedy = options.sampling.greedy() && !json;
@@ -274,7 +279,6 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     auto grammar = json ? json->initial_state() : JsonGrammarState{};
     std::mt19937_64 rng(options.sampling.seed);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
-    const int draft_context = draft ? draft->weights_.config().dense.max_seq_len : 0;
     const bool reuse = !keep_state && options.reuse_prefix && options.inputs_embeds.empty();
     // Recurrent and NextN models need more than KV pages to resume a prompt.
     const bool cache_output = reuse && sessions_.page_table().vk_buffer && !sessions_.gdn_count() &&
@@ -363,8 +367,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
 
     bool running = max_new_tokens && !cancelled && emit(greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1));
     int draft_pos = 0, mtp_pos = 0;
-    // A proposal needs room for the bonus token after the first target emission.
-    if (speculative && running && remaining() > 1 && draft && prompt_len < draft_context) {
+    if (speculative && running && draft) {
         const auto begin = Clock::now();
         const auto prompt = std::span(tokens).first(prompt_len);
         draft->sessions_.begin_slot(*draft_ctx, prompt, false);
@@ -399,18 +402,31 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         int limit = std::min(remaining() - 1, batch_limit - 1);
         if (in_thought && options.thinking_budget > 0)
             limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
-        if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
+        if (draft && limit > 0) {
+            if (start >= draft_context) {
+                spec_stats.draft_cutoff_position = draft_context;
+                spec_stats.draft_fallback = DraftFallback::context_limit;
+            }
+            limit = std::min(limit, std::max(0, draft_context - start));
+        }
+        if (auto_depth) limit = draft
+            ? controller.choose_external_depth(limit, std::max(0, start - draft_pos))
+            : controller.choose_depth(limit, std::max(0, start - mtp_pos));
         std::vector<int32_t> input{tokens.back()};
         std::vector<Sampler::Distribution> draft_probs;
-        if (limit > 0 && draft && start < draft_context) {
-            limit = std::min(limit, draft_context - start);
+        if (limit > 0 && draft) {
+            const auto catchup_begin = auto_depth ? Clock::now() : Clock::time_point{};
+            const int previous_draft_pos = draft_pos;
             while (draft_pos < start && !cancel()) {
                 draft->forward_batch_vulkan(*draft_ctx, {&tokens[draft_pos], 1}, draft_pos, false);
                 ++draft_pos;
             }
+            if (auto_depth) controller.observe_catchup(draft_pos - previous_draft_pos, elapsed_ms(catchup_begin));
+            const auto draft_begin = auto_depth ? Clock::now() : Clock::time_point{};
             const auto gdn = draft->trunk_gdn_count();
             draft->sessions_.snapshot_gdn_state(*draft_ctx, 0, gdn);
-            auto history = tokens;
+            std::vector<int32_t> history;
+            if (stochastic) history = tokens;
             for (int i = 0; i < limit && !cancel(); ++i) {
                 auto row = draft->forward_batch_vulkan(*draft_ctx, {&input.back(), 1}, draft_pos++);
                 if (stochastic) {
@@ -423,6 +439,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                     input.push_back(Sampler::argmax(row.data(), cfg.vocab_size));
                 }
             }
+            if (auto_depth) controller.observe_draft(elapsed_ms(draft_begin) / limit);
         } else if (limit > 0 && native_mtp) {
             const auto catchup_begin = Clock::now();
             const int previous_mtp_pos = mtp_pos;
@@ -548,8 +565,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 if (native_mtp) {
                     ++spec_stats.mtp_checked_by_depth[i];
                     ++spec_stats.mtp_accepted_by_depth[i];
-                    if (auto_depth) controller.observe_acceptance(i + 1, true);
                 }
+                if (auto_depth) controller.observe_acceptance(i + 1, true);
                 if (!running) break;
             }
             if (running && !cancel()) {
@@ -557,10 +574,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 running = emit(bv.next_token);
                 if (gen_count != before && bv.accepted < proposed) {
                     ++checked_count;
-                    if (native_mtp) {
-                        ++spec_stats.mtp_checked_by_depth[bv.accepted];
-                        if (auto_depth) controller.observe_acceptance(bv.accepted + 1, false);
-                    }
+                    if (native_mtp) ++spec_stats.mtp_checked_by_depth[bv.accepted];
+                    if (auto_depth) controller.observe_acceptance(bv.accepted + 1, false);
                 }
             }
         } else for (int i = 0; i <= proposed; ++i) {
@@ -581,14 +596,15 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             if (native_mtp && !bonus) {
                 ++spec_stats.mtp_checked_by_depth[i];
                 spec_stats.mtp_accepted_by_depth[i] += accepted;
-                if (auto_depth) controller.observe_acceptance(i + 1, accepted);
             }
+            if (auto_depth && !bonus) controller.observe_acceptance(i + 1, accepted);
             if (!accepted || !running) break;
         }
         // The last emitted token is pending. Retain only the verified prefix before it.
         const int kept = std::max(start, start_pos + static_cast<int>(tokens.size()) - 1);
-        if (kept < pos) {
-            const auto rewind = Clock::now();
+        const bool rewound = kept < pos;
+        const auto rewind = auto_depth && rewound ? Clock::now() : Clock::time_point{};
+        if (rewound) {
             if (kept > start && !checkpoints.empty()) {
                 sessions_.restore_gdn_checkpoint(ctx, checkpoints, kept - start);
             } else if (trunk_gdn) {
@@ -596,7 +612,6 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 if (kept > start)
                     forward_impl(ctx, std::span(input).first(kept - start), start, false, {}, 0, ForwardMode::Verify);
             }
-            if (auto_depth) controller.observe_rewind(kept - start, elapsed_ms(rewind));
             pos = kept;
         }
         decode_steps += kept - start;
@@ -609,6 +624,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                     draft->forward_batch_vulkan(*draft_ctx, {&input[i], 1}, start + i, false);
             draft_pos = kept;
         }
+        if (auto_depth && rewound) controller.observe_rewind(kept - start, elapsed_ms(rewind));
     }
     if (keep_state && gen_count && pos < start_pos + static_cast<int>(tokens.size())) decode(tokens.back(), false);
     cancelled = cancelled || cancel();

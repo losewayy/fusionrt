@@ -189,8 +189,14 @@ void test_vk_v3_speculation(VkContext& vk) {
     FusionModel target(cfg), draft(cfg);
     target.set_num_slots(vk, 2);
     target.enable_native_mtp(vk, true);
+    // SDK callers may share a context but load the models at different KV
+    // precisions. Neither external prefill nor rollback may reinterpret them.
+    const auto saved_dtype = vk.kv_dtype();
+    vk.set_kv_dtype(DType::F32);
     target.init_synthetic_vulkan(vk, 812);
+    vk.set_kv_dtype(DType::F16);
     draft.init_synthetic_vulkan(vk, 521);
+    vk.set_kv_dtype(saved_dtype);
     if (!target.has_native_mtp(vk)) throw std::runtime_error("Synthetic Vulkan MTP head failed to load");
 
     std::vector<int32_t> prompt;
@@ -231,11 +237,40 @@ void test_vk_v3_speculation(VkContext& vk) {
     if (draft_stats.draft_cached_tokens || draft_stats.draft_prefilled_tokens != static_cast<int>(prompt.size()))
         throw std::runtime_error("Vulkan cold draft prefill accounting mismatch");
     const auto pair = target.generate_vulkan(vk, prompt, 2, &short_stats, false, 0, -1, options);
-    if (pair != target.generate_vulkan(vk, prompt, 2) || short_stats.spec_proposed ||
+    if (pair != target.generate_vulkan(vk, prompt, 2) || short_stats.speculative_active || short_stats.spec_proposed ||
         short_stats.draft_fallback != DraftFallback::none || short_stats.draft_prefilled_tokens || short_stats.draft_prefill_ms)
         throw std::runtime_error("Vulkan draft should skip prefill without room for a proposal and bonus");
     if (draft_stats.spec_accepted >= draft_stats.spec_proposed)
         throw std::runtime_error("Draft fixture did not exercise recurrent rollback");
+    options.draft_tokens = 0;
+    const auto adaptive_external = verify(options);
+    if (adaptive_external.mtp_reused_kv_rows || adaptive_external.mtp_rewound_kv_rows ||
+        adaptive_external.draft_prefilled_tokens != static_cast<int>(prompt.size()))
+        throw std::runtime_error("Auto external draft must retain independent state and accounting");
+    if (target.vulkan_cache_info().dtype != DType::F32 || draft.vulkan_cache_info().dtype != DType::F16)
+        throw std::runtime_error("Vulkan external speculation changed the target or draft KV precision");
+    options.draft_tokens = 1;
+    options.auto_draft_tokens = true;
+    verify(options);
+    const auto trio = target.generate_vulkan(vk, prompt, 3, &short_stats, false, 0, -1, options);
+    if (!std::ranges::equal(trio, std::span(baseline).first(prompt.size() + 3)) || short_stats.speculative_active ||
+        short_stats.draft_prefill_ms || short_stats.draft_prefilled_tokens || short_stats.draft_fallback != DraftFallback::none)
+        throw std::runtime_error("Auto Vulkan must avoid prefill without room for the calibration step");
+    auto edge_cfg = cfg;
+    edge_cfg.dense.max_seq_len = static_cast<int>(prompt.size()) + 2;
+    FusionModel edge(edge_cfg);
+    edge.init_synthetic_vulkan(vk, 521);
+    options.draft_model = &edge;
+    const auto edge_stats = verify(options);
+    if (edge_stats.spec_proposed != 1 || edge_stats.draft_cutoff_position != edge_cfg.dense.max_seq_len ||
+        edge_stats.draft_fallback != DraftFallback::context_limit)
+        throw std::runtime_error("Auto Vulkan must preserve the one remaining proposal after catch-up");
+    auto one_left = prompt;
+    one_left.push_back(1);
+    const auto skipped = target.generate_vulkan(vk, one_left, generated, &short_stats, false, 0, -1, options);
+    if (skipped != target.generate_vulkan(vk, one_left, generated) || short_stats.speculative_active ||
+        short_stats.draft_prefill_ms || short_stats.draft_fallback != DraftFallback::context_limit)
+        throw std::runtime_error("Auto Vulkan must skip an external draft with only a catch-up row left");
     options = {};
     options.spec_mtp = true;
     options.spec_p_min = 0.f;

@@ -57,7 +57,7 @@ struct GenerationOptions {
     bool warn_on_graph_fallback = false;
     const std::atomic_bool* cancel = nullptr;
     bool block_diffusion = false;
-    bool auto_draft_tokens = false;  // Native MTP calibrates up to draft_tokens. Zero uses the full supported range.
+    bool auto_draft_tokens = false;  // Native MTP or external draft: calibrate up to draft_tokens. Zero selects the full adaptive range.
     std::function<bool(int prompt_tokens, int cached_tokens)> on_prefill;  // Before output; false cancels.
     int thinking_budget = 0;         // >0 forces think_close_id after this many initial thinking tokens.
     int32_t think_close_id = -1;     // Token ID for </think>.

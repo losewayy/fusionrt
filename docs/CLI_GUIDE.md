@@ -323,7 +323,7 @@ HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `a
 | 处理这条请求时还在预热吗？ | CUDA 启用锁页 L2 时，`warmup_at_start` 在请求出队、模型加载完成后、处理图像和预填前记录一次。`pinned_l2_active` 为真表示当时仍有后台任务在填充缓存或注册锁页。启动时没有空间的只读专家池，后续也能尝试补齐；预热完成后槽位数仍可能变化。用 `pinned_l2_slots` 和 `pinned_l2_target_slots` 查看已填槽位和目标槽位。`progress` 表示预热进度，专家命中率需另查。请求结束后可在 `/v1/telemetry` 的 `recent` 中查看同一快照。 |
 | 草稿实际提出了多少候选？ | 查看 `spec_proposed`。大于 0 时才可用 `spec_accepted / spec_proposed` 计算接受率。短请求即使显示 `speculative_active: true`，也可能没有提案。 |
 | N-gram 已配置，为什么没有加速？ | 非流式响应的 `fusionrt_diagnostics.speculative_disabled_reason` 为 `no_proposals` 时，后端已启用 N-gram，但本次没有提出候选。若 `spec_proposed` 大于 0 且 `spec_accepted` 为 0，则候选全部被拒绝。 |
-| 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀。Vulkan 在首个输出后预填完整草稿提示，剩余输出空间不足两个词元时跳过这一步。 |
+| 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀，Vulkan 会预填完整草稿提示。独立草稿的 `--draft-tokens auto` 在每次请求中先测普通解码，有余量时再用下一步确认耗时，再按追赶、提议和验证的实测成本选择深度。输出空间不足以容纳首词元、校准（仅自动模式）、提议和额外词元时，跳过草稿预填。 |
 | DFlash 2 能看到多少历史？ | 预填结束时，`draft_window_tokens` 表示实际可见的词元数，`draft_window_expected_tokens` 取提示长度与滑动窗口大小的较小值。重启后草稿可能只看到重新预填的尾段，后续解码会逐步补充历史。遥测流的 `recent` 也记录这两个字段，未使用草稿窗口时省略。 |
 
 Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非投机聊天可在系统提示内已有的预填批次边界保存一个共享检查点，短系统提示可能没有这样的边界。投机回滚会覆盖共享检查点。各槽仍保留自己的检查点，相同文本在 CUDA 和 Vulkan 上的复用量可能不同。

@@ -121,11 +121,11 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
             spec.draft_tokens = width;
             GenerationStats info;
             const auto tokens = target.generate_cuda(ctx, prefix, 18, true, graph, &info, false, 0, -1, spec);
-            if (info.spec_proposed < width || info.spec_proposed != info.spec_accepted || tokens != expected ||
+            if (info.spec_proposed < std::max(1, width) || info.spec_proposed != info.spec_accepted || tokens != expected ||
                 (&target == &streamed && info.used_cuda_graph))
                 throw std::runtime_error("Identical Qwen4 draft lost a row at width " + std::to_string(width));
         };
-        for (int width : {1, 2, 3, 4, 7}) {
+        for (int width : {0, 1, 2, 3, 4, 7}) {
             same(clone, resident, width, false);
             same(streamed, resident, width, true);
             same(resident, streamed, width, false);

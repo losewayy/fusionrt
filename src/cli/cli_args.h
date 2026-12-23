@@ -82,8 +82,8 @@ struct SpeculativeArgs {
         if (ngram < 0 || ngram > SamDraftGate::max_draft)
             throw std::invalid_argument("Expected --spec-ngram in [0, " +
                                         std::to_string(SamDraftGate::max_draft) + "] (0 disables SAM)");
-        if (draft_tokens < 0 || (draft_tokens == 0 && !mtp) || (draft_tokens_set && draft_path.empty() && !mtp))
-            throw std::invalid_argument("Expected --draft-tokens > 0 with --draft-model or --spec-mtp (auto requires --spec-mtp)");
+        if (draft_tokens < 0 || ((draft_tokens_set || draft_tokens == 0) && draft_path.empty() && !mtp))
+            throw std::invalid_argument("Expected --draft-tokens > 0 or auto with --draft-model or --spec-mtp");
         if (mtp && (!has_target || ngram > 0 || !draft_path.empty()))
             throw std::invalid_argument("--spec-mtp requires a target model and excludes --spec-ngram and --draft-model");
         if (!draft_path.empty()) {

@@ -333,6 +333,22 @@ class MtpDepthController {
 public:
     static constexpr int max_depth = 7;
 
+    // Resolve the auto sentinel before sizing rollback buffers. Fixed external
+    // drafts may support more rows than the adaptive controller can price.
+    static constexpr int proposal_cap(int requested, bool adaptive) {
+        return requested == 0 ? max_depth : adaptive ? std::min(requested, max_depth) : requested;
+    }
+
+    // Separate drafts start cold on each request. The target emits the first
+    // token from prompt logits. Auto then times one ordinary decode, whose
+    // input the draft must catch up before it can propose. The verifier needs
+    // one more output position for the bonus; the draft does not write it.
+    struct ExternalRoom { bool context, output; };
+    static constexpr ExternalRoom external_room(int rows_left, int outputs, bool adaptive) {
+        const int calibration = adaptive ? 1 : 0;
+        return {rows_left > calibration, outputs > calibration + 2};
+    }
+
     // Acceptance at depth d is conditional on reaching that proposal.
     void observe_acceptance(int depth, double probability) {
         if (depth >= 1 && depth <= max_depth) acceptance_[depth - 1].observe(probability);
@@ -479,6 +495,13 @@ public:
         }
     }
 
+    // The first ordinary step can include pipeline creation. Confirm its
+    // price with a consecutive replay when that still leaves a proposal.
+    int choose_external_depth(int cap, int catchup_rows) {
+        if (cap > 1 && previous_width_ == 1 && !replayed_[0] && !attempted_[1]) return 0;
+        return choose_depth(cap, catchup_rows);
+    }
+
     int choose_depth(int cap, int catchup_rows = 0) {
         cap = std::clamp(cap, 0, max_depth);
         if (!cap) return 0;
@@ -489,7 +512,12 @@ public:
         const bool force_retry = pending_force_;
         pending_ = -1;
         pending_force_ = false;
-        if (retry >= 0 && retry <= cap && (force_retry || !verify_[retry].measured)) return retry;
+        // The draft may capture a graph while the target verifies eagerly.
+        // That probe produced acceptance and target timing, but no draft cost.
+        // Retry it once before comparing speculation with ordinary decoding.
+        if (retry >= 0 && retry <= cap &&
+            (force_retry || !verify_[retry].measured ||
+             (retry > 0 && acceptance_[0].measured && !draft_.measured))) return retry;
         auto probe = [&](int k, bool force_confirm = false) {
             attempted_[k] = true;
             pending_ = k;
@@ -500,6 +528,16 @@ public:
         if (!acceptance_[0].measured && !attempted_[1]) return probe(1);
 
         const int best = select(cap, catchup_rows, predict_widths_);
+        // A stale draft has to decode its missing prefix before any probe.
+        // Even with perfect acceptance and free verification, k proposals
+        // yield at most k+1 tokens. If serial draft work alone loses to AR
+        // at both endpoints, it loses everywhere (affine difference in k).
+        if (best == 0 && catchup_rows > 0 && catchup_.measured && verify_[0].measured) {
+            const auto loses = [&](int k) {
+                return catchup_rows * catchup_.mean + k * draft_.mean >= (k + 1) * verify_[0].estimate();
+            };
+            if (loses(1) && loses(cap)) return 0;
+        }
         if (!predict_widths_) {
             // Sampled verification also pays for distribution construction
             // and rejection sampling. Retain incremental calibration there.

@@ -11,6 +11,32 @@
 
 namespace fusionrt {
 
+// Request telemetry accumulates over the entire decode. Price the next
+// proposal from the most recent completed verification, including SAM rounds,
+// without resetting the dashboard counters or inspecting this round's draws.
+class DraftRouteHistory {
+public:
+    std::optional<float> last_hit_rate() const { return hit_rate_; }
+
+    void observe(int64_t total, int64_t vram) {
+        hit_rate_.reset();
+        if (total < 0 || vram < 0 || vram > total) {
+            total_ = vram_ = 0;
+            return;
+        }
+        const auto routes = total - total_;
+        const auto hits = vram - vram_;
+        total_ = total;
+        vram_ = vram;
+        if (routes > 0 && hits >= 0 && hits <= routes)
+            hit_rate_ = static_cast<float>(hits) / static_cast<float>(routes);
+    }
+
+private:
+    int64_t total_ = 0, vram_ = 0;
+    std::optional<float> hit_rate_;
+};
+
 // Per request. Width includes the pending target token, not just proposals.
 class AdaptiveDraft {
 public:
@@ -74,9 +100,17 @@ public:
         cost.est.observe(ms, round_, l1_hit);
     }
 
-    int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
+    int proposals(std::span<const DraftToken> path, std::optional<float> recent_hit, bool sampling = false) {
         ++round_;
         const int available = static_cast<int>(path.size());
+        // No route observation yet: bootstrap with the largest legal graph
+        // bucket. Only a measured zero means that every expert was cold.
+        if (!recent_hit) {
+            const int initial = enabled_ && available > 0 && available % 2 == 0 ? available - 1 : available;
+            next_sample_count_ = initial;
+            return initial;
+        }
+        const float l1_hit = *recent_hit;
         int selected = choose(path, l1_hit);
         if (enabled_ && l1_hit < 1.f && available >= 2 && available <= 7) {
             std::array<double, 8> useful{};

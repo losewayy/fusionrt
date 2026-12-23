@@ -158,8 +158,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const int draft_end = draft ? draft->sessions_->cuda_max_active_tokens() : 0;
     const auto draft_limit = draft && draft_end < draft->cfg_.dense.max_seq_len ?
         DraftFallback::kv_capacity : DraftFallback::context_limit;
-    auto draft_fallback = draft && prompt_len >= draft_end ? draft_limit : DraftFallback::none;
-    const bool draft_eligible = !draft || (draft_fallback == DraftFallback::none && max_new_tokens > 2);
+    const auto room = MtpDepthController::external_room(draft_end - prompt_len, max_new_tokens, auto_mtp_depth);
+    auto draft_fallback = draft && !room.context ? draft_limit : DraftFallback::none;
+    const bool draft_eligible = !draft || (room.context && room.output);
     DraftProvider* provider = nullptr;
     if (feature_draft && max_new_tokens > 1 && !cancelled()) {
         const auto& path = options.dflash2_checkpoint;
@@ -168,6 +169,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         if (options.draft_tokens > provider->proposal_capacity())
             throw std::invalid_argument("--draft-tokens exceeds the DFlash 2 checkpoint block width");
     }
+    const int draft_cap = MtpDepthController::proposal_cap(options.draft_tokens, auto_mtp_depth);
     // Reserve recurrent rollback records for the draft's actual verification
     // width, not the target's potentially much larger prefill tile.
     const int verify_width = provider ? options.draft_tokens + 1 :
@@ -175,7 +177,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     // Keep speculative target rows out of the live QSA tail and PLE history.
     const bool external_replay = draft && draft_eligible && cfg_.qwen4exp.enabled();
     const int batch_limit = external_replay
-        ? executor_->sam_verify_batch_limit(ctx, std::min(options.draft_tokens, max_new_tokens - 1) + 1)
+        ? executor_->sam_verify_batch_limit(ctx, std::min(draft_cap, max_new_tokens - 1) + 1)
         : sam_enabled && max_new_tokens > 1
         ? executor_->sam_verify_batch_limit(ctx, std::min({options.spec_ngram, SamDraftGate::max_draft, max_new_tokens - 1}) + 1)
         : modes > 0 && draft_eligible && max_new_tokens > 1
@@ -211,10 +213,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         CudaMoeRouteCounters* previous;
         CudaMoeRouteCounters counters;
         RouteCounterScope(CudaContext& context, bool enable) : ctx(context), previous(context.moe_route_counters) {
-            if (!enable) return;
-            counters.reset();
-            ctx.moe_route_counters = &counters;
+            if (enable) start();
         }
+        void start() { ctx.moe_route_counters = &counters; }
         ~RouteCounterScope() { ctx.moe_route_counters = previous; }
     } route_counters{ctx, stats != nullptr};
     struct TurnHistory {
@@ -552,8 +553,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool profile_verify = (native_mtp && std::getenv("FUSIONRT_MTP_PROFILE")) ||
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));
         const bool time_verify = profile_verify || auto_mtp_depth;
-        auto& depth_controller = executor_->mtp_costs(greedy, use_graph);
-        if (auto_mtp_depth) depth_controller.begin_request(true);
+        // A separate draft may change on every request. Its catch-up and
+        // verification timings must not leak into the target's native MTP prior.
+        std::optional<MtpDepthController> external_costs;
+        auto& depth_controller = (draft && auto_mtp_depth) ? external_costs.emplace()
+                                                          : executor_->mtp_costs(greedy, use_graph);
+        if (auto_mtp_depth) depth_controller.begin_request(!draft);
         double block_rescue_bias = 0.0;
         bool block_rescue_init = false;
         bool draft_graph_warm = false;
@@ -610,11 +615,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         AdaptiveDraft window(options.adaptive_draft.value_or(partial_offload) && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
+        DraftRouteHistory recent_routes;
+        if (started_adaptive) route_counters.start(); // Also needed when the caller omitted GenerationStats.
         const char* pin_df2_env = std::getenv("FUSIONRT_DFLASH2_PIN_GRAPH");
         const bool pin_df2_graph = pin_df2_env && pin_df2_env[0] == '1' && pin_df2_env[1] == '\0';
         VerificationGraphAdmission admission[9]{};
-        // The executor's batch limit bounds memory; measured costs price offload.
-        const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
         bool pending_on_device = greedy, reset_decode_position = true;
         // Draft conditioning is committed immediately. Target recurrence
         // consumes the same live replay records only before the next verify.
@@ -643,7 +648,17 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const int sam_max = std::min(proposal_room, SamDraftGate::max_draft);
             int limit = std::min(proposal_room, (draft || native_mtp || provider) ? draft_cap :
                                                 sam ? options.spec_ngram : 0);
-            if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
+            if (draft_sessions && limit > 0) {
+                if (!draft_cutoff && start >= draft_end) {
+                    draft_cutoff = draft_end;
+                    draft_fallback = draft_limit;
+                }
+                // Never price an unreachable width or retry a failed KV lease.
+                limit = draft_cutoff ? 0 : std::min(limit, draft_end - start);
+            }
+            if (auto_mtp_depth) limit = draft
+                ? depth_controller.choose_external_depth(limit, std::max(0, start - draft_pos))
+                : depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
             draft_topk_vals.clear();
@@ -653,25 +668,30 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             std::chrono::steady_clock::time_point proposal_start{};
             bool pending_mtp_kv_written = false;
             bool round_used_hybrid_sam = false;
-            if (draft_sessions && !draft_cutoff && limit > 0) {
-                if (start >= draft_end) {
-                    draft_cutoff = draft_end;
-                    draft_fallback = draft_limit;
-                } else {
-                    limit = std::min(limit, draft_end - start);
-                    try {
-                        draft->executor_->ensure_kv(ctx, draft_pos, start + limit);
-                    } catch (const KvVramExhausted&) {
-                        draft_cutoff = start;
-                        draft_fallback = DraftFallback::kv_capacity;
-                    }
+            if (draft_sessions && limit > 0) {
+                try {
+                    draft->executor_->ensure_kv(ctx, draft_pos, start + limit);
+                } catch (const KvVramExhausted&) {
+                    draft_cutoff = start;
+                    draft_fallback = DraftFallback::kv_capacity;
+                    limit = 0;
                 }
             }
-            if (draft_sessions && !draft_cutoff && limit > 0) {
-                const auto draft_start = auto_mtp_depth ? std::chrono::steady_clock::now()
-                                                        : std::chrono::steady_clock::time_point{};
+            if (draft_sessions && limit > 0) {
+                auto draft_start = auto_mtp_depth ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+                const int before_catchup = draft_pos;
                 while (draft_pos < start && !cancelled()) draft_step(&tokens[draft_pos], false);
                 if (cancelled()) break;
+                if (auto_mtp_depth && draft_pos > before_catchup) {
+                    // A graph launch only enqueues work. Without a completion
+                    // boundary the next proposal gets charged for the replay.
+                    ctx.synchronize();
+                    const auto now = std::chrono::steady_clock::now();
+                    depth_controller.observe_catchup(draft_pos - before_catchup,
+                        std::chrono::duration<double, std::milli>(now - draft_start).count());
+                    draft_start = now;
+                }
                 draft_sessions->save_recurrent(ctx, draft_snapshot);
                 if (snapshot_tail) draft_tail.capture(ctx, draft_sessions->qwen4exp_state(), tail_data);
                 if (draft_greedy) {
@@ -862,9 +882,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                                   presence_mask.device_ptr(),
                                                   options.sampling.repeat_penalty, df_repeat,
                                                   phases && ctx.spec_profile.draft_capture_calls ? &*phases : nullptr);
-                    const auto& hits = route_counters.counters;
-                    const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
-                    path.resize(window.proposals(path, hot, stochastic));
+                    path.resize(window.proposals(path, recent_routes.last_hit_rate(), stochastic));
                     draft_confs.clear();
                     for (auto& token : path) {
                         input.push_back(token.id);
@@ -904,7 +922,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (cancelled()) break;
             const int proposed = static_cast<int>(input.size()) - 1;
             if (proposed == 0 && !native_mtp && !provider) {
-                const auto ar_start = sam ? SamDraftRuntime::Clock::now() : SamDraftRuntime::Clock::time_point{};
+                const auto ar_start = (sam || auto_mtp_depth) ? SamDraftRuntime::Clock::now() : SamDraftRuntime::Clock::time_point{};
                 if (!pending_on_device) {
                     executor_->set_token(ctx, input.data());
                 }
@@ -945,6 +963,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     }
                 }
                 if (sam && !should_force_think_close()) sam->observe_ar(ar_start);
+                if (auto_mtp_depth && !should_force_think_close())
+                    depth_controller.observe_verify(1, std::chrono::duration<double, std::milli>(
+                        SamDraftRuntime::Clock::now() - ar_start).count());
                 running = emit(next_tok);
                 continue;
             }
@@ -1011,12 +1032,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             // Keep adapting even when image-relative verification falls back to eager.
             const bool eager_positions = !verify_used_graph && provider && rope_offset != 0;
+            if (window.enabled()) {
+                const auto& hits = route_counters.counters;
+                recent_routes.observe(hits.total, hits.vram);
+            }
             if (!round_used_hybrid_sam && window.enabled() && (verify_used_graph || eager_positions) &&
                 proposal_start != std::chrono::steady_clock::time_point{}) {
-                const auto& hits = route_counters.counters;
-                const float cur_hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : -1.f;
                 window.observe_window(width, std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - proposal_start).count(), cur_hot);
+                    std::chrono::steady_clock::now() - proposal_start).count(), recent_routes.last_hit_rate().value_or(-1.f));
             }
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
@@ -1242,8 +1265,20 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     executor_->execute_prefill_chunks(ctx, input.data(), kept - start, start,
                         use_fused, nullptr, nullptr, reuse, false, {}, nullptr, nullptr, false, 0, nullptr, rope_offset);
                 }
-                if (auto_mtp_depth) {
-                    if (target_snapshot) ctx.synchronize();
+                // An external draft consumes at most the proposed rows (no
+                // bonus). If it overshot, both rewinds belong to this rejection.
+                const bool rewind_draft = draft_sessions && draft_pos > kept;
+                if (rewind_draft) {
+                    draft_sessions->truncate(kept);
+                    if (draft_snapshot || snapshot_tail) {
+                        draft_sessions->restore_recurrent(ctx, draft_snapshot);
+                        if (snapshot_tail) draft_tail.restore(ctx, draft_sessions->qwen4exp_state(), tail_data);
+                        draft_pos = start;
+                        while (draft_pos < kept && !cancelled()) draft_step(&tokens[draft_pos], false);
+                    } else draft_pos = kept;
+                }
+                if (auto_mtp_depth && !cancelled()) {
+                    if (target_snapshot || (rewind_draft && (draft_snapshot || snapshot_tail))) ctx.synchronize();
                     depth_controller.observe_rewind(kept - start, std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - rewind_start).count());
                 }
@@ -1258,15 +1293,6 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (provider && (running || reuse) && kept > start) {
                 provider->commit(ctx, start, kept - start,
                                  std::span<const int32_t>(input).first(static_cast<size_t>(kept - start)));
-            }
-            if (draft_sessions && draft_pos > kept) {
-                draft_sessions->truncate(kept);
-                if (draft_snapshot || snapshot_tail) {
-                    draft_sessions->restore_recurrent(ctx, draft_snapshot);
-                    if (snapshot_tail) draft_tail.restore(ctx, draft_sessions->qwen4exp_state(), tail_data);
-                    draft_pos = start;
-                    while (draft_pos < kept && !cancelled()) draft_step(&tokens[draft_pos], false);
-                } else draft_pos = kept;
             }
             if (sam) {
                 sam->observe_verify(verify_start, accepted_count, checked_count);

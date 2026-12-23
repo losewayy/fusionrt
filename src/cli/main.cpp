@@ -320,15 +320,7 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
                 throw std::invalid_argument("--dflash2 requires CUDA run, serve or bench-real and excludes other draft modes");
             return;
         }
-        if (!auto_draft_tokens()) {
-            cli::SpeculativeArgs::validate(has_target);
-            return;
-        }
-        if (!mtp && draft_path.empty())
-            throw std::invalid_argument("--draft-tokens auto (or 0) requires --spec-mtp or --draft-model");
-        auto fixed_depth = static_cast<const cli::SpeculativeArgs&>(*this);
-        fixed_depth.draft_tokens = 1;
-        fixed_depth.validate(has_target);
+        cli::SpeculativeArgs::validate(has_target);
     }
 };
 
@@ -744,6 +736,17 @@ std::vector<const Image*> image_refs(std::span<const Image> images) {
     return refs;
 }
 
+int validated_draft_context(const BpeTokenizer& target, const std::string& path, int requested) {
+    BpeTokenizer tokenizer;
+    int native = 0;
+    load_tokenizer(tokenizer, path, &native);
+    if (!target.has_compatible_vocab(tokenizer))
+        throw std::invalid_argument("Draft tokenizer must have the same vocabulary and EOS as the target");
+    // A positive override replaces GGUF context_length. Keep a shorter draft's
+    // actual boundary so generation can fall back to the target at that point.
+    return requested > 0 && native > 0 ? std::min(requested, native) : requested;
+}
+
 const char* stop_reason(int generated, int steps, bool eos, bool context_full) {
     if (eos) return "eos";
     if (generated == steps) return "max_steps";
@@ -755,12 +758,7 @@ const char* stop_reason(int generated, int steps, bool eos, bool context_full) {
 std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokenizer& target,
                                               const cli::SpeculativeArgs& args, int max_seq) {
     if (args.draft_path.empty()) return {};
-    BpeTokenizer tokenizer;
-    int draft_context = 0;
-    load_tokenizer(tokenizer, args.draft_path, &draft_context);
-    if (max_seq > 0 && draft_context > 0) max_seq = std::min(max_seq, draft_context);
-    if (!target.has_compatible_vocab(tokenizer))
-        throw std::invalid_argument("Draft tokenizer must have the same vocabulary and EOS as the target");
+    max_seq = validated_draft_context(target, args.draft_path, max_seq);
     auto draft = std::make_unique<FusionModel>(HybridModelConfig{});
     std::string error;
     if (!draft->load_gguf(ctx, args.draft_path, &error, max_seq, true))
@@ -939,13 +937,11 @@ struct VulkanDraft {
 VulkanDraft load_vulkan_draft(VkContext& ctx, const BpeTokenizer& target, const SpeculativeArgs& args, int max_seq) {
     VulkanDraft draft;
     if (!args.draft_path.empty()) {
-        BpeTokenizer tokenizer;
-        load_tokenizer(tokenizer, args.draft_path);
-        if (!target.has_compatible_vocab(tokenizer))
-            throw std::invalid_argument("Draft tokenizer must have the same vocabulary and EOS as the target");
+        max_seq = validated_draft_context(target, args.draft_path, max_seq);
         draft.context = std::make_unique<VkContext>(ctx.info().device_index, 0, 0);
         draft.context->set_prefill_batch(ctx.prefill_batch());
         draft.context->set_device_profile(ctx.device_profile());
+        draft.context->set_kv_dtype(ctx.kv_dtype());
         draft.model = std::make_unique<FusionModel>(HybridModelConfig{});
         load_vulkan_model(*draft.context, *draft.model, args.draft_path, max_seq);
     }
