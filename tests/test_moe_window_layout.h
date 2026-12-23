@@ -280,8 +280,29 @@ inline void check_moe_window_layout() {
         if (held != (size_t{100} << 20))
             throw std::runtime_error("Multi-pool regrow KV holdback does not equal 1x kv_over");
         const size_t total_grow = regrow.pool_grow_bytes[0] + regrow.pool_grow_bytes[1] + regrow.pool_grow_bytes[2];
-        if (total_grow < (size_t{195} << 20) || total_grow > (size_t{210} << 20))
-            throw std::runtime_error("Multi-pool regrow total budget out of expected range");
+        if (total_grow != 200*mib)
+            throw std::runtime_error("Multi-pool regrow total budget mismatch");
+        const std::array<detail::ElasticPoolState, 2> equal{{
+            {8*mib, 8*mib, floor, 0}, {8*mib, 8*mib, floor, 0}
+        }};
+        const auto round = [](size_t, size_t grant) { return grant - grant % (2*mib); };
+        for (size_t excess = 0; excess <= 16; ++excess) {
+            for (size_t available = 1; available <= 16; ++available) {
+                const auto plan = detail::plan_elastic_regrow(equal, floor + excess*mib, available*mib, round);
+                if (plan.pool_grow_bytes[0] + plan.pool_grow_bytes[1] !=
+                    round(0, std::min(available, 16 - excess)*mib))
+                    throw std::runtime_error("Multi-pool fractional budgets must buy whole mappings where possible");
+                for (size_t i = 0; i < equal.size(); ++i) {
+                    if (plan.pool_grow_bytes[i] && plan.pool_grow_bytes[i] + plan.pool_kv_reserved[i] >
+                        floor + equal[i].yielded_bytes)
+                        throw std::runtime_error("Elastic holdback must fit each pool's remaining unmapped bytes");
+                }
+            }
+        }
+        const auto mixed = detail::plan_elastic_regrow(equal, floor + 13*mib, 8*mib,
+            [](size_t i, size_t room) { const size_t page = (i ? 2 : 4)*mib; return room - room % page; });
+        if (mixed.pool_grow_bytes[0] || mixed.pool_grow_bytes[1] != 2*mib)
+            throw std::runtime_error("A larger bank must not strand a smaller pool's affordable page");
     }
 
     // 5. QSA transient dequant headroom: 0 for non-QSA or F16 KV, 1x plane for K4V4 cells, 2x for TQ3/Q8_0.

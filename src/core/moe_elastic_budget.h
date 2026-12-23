@@ -135,7 +135,7 @@ inline size_t aggregate_elastic_reclaim_need(std::span<const ElasticPoolState> p
 }
 
 struct ElasticRegrowPlan {
-    // Per-pool effective kv_reserved_bytes (kv_floor + this pool's fair share of kv_over).
+    // Per-pool effective kv_reserved_bytes (shared holdback on the pages left unmapped).
     std::vector<size_t> pool_kv_reserved;
     // Per-pool growth budget bounded by both global grow_bytes and global KV holdback.
     std::vector<size_t> pool_grow_bytes;
@@ -144,8 +144,9 @@ struct ElasticRegrowPlan {
 // Plan symmetric elastic regrowth across multiple pools so that the sum of
 // KV holdbacks equals 1x kv_over (instead of N x kv_over) and total growth
 // respects grow_bytes.
+template<class Backing>
 inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> pools,
-                                             size_t kv_reserved_bytes, size_t grow_bytes) {
+                                             size_t kv_reserved_bytes, size_t grow_bytes, Backing affordable) {
     ElasticRegrowPlan plan;
     plan.pool_kv_reserved.assign(pools.size(), 0);
     plan.pool_grow_bytes.assign(pools.size(), 0);
@@ -165,14 +166,45 @@ inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> p
     const auto kv_shares = distribute_weighted_bytes(kv_over, elastic_cap);
     std::vector<size_t> deficits(pools.size(), 0);
     for (size_t i = 0; i < pools.size(); ++i) {
-        plan.pool_kv_reserved[i] = pools[i].kv_floor_bytes + kv_shares[i];
-        // A pool can only regrow the excess it yielded beyond its fair share of kv_over.
+        // Prefer to repay each pool's share, but the KV loan is global.
         if (pools[i].yielded_bytes > kv_shares[i]) deficits[i] = pools[i].yielded_bytes - kv_shares[i];
     }
     if (total_yielded <= kv_over) return plan;
     const size_t total_grow = std::min(grow_bytes, total_yielded - kv_over);
-    plan.pool_grow_bytes = distribute_weighted_bytes(total_grow, deficits);
+    const auto shares = distribute_weighted_bytes(total_grow, deficits);
+    // Quantize the fair shares before any upload. Two half-page grants may
+    // buy a whole page in one pool, even when neither can grow on its own.
+    auto& grants = plan.pool_grow_bytes;
+    size_t left = total_grow;
+    for (size_t i = 0; i < pools.size(); ++i) {
+        grants[i] = affordable(i, shares[i]);
+        left -= grants[i];
+    }
+    if (left) {
+        std::vector<size_t> order(pools.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return shares[a] - grants[a] > shares[b] - grants[b];
+        });
+        for (auto i : order) {
+            if (!left) break;
+            const auto extra = std::min(left, pools[i].yielded_bytes - grants[i]);
+            const auto rounded = affordable(i, grants[i] + extra);
+            left -= rounded - grants[i];
+            grants[i] = rounded;
+        }
+    }
+    for (size_t i = 0; i < pools.size(); ++i)
+        elastic_cap[i] = pools[i].yielded_bytes - grants[i];
+    const auto held = distribute_weighted_bytes(kv_over, elastic_cap);
+    for (size_t i = 0; i < pools.size(); ++i)
+        plan.pool_kv_reserved[i] = pools[i].kv_floor_bytes + held[i];
     return plan;
+}
+
+inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> pools,
+                                             size_t kv_reserved_bytes, size_t grow_bytes) {
+    return plan_elastic_regrow(pools, kv_reserved_bytes, grow_bytes, [](size_t, size_t bytes) { return bytes; });
 }
 
 }  // namespace fusionrt::detail
