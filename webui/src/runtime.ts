@@ -9,6 +9,8 @@ export type LaunchConfig = {
   fit: Mode
   graph: Mode
   mtp: Mode
+  dflash2: string
+  moeFprof: string
   kvVram: number
   hostKV: number
   vulkanDevice: number
@@ -193,7 +195,7 @@ export function sameConfig(a: LaunchConfig, b: LaunchConfig) {
 export function forBackend(config: LaunchConfig, backend: LaunchConfig['backend']): LaunchConfig {
   if (backend === 'vulkan') {
     const kv = cudaOnlyKvTypes.has(config.kv) ? 'auto' : config.kv
-    return { ...config, backend, kv, fit: 'auto', graph: 'auto', kvVram: 0, hostKV: 0 }
+    return { ...config, backend, kv, dflash2: '', moeFprof: '', fit: 'auto', graph: 'auto', kvVram: 0, hostKV: 0 }
   }
   return { ...config, backend }
 }

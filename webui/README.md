@@ -34,3 +34,9 @@ Run `npm run dashboard` (also included in `npm run bundle`). Copy the resulting 
 The page reads `/health`, plus `/v1/telemetry/stream` (server-sent events). Use `/v1/telemetry` for a snapshot. The stream sends active counters about every 100 ms and summaries when requests finish. It contains no prompts, attachments, generated text or reasoning text. Prefill excludes cached tokens; **≈** marks progress estimated from completed layers within a batch. Decode counts confirmed tokens, including reasoning, over a recent window. Finished requests show backend averages. Draft guesses and network packet counts do not contribute to the live rate.
 
 For headless or automated setups, configure model directories and `inferpeak` profiles in **Settings** or via `--models-dir`, `--profile`, `--data-dir`, `--port`, and `--no-browser`.
+
+## CUDA draft and expert placement
+
+In the model panel, use one slot, leave native MTP on Auto or Off, and paste the absolute path to a matching DFlash 2 checkpoint directory (containing `config.json` and the draft weights). Clear this field to use the MTP setting. The launcher passes `--dflash2` and `--adaptive-draft`; the engine decides when adaptive verification is available. Check the live speculative mode and proposal/acceptance counters on a multi-token request. A draft directory is not a vision projector.
+
+Advanced settings accept an optional per-model MoE heat file (`.fprof`). This is separate from the inferpeak device profile in Settings. Use a profile calibrated for the active GPU and backend. Switching to Vulkan clears CUDA-only paths. An empty draft field keeps existing presets compatible.

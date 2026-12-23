@@ -140,6 +140,14 @@
                 {#each kvTypesForBackend(config.backend) as kv}<option value={kv}>{kv === 'auto' ? t.auto : kv.toUpperCase()}</option>{/each}
               </select>
             </label>
+            {#if config.backend === 'cuda'}
+              <label>{t.dflash2}
+                <input class="field-control" type="text" placeholder={t.absolutePath} spellcheck="false"
+                  disabled={!config.dflash2 && (config.slots !== 1 || config.mtp === 'on')}
+                  bind:value={config.dflash2} />
+              </label>
+              <p class="text-[11px]" style="color: var(--ink-muted);">{t.draftHint}</p>
+            {/if}
             {#if active}<p class="text-[11px]" style="color: var(--ink-muted);">{t.actualKv} · {displayKV(health?.kv_dtype)}</p>{/if}
           </div>
 
@@ -152,11 +160,14 @@
           <details class="fold">
             <summary>{t.advanced}</summary>
             <div class="form-stack">
-              <label>{t.slots}<input class="field-control" type="number" min="1" max="256" step="1" bind:value={config.slots} /></label>
+              <label>{t.slots}<input class="field-control" type="number" min="1" max="256" step="1" disabled={!!config.dflash2} bind:value={config.slots} /></label>
               <label>{t.mtp}
-                <select class="field-control" aria-label={t.mtp} bind:value={config.mtp}>{#each modes as mode}<option value={mode}>{t[mode]}</option>{/each}</select>
+                <select class="field-control" aria-label={t.mtp} disabled={!!config.dflash2} bind:value={config.mtp}>{#each modes as mode}<option value={mode}>{t[mode]}</option>{/each}</select>
               </label>
               {#if config.backend === 'cuda'}
+                <label>{t.heatFile}
+                  <input class="field-control" type="text" placeholder={t.absolutePath} spellcheck="false" bind:value={config.moeFprof} />
+                </label>
                 <label>{t.fit}
                   <select class="field-control" aria-label={t.fit} bind:value={config.fit}>{#each modes as mode}<option value={mode}>{t[mode]}</option>{/each}</select>
                 </label>

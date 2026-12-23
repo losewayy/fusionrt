@@ -30,12 +30,19 @@ type LaunchConfig struct {
 	Fit          string `json:"fit"`
 	Graph        string `json:"graph"`
 	MTP          string `json:"mtp"`
+	DFlash2      string `json:"dflash2"`
+	MoEFprof     string `json:"moeFprof"`
 	KVVRAM       int    `json:"kvVram"`
 	HostKV       int    `json:"hostKV"`
 	VulkanDevice int    `json:"vulkanDevice"`
 }
 
 var defaultConfig = LaunchConfig{Backend: "cuda", Context: 8192, KV: "auto", Slots: 1, Fit: "auto", Graph: "auto", MTP: "auto"}
+
+func regularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
 
 func (c LaunchConfig) validate() error {
 	if c.Backend != "cuda" && c.Backend != "vulkan" {
@@ -60,6 +67,30 @@ func (c LaunchConfig) validate() error {
 	}
 	if c.Backend == "vulkan" && (c.Fit != "auto" || c.Graph != "auto" || c.KVVRAM != 0 || c.HostKV != 0) {
 		return errors.New("weight streaming, CUDA Graph and KV memory limits require CUDA")
+	}
+	if c.Backend != "cuda" && (c.DFlash2 != "" || c.MoEFprof != "") {
+		return errors.New("DFlash 2 and MoE heat profiles require CUDA")
+	}
+	if c.DFlash2 != "" {
+		if c.MTP == "on" || c.Slots != 1 {
+			return errors.New("DFlash 2 needs one slot and native MTP set to Auto or Off")
+		}
+		if !filepath.IsAbs(c.DFlash2) {
+			return errors.New("select an absolute DFlash 2 checkpoint directory")
+		}
+		if !regularFile(filepath.Join(c.DFlash2, "config.json")) ||
+			!(regularFile(filepath.Join(c.DFlash2, "model.safetensors")) ||
+				regularFile(filepath.Join(c.DFlash2, "model.safetensors.index.json"))) {
+			return errors.New("DFlash 2 directory needs config.json and Safetensors weights or index")
+		}
+	}
+	if c.MoEFprof != "" {
+		if !filepath.IsAbs(c.MoEFprof) || !strings.EqualFold(filepath.Ext(c.MoEFprof), ".fprof") {
+			return errors.New("select an absolute .fprof path")
+		}
+		if !regularFile(c.MoEFprof) {
+			return errors.New("MoE heat profile not found")
+		}
 	}
 	if c.MTP == "on" && c.Slots > 1 {
 		return errors.New("forced native MTP requires one slot")
@@ -157,12 +188,14 @@ func describeModel(path string) (Model, error) {
 		return Model{}, errors.New("select a GGUF or Safetensors weight file")
 	}
 	if format == ".safetensors" {
-		// fusionrt serve requires these files beside the checkpoint or its index.
-		for _, sidecar := range []string{"config.json", "tokenizer.json"} {
-			companion, err := os.Stat(filepath.Join(filepath.Dir(path), sidecar))
-			if err != nil || !companion.Mode().IsRegular() {
-				return Model{}, errors.New("Safetensors chat models require " + sidecar + " next to the weights")
-			}
+		dir := filepath.Dir(path)
+		if !regularFile(filepath.Join(dir, "config.json")) {
+			return Model{}, errors.New("Safetensors chat models require config.json next to the weights")
+		}
+		// Match the tokenizer search order used by the engine.
+		if !regularFile(filepath.Join(dir, "tokenizer.json")) &&
+			!regularFile(filepath.Join(dir, "tokenizer-compat", "tokenizer.json")) {
+			return Model{}, errors.New("missing tokenizer.json or tokenizer-compat/tokenizer.json")
 		}
 	}
 	idPath := path

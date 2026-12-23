@@ -20,6 +20,8 @@ export function diagnosticText(runtime: Runtime) {
       fit: config.fit,
       graph: config.graph,
       mtp: config.mtp,
+      dflash2: Boolean(config.dflash2),
+      moe_heat_profile: Boolean(config.moeFprof),
       kv_vram_mib: config.kvVram,
       host_kv_mib: config.hostKV,
     },

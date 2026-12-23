@@ -132,10 +132,15 @@ func launchArgs(model Model, c LaunchConfig, profile string, port int) []string 
 			args = append(args, "--host-kv-mb", strconv.Itoa(c.HostKV))
 		}
 	}
-	switch c.MTP {
-	case "on":
+	if c.MoEFprof != "" {
+		args = append(args, "--moe-fprof", c.MoEFprof)
+	}
+	switch {
+	case c.DFlash2 != "":
+		args = append(args, "--dflash2", c.DFlash2, "--adaptive-draft")
+	case c.MTP == "on":
 		args = append(args, "--spec-mtp", "--draft-tokens", "auto")
-	case "off":
+	case c.MTP == "off":
 		args = append(args, "--no-spec-mtp")
 	}
 	return args
