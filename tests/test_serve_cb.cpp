@@ -277,6 +277,7 @@ void test_telemetry() {
     check(draft_info.at("draft_window_tokens").as_int() == 0, "An empty window differs from no draft");
     stats.draft_window_tokens = 50;
     stats.prompt_tokens = 150;
+    stats.prefix_reuse = {100, 100};
     stats.prefilled_tokens = 50;
     stats.generated_tokens = 2;
     stats.decode_ms = 10;
@@ -291,6 +292,8 @@ void test_telemetry() {
     check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
           ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 9 &&
           !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
+    check(ended.at("prefix_common_tokens").as_int() == 100 &&
+          ended.at("prefix_restore_gap_tokens").as_int() == 0, "A full restore must report a measured zero gap");
     check(ended.at("fused_decode_steps").as_int() == 1, "History must report the actual number of fused steps");
     check(ended.at("draft_window_tokens").as_int() == 50 &&
           ended.at("draft_window_expected_tokens").as_int() == 120,
@@ -714,6 +717,8 @@ void test_thinking_and_prefix_anchor() {
             captured.push_back(opts);
         }
         stats.prompt_tokens = static_cast<int>(prompt.size());
+        if (captured.size() == 5) stats.prefix_reuse = {15, 12};
+        if (opts.internal_continuation) stats.prefix_reuse = {12, 12};
         check(opts.on_prefill(stats.prompt_tokens, std::min(12, stats.prompt_tokens)), "on_prefill failed");
         const auto think_tokens = qwen_tok.encode("step1step2", false);
         const auto answer_tokens = qwen_tok.encode("final", false);
@@ -830,6 +835,8 @@ void test_thinking_and_prefix_anchor() {
               "/v1/telemetry exposes effective per-request sampling and source");
         const auto off_json = JsonValue::parse(chat_off.substr(chat_off.find("\r\n\r\n") + 4)).as_object();
         const auto& diag = off_json.at("fusionrt_diagnostics").as_object();
+        check(!diag.contains("prefix_common_tokens") && !diag.contains("prefix_restore_gap_tokens"),
+              "Unmeasured prefix reuse must stay absent");
         check(diag.at("warmup_at_start").as_object().at("pinned_l2_slots").as_int() == 17 &&
               recent0.at("warmup_at_start").as_object().at("pinned_l2_slots").as_int() == 17,
               "Report start-of-turn warmup in response diagnostics and history");
@@ -879,6 +886,10 @@ void test_thinking_and_prefix_anchor() {
         check(row.at("decode_ms").as_double() == 50 && row.at("total_expert_routes").as_int() == 20 &&
               row.at("vram_hit_routes").as_int() == 20, "Reasoning continuation lost first-pass work");
         const auto& diag = cr_json.at("fusionrt_diagnostics").as_object();
+        for (const auto* report : {&diag, &row})
+            check(report->at("prefix_common_tokens").as_int() == 15 &&
+                  report->at("prefix_restore_gap_tokens").as_int() == 3,
+                  "Internal retries must preserve the external prompt's prefix comparison");
         check(std::get<bool>(diag.at("speculative_active").val) && diag.at("spec_proposed").as_int() == 3 &&
               diag.at("speculative_disabled_reason").as_string().empty(), "Retry proposals supersede no_proposals");
         check(std::get<bool>(cr_json.at("fusionrt_diagnostics").as_object().at("cuda_graph").val),

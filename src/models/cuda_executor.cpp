@@ -1340,7 +1340,8 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                                OpTrace* op_trace, const std::atomic_bool* cancel,
                                                int prefix_anchor_tokens, std::span<const InputEmbedding> embeds,
                                                std::span<const CudaPrefixImage> images, DraftProvider* draft,
-                                               CudaPrefillProgress* progress, bool internal_continuation) {
+                                               CudaPrefillProgress* progress, bool internal_continuation,
+                                               GenerationStats::PrefixReuse* reuse) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     TransitionProfiler::instance().reset();
     const int length = static_cast<int>(prompt.size());
@@ -1349,7 +1350,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
     try {
         using Output = CudaSessionManager::PrefixOutput;
         const auto prep_t0 = std::chrono::steady_clock::now();
-        auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused,
+        auto [prefix, checkpoint_pages, common] = sessions_.prepare_prefix(ctx, prompt, fused,
             trace || op_trace ? Output::recompute_logits : Output::cached_logits,
             work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr, false, images);
         const double prep_ms = std::chrono::duration<double, std::milli>(
@@ -1365,6 +1366,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                 safe_prefix = 0;
             }
         }
+        if (reuse) *reuse = {common, prefix};
         if (progress) progress->start(prefix);
         if (draft) (void)draft->rewind_to(std::span<const int32_t>(prompt).first(static_cast<size_t>(prefix)), images);
         if (checkpoint_pages && prefix_anchor_tokens > 0 && prefix_anchor_tokens < length &&
@@ -1417,13 +1419,13 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
 int CudaExecutor::prefill_draft_cached(CudaContext& ctx, const std::vector<int32_t>& prompt, bool fused,
                                        const std::atomic_bool* cancel) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
-    const auto [prefix, checkpoints] =
-        sessions_.prepare_prefix(ctx, prompt, fused, CudaSessionManager::PrefixOutput::state_only);
+    const auto hit = sessions_.prepare_prefix(ctx, prompt, fused, CudaSessionManager::PrefixOutput::state_only);
+    const int prefix = hit.length;
     const int length = static_cast<int>(prompt.size());
     if (prefix == length) ensure_kv(ctx, length, length);
     else {
         execute_prefill_chunks(ctx, prompt.data() + prefix, length - prefix, prefix, fused, nullptr, nullptr,
-                               false, checkpoints, {}, cancel);
+                               false, hit.checkpoint_pages, {}, cancel);
         save_prefix_checkpoint(ctx, length, nullptr);
     }
     return prefix;

@@ -26,6 +26,12 @@ const char* draft_fallback_name(DraftFallback reason) {
 }
 }
 
+void append_prefix_reuse(JsonObject& out, GenerationStats::PrefixReuse prefix) {
+    if (prefix.common < 0) return;
+    out["prefix_common_tokens"] = prefix.common;
+    out["prefix_restore_gap_tokens"] = prefix.gap();
+}
+
 void append_draft_window(JsonObject& out, const GenerationStats& stats) {
     if (stats.draft_window_expected_tokens <= 0) return;
     out["draft_window_tokens"] = stats.draft_window_tokens;
@@ -341,6 +347,7 @@ JsonObject Telemetry::Row::json(Time now) const {
             }
         }
         if (s.prefix_prepare_ms > 0.0) out["prefix_prepare_ms"] = s.prefix_prepare_ms;
+        append_prefix_reuse(out, s.prefix_reuse);
         append_draft_window(out, s);
         out["cuda_graph"] = graph;
         append_graph_and_transition(out, s);

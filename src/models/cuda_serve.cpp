@@ -206,8 +206,10 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             }
             sessions_->adjust_elasticity(ctx);
             if (turn.reuse()) {
-                turn.pos = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,
-                                                    executor_->logits(), nullptr, true, *turn.images).length;
+                const auto hit = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,
+                                                           executor_->logits(), nullptr, true, *turn.images);
+                turn.pos = hit.length;
+                stats.prefix_reuse = {hit.common, turn.pos};
                 if (sessions_->needs_checkpoint() && opts.prefix_anchor_tokens > 0 &&
                     opts.prefix_anchor_tokens < stats.prompt_tokens &&
                     turn.pos == opts.prefix_anchor_tokens && !sessions_->pin_checkpoint(opts.prefix_anchor_tokens)) {

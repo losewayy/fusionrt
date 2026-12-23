@@ -334,12 +334,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     int draft_pos = 0, draft_cached = 0, draft_prefilled = 0, draft_cutoff = 0;
     double draft_prefill_ms = 0.0;
     CudaPrefillProgress progress(options);
+    GenerationStats::PrefixReuse prefix_reuse;
     try {
         if (!reuse) TransitionProfiler::instance().reset();
         if (progress.enabled() && !reuse) progress.start(0);
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace,
                                                    options.cancel, options.prefix_anchor_tokens, embeds, images,
-                                                   speculative ? provider : nullptr, progress.enabled(), options.internal_continuation)
+                                                   speculative ? provider : nullptr, progress.enabled(), options.internal_continuation,
+                                                   &prefix_reuse)
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel,
                                              !provider, 0, 0, speculative ? provider : nullptr, progress.enabled());
@@ -376,6 +378,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         if (stats) {
             *stats = {};
             stats->prompt_tokens = prompt_len;
+            stats->prefix_reuse = prefix_reuse;
             stats->cancelled = true;
         }
         return tokens;
@@ -1466,6 +1469,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
 
     if (stats) {
         stats->prompt_tokens = static_cast<int>(prompt_ids.size());
+        stats->prefix_reuse = prefix_reuse;
         stats->generated_tokens = gen_count;
         stats->prefilled_tokens = prefilled;
         stats->spec_proposed = spec_proposed;

@@ -266,6 +266,12 @@ struct GenerationStats {
     double prefill_tok_per_s = 0.0;
     double decode_tok_per_s = 0.0;
     int prefilled_tokens = 0;
+    // External prompt only. A backend that didn't compare prefixes leaves common unset.
+    struct PrefixReuse {
+        int common = -1;
+        int restored = 0;
+        int gap() const { return common - restored; }
+    } prefix_reuse;
     int spec_proposed = 0;
     int spec_accepted = 0;
     bool used_cuda_graph = false;

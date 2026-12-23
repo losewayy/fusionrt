@@ -12,6 +12,7 @@
 namespace fusionrt::http {
 
 void append_draft_window(JsonObject& out, const GenerationStats& stats);
+void append_prefix_reuse(JsonObject& out, GenerationStats::PrefixReuse prefix);
 
 // Per-server, content-free accounting. The inference thread publishes only
 // counters. JSON encoding, event delivery and slow clients stay on IO threads.

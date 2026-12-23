@@ -221,6 +221,9 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
         throw std::runtime_error("Qwen4Exp in-flight request did not cancel");
     while (branch() == GenerationProgress::more) {}
     if (ids != expected) throw std::runtime_error("Qwen4Exp branch IDs differ from a cold request");
+    if (left_stats.prefix_reuse.common != static_cast<int>(left.size()) ||
+        right_stats.prefix_reuse.common != static_cast<int>(prefix.size()) || right_stats.prefix_reuse.gap() != 0)
+        throw std::runtime_error("Qwen4Exp prefix diagnostics crossed slot boundaries");
 
     auto continued = left;
     continued.push_back(21);
@@ -253,6 +256,24 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     const auto restored = cold.prefill_cached_cuda(ctx, final_prompt, true, &prefilled, nullptr, nullptr, nullptr, 0, embeds);
     if (prefilled != 1) throw std::runtime_error("Idle Qwen4Exp lost its device checkpoint without a host budget");
     expect_close(restored, {final_logits.begin(), final_logits.end()}, 1e-4, 1e-4, "Qwen4Exp checkpoint kept on device");
+
+    // Only four of the five samples are committed. Changing the last committed
+    // token leaves a shared tail that has no intermediate QSA/PLE checkpoint.
+    for (bool rewrite : {false, true}) {
+        cold.reset_kv_and_state(ctx);
+        GenerationOptions replay;
+        replay.reuse_prefix = true;
+        const std::vector<int32_t> prompt(12, 7);
+        GenerationStats stats;
+        auto next = cold.generate_cuda(ctx, prompt, 5, true, false, &stats, false, 0, -1, replay);
+        if (next.size() != 17 || stats.prefix_reuse.common != 0)
+            throw std::runtime_error("Expected a cold Qwen4Exp prompt");
+        if (rewrite) next[15] = (next[15] + 1) % vocab;
+        cold.generate_cuda(ctx, next, 1, true, false, &stats, false, 0, -1, replay);
+        if (stats.prefix_reuse.common != (rewrite ? 15 : 16) || stats.prefix_reuse.gap() != (rewrite ? 3 : 0) ||
+            stats.prefix_reuse.restored != stats.prompt_tokens - stats.prefilled_tokens)
+            throw std::runtime_error("Qwen4Exp shared tokens and restored state were conflated");
+    }
 
     // Fit the system anchor and one growing prompt, but never two full prompts.
     FusionModel limited({});

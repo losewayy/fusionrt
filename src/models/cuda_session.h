@@ -199,7 +199,7 @@ public:
     void observe_prefix_prefill(int tokens, double ms);
     ModelMemory cache_memory() const;
     int cuda_max_active_tokens() const;
-    struct Prefix { int length; bool checkpoint_pages; };
+    struct Prefix { int length; bool checkpoint_pages; int common = -1; };
     enum class PrefixOutput { cached_logits, recompute_logits, state_only };
     Prefix prepare_prefix(CudaContext&, const std::vector<int32_t>&, bool fused,
                           PrefixOutput, const Tensor& logits = {}, const Tensor* mtp_hidden = nullptr,

@@ -2925,7 +2925,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                   << " selected_common=" << best.common << " restored=" << prefix
                   << " archive=" << best.from_archive << " append=" << best.append << '\n';
     }
-    return {prefix, needs_checkpoint(slot) || mtp_hidden != nullptr};
+    return {prefix, needs_checkpoint(slot) || mtp_hidden != nullptr, longest_common};
 }
 
 CudaLoadSettings CudaSessionManager::load_settings() const {

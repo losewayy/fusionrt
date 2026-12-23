@@ -338,6 +338,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     JsonObject data{{"speculative_mode", speculation.mode()}, {"speculative_active", active},
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", disabled_reason}};
+    http::append_prefix_reuse(data, stats.prefix_reuse);
     http::append_draft_window(data, stats);
     turn.append_warmup(data);
     if (!result.aborted_reason.empty()) {
@@ -482,6 +483,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     if (!continuation) turn.prefill(static_cast<int>(prompt.size()));
     if (watchdog) watchdog->beat(turn.id(), "prefill", static_cast<int64_t>(prompt.size()));
     opts.on_prefill_progress = [&](int cached, int done, double partial) {
+        completion.cached_tokens = cached;
         if (!continuation) turn.progress(cached, done, partial);
         if (watchdog) watchdog->beat(turn.id(), "prefill", static_cast<int64_t>(done));
         maybe_keepalive();
@@ -558,6 +560,9 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
               << " cached_tokens=" << completion.cached_tokens
               << " prefill_ms=" << stats.prefill_ms;
+    if (stats.prefix_reuse.common >= 0)
+        std::clog << " prefix_common_tokens=" << stats.prefix_reuse.common
+                  << " prefix_restore_gap_tokens=" << stats.prefix_reuse.gap();
     if (stats.prefix_prepare_ms > 0.0)
         std::clog << " prefix_prepare_ms=" << stats.prefix_prepare_ms;
     if (stats.prefilled_tokens > 0 && stats.prefill_ms > 0.0) {
