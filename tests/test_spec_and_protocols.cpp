@@ -7,6 +7,8 @@
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
 #include "../src/models/cuda_weights.h"
+#include "../src/models/cuda_executor.h"
+#include "../src/models/cuda_presence_mask.h"
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/dflash2_selector.h"
 #include "../src/models/adaptive_draft.h"
@@ -2305,6 +2307,117 @@ void test_review_speculation() {
         stats.spec_proposed != 0)
         throw std::runtime_error("Speculation must fall back when two verification logits rows do not fit");
     arena.reset(mark);
+    // C1 regression: non-qwen4exp target + external draft with draft_tokens=9 and
+    // penalties must not hit topk_batch_f32's extra_seen_count > 8 limit.
+    ctx.set_prefill_batch(16);
+    if (target.prefill_batch_limit(ctx, true) < 10)
+        throw std::runtime_error("C1 regression needs prefill_batch_limit >= 10");
+    {
+        GenerationOptions c1_opts;
+        c1_opts.draft_model = &draft;
+        c1_opts.draft_tokens = 9;
+        c1_opts.sampling.temperature = 0.7f;
+        c1_opts.sampling.top_k = 16;
+        c1_opts.sampling.presence_penalty = 0.5f;
+        c1_opts.sampling.repeat_penalty = 1.1f;
+        c1_opts.sampling.repeat_last_n = 64;
+        c1_opts.sampling.prompt_tokens = valid.size();
+        c1_opts.sampling.seed = 123;
+        GenerationStats c1_stats;
+        const auto c1_out = target.generate_cuda(ctx, valid, 16, true, false, &c1_stats, false, 0, -1, c1_opts);
+        if (c1_out.size() != valid.size() + 16 || c1_stats.spec_proposed == 0)
+            throw std::runtime_error("C1 regression failed to run draft_tokens=9 speculative verification");
+    }
+    // C6 regression: sample_topk_distribution_gpu must apply intra-round extra_seen
+    // tokens to match Sampler::distribution when presence/repeat penalties are active.
+    {
+        auto c6_w = ctx.weight_arena().scoped_rewind();
+        auto c6_s = ctx.scratch_arena().scoped_rewind();
+        HybridModelConfig c6_cfg;
+        c6_cfg.vocab_size = 64;
+        c6_cfg.num_layers = 1;
+        c6_cfg.dense.hidden_size = c6_cfg.dense.head_dim = 64;
+        c6_cfg.dense.num_attention_heads = c6_cfg.dense.num_key_value_heads = 1;
+        c6_cfg.dense.intermediate_size = 64;
+        c6_cfg.dense.max_seq_len = 64;
+        CudaModelWeights c6_weights(c6_cfg);
+        CudaExecutor* c6_exec_ptr = nullptr;
+        CudaSessionManager c6_sessions(c6_weights, [&] { if (c6_exec_ptr) c6_exec_ptr->invalidate_graph(); });
+        CudaExecutor c6_exec(c6_weights, c6_sessions);
+        c6_exec_ptr = &c6_exec;
+        c6_sessions.set_num_slots(1);
+        c6_weights.init_synthetic(ctx, 41, {
+            [&] { c6_sessions.release_cuda_sessions(); },
+            [&](DType kv, CudaPlacementCommitment budget) { c6_sessions.configure_placement(kv, budget); },
+            [&](CudaArena& a, int hidden, int vocab, int context) {
+                c6_exec.allocate_workspace(a, hidden, vocab, context);
+            },
+            [&](DType kv, size_t slabs) { c6_sessions.start_sessions(kv, slabs); },
+            {}
+        });
+        const std::vector<int32_t> committed{1, 2, 3};
+        const std::vector<int32_t> intra_round{7, 11};
+        std::vector<int32_t> full_history = committed;
+        full_history.insert(full_history.end(), intra_round.begin(), intra_round.end());
+        HostTensor h_logits({1, c6_cfg.vocab_size}, DType::F32);
+        for (int i = 0; i < c6_cfg.vocab_size; ++i)
+            h_logits.data<float>()[i] = 0.05f * static_cast<float>(i);
+        // Boost intra-round tokens so omitting extra_seen changes the top-k distribution.
+        h_logits.data<float>()[7] = 5.0f;
+        h_logits.data<float>()[11] = 4.9f;
+        h_logits.data<float>()[12] = 4.5f;
+        auto d_logits = ctx.upload(h_logits, false);
+        CudaPresenceMask mask;
+        mask.init(ctx, c6_cfg.vocab_size, committed, 0);
+        SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.top_k = 8;
+        sp.presence_penalty = 1.5f;
+        sp.repeat_penalty = 1.1f;
+        sp.repeat_last_n = 16;
+        sp.seed = 99;
+        std::mt19937_64 gpu_rng(sp.seed);
+        const auto gpu_sample = c6_exec.sample_topk_distribution_gpu(
+            ctx, sp, gpu_rng, &d_logits, mask.device_ptr(), committed, 1.0f, intra_round);
+        auto cpu_dist = Sampler::distribution(h_logits.data<float>(), c6_cfg.vocab_size, full_history, sp);
+        std::sort(cpu_dist.begin(), cpu_dist.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        if (gpu_sample.distribution.size() != cpu_dist.size())
+            throw std::runtime_error("C6 regression: distribution size mismatch");
+        for (size_t i = 0; i < cpu_dist.size(); ++i) {
+            if (gpu_sample.distribution[i].second != cpu_dist[i].second ||
+                std::abs(gpu_sample.distribution[i].first - cpu_dist[i].first) > 1e-5)
+                throw std::runtime_error("C6 regression: sample_topk_distribution_gpu intra_round mismatch vs Sampler::distribution");
+        }
+        // Repeated intra-round token must not be double-penalized.
+        const std::vector<int32_t> intra_dup{7, 7};
+        std::vector<int32_t> full_dup = committed;
+        full_dup.insert(full_dup.end(), intra_dup.begin(), intra_dup.end());
+        std::mt19937_64 dup_rng(sp.seed);
+        const auto dup_sample = c6_exec.sample_topk_distribution_gpu(
+            ctx, sp, dup_rng, &d_logits, mask.device_ptr(), committed, 1.0f, intra_dup);
+        auto dup_cpu = Sampler::distribution(h_logits.data<float>(), c6_cfg.vocab_size, full_dup, sp);
+        std::sort(dup_cpu.begin(), dup_cpu.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        if (dup_sample.distribution.size() != dup_cpu.size())
+            throw std::runtime_error("C6 regression: duplicate distribution size mismatch");
+        for (size_t i = 0; i < dup_cpu.size(); ++i) {
+            if (dup_sample.distribution[i].second != dup_cpu[i].second ||
+                std::abs(dup_sample.distribution[i].first - dup_cpu[i].first) > 1e-5)
+                throw std::runtime_error("C6 regression: duplicate intra_round mismatch vs Sampler::distribution");
+        }
+        // Over-limit extra_seen with penalties must throw instead of silently truncating.
+        const std::vector<int32_t> too_many(9, 7);
+        bool rejected_extra = false;
+        try {
+            std::mt19937_64 err_rng(sp.seed);
+            (void)c6_exec.sample_topk_distribution_gpu(
+                ctx, sp, err_rng, &d_logits, mask.device_ptr(), committed, 1.0f, too_many);
+        } catch (const std::invalid_argument&) {
+            rejected_extra = true;
+        }
+        mask.release();
+        if (!rejected_extra)
+            throw std::runtime_error("C6 regression: extra_seen > 8 must throw when penalties are active");
+    }
     std::cout << "  [PASS] Unfused quantized verification, clamped draft/lookup IDs, vocabulary guard and scratch fallback\n";
 }
 #endif

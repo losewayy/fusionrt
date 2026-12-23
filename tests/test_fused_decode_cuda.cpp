@@ -448,6 +448,98 @@ void test_sam_verify_decode_math(CudaContext& ctx) {
                 "Scalar decode diverged after rejecting the verification tail");
     }
 }
+
+void test_served_batch_sampling_arena_fallback(CudaContext& ctx) {
+    auto w_rewind = ctx.weight_arena().scoped_rewind();
+    auto cfg = decode_config(DType::Q4_A);
+    cfg.num_layers = 1;
+    cfg.vocab_size = 8192;
+    cfg.dense.max_seq_len = 64;
+    FusionModel model(cfg);
+    model.set_num_slots(2);
+    model.init_synthetic(ctx, 401);
+    require(model.can_serve_cuda_decode_batch(), "Wide-vocab model must support fused serving");
+
+    constexpr int steps = 4;
+    std::array<std::vector<int32_t>, 2> prompts;
+    for (int r = 0; r < 2; ++r) {
+        prompts[r].resize(16);
+        for (size_t i = 0; i < prompts[r].size(); ++i)
+            prompts[r][i] = static_cast<int32_t>((i * (3 + r) + 17 * r) % cfg.vocab_size);
+    }
+
+    // Measure peak scratch for a greedy-only fused decode step so the tight arena
+    // lets decode_batch + enqueue_argmax succeed while topk_batch_scratch_bytes throws.
+    auto& arena = ctx.scratch_arena();
+    size_t greedy_bytes = 0;
+    {
+        std::array<GenerationStats, 2> g_stats;
+        std::vector<GenerationStep> g_turns;
+        for (int r = 0; r < 2; ++r) {
+            GenerationOptions opts;
+            g_turns.push_back(model.serve_cuda_steps(ctx, prompts[r], steps, false, g_stats[r], opts));
+        }
+        for (const auto& turn : g_turns)
+            for (size_t i = 0; !turn.ready_batch_item(); ++i)
+                require(i < static_cast<size_t>(cfg.dense.max_seq_len) && turn() == GenerationProgress::more,
+                        "Greedy probe turn did not reach decode");
+        std::array<GenerationBatchItem*, 2> g_items{g_turns[0].ready_batch_item(), g_turns[1].ready_batch_item()};
+        const size_t base = arena.used();
+        arena.track_peak(true);
+        model.serve_cuda_decode_batch(ctx, g_items);
+        greedy_bytes = arena.peak() - base;
+        arena.track_peak(false);
+        for (const auto& turn : g_turns) {
+            GenerationProgress p;
+            do { p = turn(); } while (p != GenerationProgress::done);
+        }
+    }
+
+    std::array<std::vector<int32_t>, 2> expected, outputs;
+    std::array<GenerationStats, 2> stats;
+    std::vector<GenerationStep> turns;
+    for (int r = 0; r < 2; ++r) {
+        GenerationOptions opts;
+        if (r == 1) {
+            opts.sampling.temperature = 0.7f;
+            opts.sampling.top_k = cuda_ops::kTopKMax;
+            opts.sampling.presence_penalty = 0.5f;
+            opts.sampling.prompt_tokens = prompts[r].size();
+            opts.sampling.seed = 77;
+        }
+        expected[r] = model.generate_cuda(ctx, prompts[r], steps, true, false, nullptr, false, 0, -1, opts);
+        outputs[r] = prompts[r];
+        opts.on_token = [&, r](int32_t tok) {
+            outputs[r].push_back(tok);
+            return true;
+        };
+        turns.push_back(model.serve_cuda_steps(ctx, prompts[r], steps, false, stats[r], opts));
+    }
+    for (const auto& turn : turns)
+        for (size_t i = 0; !turn.ready_batch_item(); ++i)
+            require(i < static_cast<size_t>(cfg.dense.max_seq_len) && turn() == GenerationProgress::more,
+                    "D2 test turn did not reach decode");
+
+    const size_t headroom = greedy_bytes + cuda_ops::kTopKScratchBytes / 2;
+    require(arena.capacity() - arena.used() > headroom, "Insufficient scratch arena for D2 test");
+    for (int step = 1; step < steps; ++step) {
+        std::array<GenerationBatchItem*, 2> items{turns[0].ready_batch_item(), turns[1].ready_batch_item()};
+        if (step == 1) {
+            auto tight = arena.scoped_rewind();
+            arena.alloc(arena.capacity() - arena.used() - headroom);
+            model.serve_cuda_decode_batch(ctx, items);
+        } else {
+            model.serve_cuda_decode_batch(ctx, items);
+        }
+        for (const auto& turn : turns)
+            require(turn() == (step == steps - 1 ? GenerationProgress::done : GenerationProgress::more),
+                    "D2 fallback turn did not emit exactly one token per round");
+    }
+    for (int r = 0; r < 2; ++r) {
+        require(outputs[r] == expected[r] && stats[r].fused_decode_steps > 0,
+                "D2 sampling arena exhaustion fallback must preserve exact tokens without failing turns");
+    }
+}
 }  // namespace
 
 int main() {
@@ -478,6 +570,7 @@ int main() {
         test_sam_verify_decode_math(ctx);
         for (int width = 2; width <= 8; ++width) test_served_batch(ctx, DType::Q4_A, width);
         test_served_batch(ctx, DType::Q4_A, 4, true);
+        test_served_batch_sampling_arena_fallback(ctx);
         test_prompt_retries(ctx);
         std::cout << "[PASS] Fused CUDA decode through serving (M=2..8), exact component logits, "
                      "SAM rollback, paged append/CoW and prefill/attention parity\n";

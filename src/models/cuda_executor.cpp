@@ -1850,7 +1850,8 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
 CudaExecutor::TopKDistributionSample CudaExecutor::sample_topk_distribution_gpu(
     CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
     const Tensor* row, const uint8_t* presence_mask,
-    std::span<const int32_t> repeat_history, float draft_temp_scale) {
+    std::span<const int32_t> repeat_history, float draft_temp_scale,
+    std::span<const int32_t> extra_seen) {
     const int vocab_size = weights_.config().vocab_size;
     const int k = params.temperature <= 0.0f ? 1 : std::min(vocab_size, params.top_k);
     auto& arena = ctx.scratch_arena();
@@ -1860,6 +1861,18 @@ CudaExecutor::TopKDistributionSample CudaExecutor::sample_topk_distribution_gpu(
     auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
     auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
     void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+    int32_t* dev_extra = nullptr;
+    int n_extra = 0;
+    if (!extra_seen.empty() && (params.presence_penalty != 0.0f || params.repeat_penalty > 1.0f)) {
+        if (extra_seen.size() > 8) {
+            throw std::invalid_argument("sample_topk_distribution_gpu extra_seen exceeds 8");
+        }
+        n_extra = static_cast<int>(extra_seen.size());
+        dev_extra = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(n_extra) * sizeof(int32_t)));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_extra, extra_seen.data(),
+                                            static_cast<size_t>(n_extra) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+    }
     int32_t* dev_repeat = nullptr;
     int repeat_hist_len = 0;
     const int repeat_win = params.repeat_penalty > 1.0f ? std::min(params.repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
@@ -1877,7 +1890,7 @@ CudaExecutor::TopKDistributionSample CudaExecutor::sample_topk_distribution_gpu(
                                             cudaMemcpyHostToDevice, ctx.stream()));
     }
     cuda_ops::topk_batch_f32((row ? *row : work_.logits).ptr<float>(), 1, vocab_size, k, out_values, out_indices,
-                             ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr, -1, nullptr,
+                             ctx.stream(), scratch, presence_mask, params.presence_penalty, dev_extra, n_extra, nullptr,
                              dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
     std::array<float, cuda_ops::kTopKMax> scores{};
     std::array<int32_t, cuda_ops::kTopKMax> ids{};

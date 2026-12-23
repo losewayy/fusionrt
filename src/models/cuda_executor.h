@@ -89,7 +89,7 @@ public:
     TopKDistributionSample sample_topk_distribution_gpu(
         CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
         const uint8_t* presence_mask = nullptr, std::span<const int32_t> repeat_history = {},
-        float draft_temp_scale = 1.0f);
+        float draft_temp_scale = 1.0f, std::span<const int32_t> extra_seen = {});
     bool try_sample_json_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&,
                                   const JsonConstraint&, const JsonGrammarState&, int remaining_tokens,
                                   int32_t& out_token, const Tensor* row = nullptr,

@@ -173,7 +173,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     // Reserve recurrent rollback records for the draft's actual verification
     // width, not the target's potentially much larger prefill tile.
     const int verify_width = provider ? options.draft_tokens + 1 :
-        (native_mtp ? MtpDepthController::max_depth + 1 : cfg_.dense.max_seq_len);
+        (native_mtp ? MtpDepthController::max_depth + 1 :
+         (draft ? draft_cap + 1 : cfg_.dense.max_seq_len));
     // Keep speculative target rows out of the live QSA tail and PLE history.
     const bool external_replay = draft && draft_eligible && cfg_.qwen4exp.enabled();
     const int batch_limit = external_replay
@@ -273,9 +274,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const bool repeat_gpu_ok = options.sampling.repeat_penalty == 1.0f ||
         (options.sampling.repeat_penalty > 1.0f &&
          options.sampling.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow);
-    const bool gpu_topk = !greedy && !json && repeat_gpu_ok &&
+    const bool verify_penalty_gpu_ok = !speculative || batch_limit <= 9 ||
+        (options.sampling.presence_penalty == 0.0f && options.sampling.repeat_penalty == 1.0f);
+    const bool gpu_topk = !greedy && !json && repeat_gpu_ok && verify_penalty_gpu_ok &&
         (!stochastic || (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
-    const bool json_gpu_topk = (json != nullptr) &&
+    const bool json_gpu_topk = (json != nullptr) && verify_penalty_gpu_ok &&
         options.sampling.repeat_penalty == 1.0f &&
         (options.sampling.temperature <= 0.0f ||
          (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
@@ -706,15 +709,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         {input.data() + 1, static_cast<size_t>(limit)});
                 } else {
                     draft_history = tokens;
-                    const bool draft_gpu_topk = stochastic && !json && repeat_gpu_ok &&
+                    const bool draft_gpu_topk = stochastic && !json && repeat_gpu_ok && verify_penalty_gpu_ok &&
                         options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax;
                     for (int i = 0; i < limit && !cancelled(); ++i) {
                         draft->executor_->decode(ctx, *draft_request, draft_pos++, draft_graph, false, true, &input.back());
                         int32_t proposal = -1;
                         if (draft_gpu_topk) {
+                            const auto intra_round = std::span<const int32_t>(input).subspan(1);
                             auto sample = draft->executor_->sample_topk_distribution_gpu(
                                 ctx, options.sampling, draft_rng, nullptr, presence_mask.device_ptr(),
-                                draft_history, cur_draft_temp_scale);
+                                tokens, cur_draft_temp_scale, intra_round);
                             draft_moe_step->finish(false);
                             proposal = sample.token;
                             draft_probs.push_back(std::move(sample.distribution));
