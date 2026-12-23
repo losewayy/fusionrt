@@ -43,6 +43,8 @@ struct ServeTurn : GenerationBatchItem {
     std::optional<std::vector<CudaPrefixImage>> images;
     int pos = 0;
     bool prefilling = true;
+    bool waiting_for_kv = false;
+    bool rebuilding = false;
     bool done = false;
     bool allow_fusion = true;
     bool in_thought = false;
@@ -56,7 +58,7 @@ struct ServeTurn : GenerationBatchItem {
     bool cancelled() const { return options.cancel && options.cancel->load(std::memory_order_relaxed); }
     bool reuse() const { return options.reuse_prefix; }
     bool ready() const {
-        return allow_fusion && slot && !prefilling && !done && options.inputs_embeds.empty() &&
+        return allow_fusion && slot && !prefilling && !waiting_for_kv && !done && options.inputs_embeds.empty() &&
                !fused_token && !fused_error && !cancelled();
     }
     bool json_active() const { return options.json_constraint != nullptr && !in_thought; }
@@ -106,7 +108,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 const CudaDeviceGuard device(ctx.driver_context(), std::nothrow);
                 (void)cudaStreamSynchronize(ctx.stream());
                 bool keep = false;
-                if (turn->reuse()) {
+                if (turn->reuse() && !turn->rebuilding && !sessions_->lease_evicted(*turn->slot)) {
                     const int limit = turn->prefilling ? turn->pos : turn->stats.prompt_tokens;
                     if (limit > 0) {
                         try {
@@ -148,7 +150,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     // workspace logits may belong to an unrelated request.
                     if (!fused_step) executor_->save_decode_checkpoint(ctx, turn.pos, &executor_->logits());
                     sessions_->retain_tokens(std::span(turn.tokens).first(turn.pos), true, *turn.images);
-                } else if (cancelled && turn.reuse()) {
+                } else if (cancelled && turn.reuse() && !turn.rebuilding && !sessions_->lease_evicted(*turn.slot)) {
                     const int limit = turn.prefilling ? turn.pos : stats.prompt_tokens;
                     if (limit > 0) {
                         sessions_->select_slot(*turn.slot);
@@ -190,8 +192,12 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 executor_->validate_input_embeddings(opts.inputs_embeds, turn.tokens.size());
                 turn.images = turn.reuse() ? executor_->prefix_images(ctx, opts.inputs_embeds) : std::vector<CudaPrefixImage>{};
             }
-            turn.slot = sessions_->try_lease(stats.prompt_tokens + turn.max_new_tokens,
-                turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images);
+            // The prompt produces the first sample. The final emitted token is
+            // never forwarded, so the last possible KV write is one row earlier.
+            const int end = stats.prompt_tokens + std::max(0, turn.max_new_tokens - 1);
+            turn.slot = sessions_->try_lease(stats.prompt_tokens,
+                turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images,
+                end, !opts.inputs_embeds.empty());
             if (!turn.slot) return Progress::waiting;
             // JSON can switch to GPU Top-K after a CPU-sampled thought.
             // Track presence from the first token, before the grammar activates.
@@ -283,9 +289,35 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             ++stats.fused_decode_steps;
             return emit(*next);
         }
+        using Lease = CudaSessionManager::LeaseResult;
+        const auto lease = sessions_->renew_lease(*turn.slot, turn.pos + 1, true);
+        if (lease == Lease::waiting) {
+            if (!turn.waiting_for_kv) ctx.synchronize();
+            turn.waiting_for_kv = true;
+            return Progress::waiting;
+        }
         if (!turn.decode) turn.decode = executor_->begin_decode(true, nullptr, false, image_rope_offset(opts.inputs_embeds),
                                                                 stats.prompt_tokens + std::max(0, turn.max_new_tokens - 1),
                                                                 opts.inputs_embeds.empty() && !opts.layer_trace && !opts.op_trace);
+        if (lease == Lease::replay) {
+            // Last resort for ordinary KV without backing space. Rebuild only
+            // model state. Grammar, RNG, penalties and callbacks already saw
+            // every emitted token; never resample or emit one a second time.
+            turn.rebuilding = true;
+            sessions_->reset_kv_and_state(ctx, turn.pos);
+            try {
+                executor_->execute_prefill_chunks(ctx, turn.tokens.data(), stats.prompt_tokens, 0,
+                    true, nullptr, nullptr, false, false, {}, opts.cancel);
+                for (int pos = stats.prompt_tokens; pos < turn.pos; ++pos) {
+                    if (turn.cancelled()) return finish(true);
+                    executor_->decode(ctx, *turn.decode, pos, false, false, true, &turn.tokens[pos]);
+                }
+                turn.rebuilding = false;
+            } catch (const CudaPrefillCancelled&) {
+                return finish(true);
+            }
+        }
+        turn.waiting_for_kv = false;
         // Restore token and position for each scalar step; do not replay a graph
         // across different KV/recurrent bindings.
         stats.used_cuda_graph = executor_->decode(ctx, *turn.decode, turn.pos, turn.graph && sessions_->num_leases() == 1,
@@ -336,6 +368,11 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
         const auto runtime = ctx.lock_runtime();
         const auto device = ctx.activate();
         if (!executor_->can_decode_batch() || ctx.moe_route_trace) return;
+        // No batch row may mutate KV until all rows have space. On pressure,
+        // let the scalar scheduler yield the blocked turns in normal order.
+        for (const auto* turn : batch)
+            if (sessions_->renew_lease(*turn->slot, turn->pos + 1, false) != CudaSessionManager::LeaseResult::ready)
+                return;
         auto rewind = ctx.scratch_arena().scoped_rewind();
         const auto start = Clock::now();
         Tensor logits;

@@ -38,14 +38,15 @@ void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
 void CudaSessionManager::clear_archived_slot() {
     for (auto& archived : archived_slots_) cuda_kv_pool_.truncate(archived.pages, 0);
     archived_slots_.clear();
-    pending_archive_cow_ = false;
+    for (auto& slot : cuda_slots_) if (slot) slot->pending_archive_cow = false;
 }
 
-bool CudaSessionManager::evict_archive() {
+bool CudaSessionManager::evict_archive(size_t max_tokens) {
     if (archived_slots_.empty()) return false;
     const auto victim = std::ranges::min_element(archived_slots_, {}, [](const ArchivedSlot& a) {
         return std::pair(a.cached_tokens.size(), a.last_used);
     });
+    if (victim->cached_tokens.size() > max_tokens) return false;
     cuda_kv_pool_.truncate(victim->pages, 0);
     archived_slots_.erase(victim);
     refresh_nvme_footprint();
@@ -788,7 +789,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
     auto evict_one = [&] {
         // Ordinary eviction never orphans a live or archived KV history.
         for (const auto& slot : cuda_slots_) {
-            if (slot && (slot.get() == saving_slot || !slot->leased_pages) && evict_older(slot->checkpoints)) return true;
+            if (slot && (slot.get() == saving_slot || !slot->lease_end_pages) && evict_older(slot->checkpoints)) return true;
         }
         return demote_archive_snapshot() || evict_archive();
     };
@@ -986,13 +987,55 @@ void CudaSessionManager::select_slot(size_t index) {
     }
 }
 
+// With recurrent state, slot-local indices or image embeddings, never discard a paused table.
+// In lease order, each turn must fit at its end alongside the later turns'
+// current pages. Finished predecessors release their storage before the next
+// takes over. Do not promise disk space shared with auxiliary snapshots.
+size_t CudaSessionManager::lease_backing_pages(uint64_t order, size_t pages, bool may_spill) const {
+    // Replace the renewing lease's old charge. A parked text-only table can
+    // be replayed, but an active one still needs its own device pages.
+    size_t peak = pages;
+    for (const auto& slot : cuda_slots_) {
+        if (!slot || slot->last_used == order) continue;
+        peak += slot->leased_pages + (slot->lease_replayable ? 0 : slot->parked_pages);
+    }
+    for (const auto& older : cuda_slots_) {
+        if (!older || !older->lease_end_pages) continue;
+        size_t needed = older->lease_end_pages;
+        if (may_spill && order > older->last_used) needed += pages;
+        for (const auto& younger : cuda_slots_) {
+            if (!younger || younger->last_used <= older->last_used || younger->last_used == order ||
+                younger->lease_replayable) continue;
+            const auto charge = younger->leased_pages + younger->parked_pages;
+            // Leases already at their bound never need to yield.
+            if (charge < younger->lease_end_pages) needed += charge;
+        }
+        peak = std::max(peak, needed);
+    }
+    return peak;
+}
+
+bool CudaSessionManager::reserve_lease_backing(uint64_t order, size_t pages, bool may_spill, size_t page_bytes) {
+    if (!page_bytes || !cuda_kv_pool_.vram_budget_bytes()) return true;
+    return lease_backing_pages(order, pages, may_spill) <=
+        fit_offload::add(cuda_kv_pool_.vram_budget_bytes() / page_bytes, cuda_kv_pool_.host_budget_bytes() / page_bytes);
+}
+
 std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const int32_t> reusable_prompt,
-                                                     std::span<const CudaPrefixImage> images) {
-    const size_t pages = 1 + (tokens - 1) / kKvPageTokens;
+                                                     std::span<const CudaPrefixImage> images, int end_tokens,
+                                                     bool has_embeddings) {
+    size_t pages = 1 + (tokens - 1) / kKvPageTokens;
+    const size_t end_pages = 1 + (std::max(tokens, end_tokens) - 1) / kKvPageTokens;
     const auto budget = cuda_kv_pool_.vram_budget_bytes();
     const auto bytes = cuda_kv_page_bytes();
-    // Charge whole independent sequences, even if prefix pages happen to be shared.
-    // Host spill can store idle prefixes; an active attention page table needs device pages.
+    // Once a page boundary caused pressure, drain that cohort before admitting
+    // later arrivals. In particular a waiting queue head cannot take the pages
+    // just lent by an older, still unfinished request.
+    for (const auto& slot : cuda_slots_)
+        if (slot && slot->lease_state != LeaseState::normal) return std::nullopt;
+    // Charge independent page tables even when they happen to share prefixes.
+    // A short bounded task that cannot be parked may still run if we can
+    // guarantee its entire remaining lifetime. It will never need to grow.
     if (budget && bytes && pages + leased_pages_ > budget / bytes) return std::nullopt;
     const auto end = cuda_slots_.size();
     size_t target = end, append = end;
@@ -1020,17 +1063,73 @@ std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const 
     }
     if (append != end) target = append;
     if (target == end) return std::nullopt;
+    if (!cuda_slots_[target]) cuda_slots_[target] = make_cuda_session();
+    auto& slot = *cuda_slots_[target];
+    const bool replayable = !has_embeddings && images.empty() && !slot_local_keys_ && !needs_checkpoint(slot);
+    if (!replayable && pages < end_pages && !reserve_lease_backing(slot_clock_ + 1, pages, true, bytes)) {
+        pages = end_pages;
+        if (budget && bytes && pages + leased_pages_ > budget / bytes) return std::nullopt;
+    }
     select_slot(target);
-    auto& slot = active();
+    slot.lease_replayable = replayable;
     slot.leased_pages = pages;
+    slot.lease_end_pages = end_pages;
     slot.last_used = ++slot_clock_;
     leased_pages_ += pages;
     ++num_leases_;
     return target;
 }
 
+CudaSessionManager::LeaseResult CudaSessionManager::renew_lease(size_t index, int tokens, bool may_park) {
+    auto& slot = *cuda_slots_[index];
+    const size_t pages = 1 + (tokens - 1) / kKvPageTokens;
+    if (pages <= slot.leased_pages) return LeaseResult::ready;
+    const bool replay = slot.lease_state == LeaseState::evicted;
+    const bool parked = replay || slot.lease_state == LeaseState::parked;
+    if (parked) {
+        if (leased_pages_ != 0 || !may_park) return LeaseResult::waiting;
+        for (const auto& other : cuda_slots_)
+            if (other && other->lease_state != LeaseState::normal && other->last_used < slot.last_used)
+                return LeaseResult::waiting;
+    }
+    const auto budget = cuda_kv_pool_.vram_budget_bytes();
+    const auto bytes = cuda_kv_page_bytes();
+    const auto required = leased_pages_ - slot.leased_pages + pages;
+    if ((budget && bytes && required > budget / bytes) ||
+        !reserve_lease_backing(slot.last_used, pages, !slot.lease_replayable && pages < slot.lease_end_pages, bytes)) {
+        if (budget && bytes && pages > budget / bytes) validate_cuda_kv_capacity(tokens);
+        // Batch preflight cannot park a row. Its normal scalar step owns the
+        // transition and can safely yield without consuming a sample.
+        if (may_park) {
+            const bool older = std::ranges::any_of(cuda_slots_, [&](const auto& other) {
+                return other && other->lease_end_pages && other->last_used < slot.last_used;
+            });
+            if (older) {
+                slot.parked_pages = std::exchange(slot.leased_pages, 0);
+                leased_pages_ -= slot.parked_pages;
+                slot.lease_state = LeaseState::parked;
+            } else {
+                // Younger turns can still finish their current page, or park
+                // on the next boundary. The head never lends its own pages.
+                slot.lease_state = LeaseState::draining;
+            }
+        }
+        return LeaseResult::waiting;
+    }
+    // The last unparked request always fits alone (validated at admission).
+    // Resume parked requests once, in lease order; charge only the next page.
+    if (parked) slot.lease_state = LeaseState::draining;
+    slot.parked_pages = 0;
+    leased_pages_ = required;
+    slot.leased_pages = pages;
+    return replay ? LeaseResult::replay : LeaseResult::ready;
+}
+
 void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
     auto& slot = *cuda_slots_[index];
+    slot.lease_state = LeaseState::normal;
+    slot.lease_replayable = false;
+    slot.lease_end_pages = slot.parked_pages = 0;
     leased_pages_ -= std::exchange(slot.leased_pages, 0);
     --num_leases_;
     slot.last_used = ++slot_clock_;
@@ -1367,8 +1466,8 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             elastic_pools.push_back(pool);
         }
         if (!elastic_pools.empty()) {
-            // For elastic VMM pools, do not charge the worst-case admission lease
-            // (leased_pages_ covers max_seq for concurrent admission control). Use
+            // For elastic VMM pools, do not charge conservative leases for
+            // requests with non-replayable state. Use
             // the live/lookahead KV footprint so unused context stays invested in
             // GPU-resident experts while CudaKvPool::ensure reclaims on demand.
             size_t elastic_pages = lookahead_pages;
@@ -1510,56 +1609,45 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
     const auto reclaim = kv_reclaimer(ctx, need_pools);
     ensure_qsa_backing(slot, need_pools, reclaim);
     const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
-    if (cuda_slots_.size() == 1) {
-        for (;;) {
-            std::vector<ArchivedSlot*> paused_archives;
-            for (auto& archived : archived_slots_) paused_archives.push_back(&archived);
-            std::ranges::sort(paused_archives, {}, [](const auto* archived) { return archived->last_used; });
-            std::vector<CudaKvPool::Table*> victims;
-            for (auto* archived : paused_archives) victims.push_back(&archived->pages);
-            try {
-                cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, victims, reclaim);
-                // Check for an orphan once after a partial-page fork starts writing.
-                if (first_write < tokens && std::exchange(pending_archive_cow_, false))
-                    spill_orphaned_archive_pages(ctx);
-                return;
-            } catch (const KvVramExhausted&) {
-                if (!evict_archive()) throw;
-            }
-        }
-    }
-    if (!evict_idle && cuda_kv_pool_.host_budget_bytes() == 0) {
-        cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, {}, reclaim);
-        return;
-    }
-    if (cuda_kv_pool_.host_budget_bytes() == 0) {
+    const bool spill = cuda_kv_pool_.host_budget_bytes() || cuda_kv_pool_.nvme_budget_bytes();
+    if (archived_slots_.empty() && (cuda_slots_.size() == 1 || !spill)) {
         try {
             cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, {}, reclaim);
             return;
         } catch (const KvVramExhausted&) {
-            // A paused prefix can be evicted and prefilled again when the active request needs its pages.
+            if (!evict_idle || cuda_slots_.size() == 1) throw;
         }
     }
+    // An archive and a paused slot can share the same physical page. Pass
+    // both owners to the pool so that one spill can release the device page.
     std::vector<CudaSession*> paused;
     for (const auto& candidate : cuda_slots_) {
         if (candidate && candidate.get() != &slot && !candidate->leased_pages) paused.push_back(candidate.get());
     }
-    std::sort(paused.begin(), paused.end(), [](const CudaSession* a, const CudaSession* b) {
-        return std::pair(a->cached_tokens.size(), a->last_used) <
-               std::pair(b->cached_tokens.size(), b->last_used);
+    std::ranges::sort(paused, {}, [](const CudaSession* s) {
+        return std::tuple(s->parked_pages != 0, s->parked_pages && !s->lease_replayable,
+                          s->cached_tokens.size(), s->last_used);
     });
     std::vector<CudaKvPool::Table*> victims;
-    victims.reserve(paused.size());
-    for (auto* candidate : paused) victims.push_back(&candidate->pages);
-    for (size_t evicted = 0;; ++evicted) {
+    size_t evicted = 0;
+    for (;;) {
+        victims.clear();
+        if (spill) {
+            for (auto& archived : archived_slots_) victims.push_back(&archived.pages);
+            for (size_t i = evicted; i < paused.size(); ++i) victims.push_back(&paused[i]->pages);
+        }
         try {
-            cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens,
-                cuda_kv_pool_.host_budget_bytes() ? std::span(victims).subspan(evicted) :
-                                                  std::span<CudaKvPool::Table*>{}, reclaim);
-            break;
+            cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, victims, reclaim);
+            if (first_write < tokens && std::exchange(slot.pending_archive_cow, false))
+                spill_orphaned_archive_pages(ctx);
+            return;
         } catch (const KvVramExhausted&) {
-            if (!evict_idle || evicted >= paused.size()) throw;
-            auto& victim = *paused[evicted];
+            const auto* idle = evict_idle && evicted < paused.size() ? paused[evicted] : nullptr;
+            if (evict_archive(idle && !idle->parked_pages ? idle->cached_tokens.size() :
+                                                            std::numeric_limits<size_t>::max())) continue;
+            if (!idle || (idle->parked_pages && !idle->lease_replayable)) throw;
+            auto& victim = *paused[evicted++];
+            if (victim.lease_state == LeaseState::parked) victim.lease_state = LeaseState::evicted;
             cuda_kv_pool_.truncate(victim.pages, 0);
             trim_qsa_backing(victim, 0, &ctx);
             victim.cached_tokens.clear();
@@ -2119,7 +2207,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         }
     }
     spill_orphaned_archive_pages(ctx);
-    pending_archive_cow_ = prefix % kKvPageTokens != 0 && !archived_slots_.empty();
+    slot.pending_archive_cow = prefix % kKvPageTokens != 0 && !archived_slots_.empty();
     // The old history is now either archived or discarded. Reserve only what
     // the incoming prompt can reuse, including the last incomplete block.
     if (trim_qsa_backing(slot, length, &ctx) && has_elastic_vmm_pools())

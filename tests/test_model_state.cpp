@@ -1334,6 +1334,152 @@ void test_cuda_session_slots() {
         ctx.weight_arena().reset(mark);
     }
 
+    // Two independent full-context limits must not serialize short turns. Both
+    // streams then hit a page boundary together, with and without host backing.
+    for (bool recurrent : {false, true}) {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        using P = GenerationProgress;
+        FusionModel model(recurrent ? hybrid : cfg);
+        model.set_num_slots(3);
+        model.init_synthetic(ctx, 179);
+        const auto& d = model.config().dense;
+        const auto page = model.dense_layers().size() *
+            kv_row_nbytes(DType::Q8_0, kKvPageTokens * d.num_key_value_heads * d.head_dim);
+        model.set_kv_vram_budget_bytes(2 * page);
+        model.set_kv_host_budget_bytes(recurrent ? page : 0);
+        if (model.cuda_max_active_tokens() != 2 * kKvPageTokens)
+            throw std::runtime_error("Invalid two-page KV lease fixture");
+        const std::vector<int32_t> a(kKvPageTokens - 1, 7), b(kKvPageTokens - 1, 19);
+        const int limit = model.cuda_max_active_tokens() - static_cast<int>(a.size());
+        GenerationStats sa, sb, sc;
+        std::vector<int32_t> out_a, out_b;
+        int prefilled_a = 0, prefilled_b = 0;
+        std::atomic_bool cancel_b{false};
+        auto make = [&](const auto& prompt, GenerationStats& stats, auto& out, int& calls) {
+            GenerationOptions opts;
+            opts.reuse_prefix = true;
+            opts.cancel = &stats == &sb ? &cancel_b : nullptr;
+            opts.sampling.temperature = 0.7f;
+            opts.sampling.top_k = 20;
+            opts.sampling.seed = 31;
+            opts.sampling.presence_penalty = 0.5f;
+            opts.sampling.prompt_tokens = prompt.size();
+            opts.on_prefill = [&](int, int) { ++calls; return true; };
+            opts.on_token = [&](int32_t token) { out.push_back(token); return out.size() < 5; };
+            return model.serve_cuda_steps(ctx, prompt, limit, false, stats, std::move(opts));
+        };
+        const auto run = [](const GenerationStep& step) {
+            auto progress = step();
+            while (progress == P::more) progress = step();
+            if (progress != P::done) throw std::runtime_error("Idle lease made no decode progress");
+        };
+        const auto start = [](const GenerationStep& step, const GenerationStats& stats) {
+            auto progress = step();
+            while (progress == P::more && !stats.generated_tokens) progress = step();
+            return progress;
+        };
+        if (!recurrent) {
+            // An embedding range cannot be reconstructed from the placeholder
+            // IDs, including when history reuse (and its image keys) is off.
+            HostTensor rows({1, d.hidden_size}, DType::F32);
+            std::fill_n(rows.data<float>(), d.hidden_size, 0.25f);
+            const std::array image{InputEmbedding{.start = 1, .rows = ctx.upload(rows, true)}};
+            for (bool reuse : {false, true}) {
+                GenerationOptions opts;
+                opts.inputs_embeds = image;
+                opts.reuse_prefix = reuse;
+                opts.on_token = [](int32_t) { return false; };
+                auto text = make(a, sa, out_a, prefilled_a);
+                auto picture = model.serve_cuda_steps(ctx, b, limit, false, sb, opts);
+                if (start(text, sa) != P::more || picture() != P::waiting)
+                    throw std::runtime_error("An image lease was accepted without backing for its embeddings");
+                run(text);
+                run(picture);
+                out_a.clear();
+            }
+        } else {
+            // Without backing, keep a second unbounded recurrent turn queued,
+            // but permit a short turn that is guaranteed to fit to completion.
+            model.set_kv_host_budget_bytes(0);
+            out_a.clear();
+            out_b.clear();
+            auto long_turn = make(a, sa, out_a, prefilled_a);
+            auto waiting = make(b, sb, out_b, prefilled_b);
+            auto short_turn = model.serve_cuda_steps(ctx, {21}, 1, false, sc, {});
+            if (start(long_turn, sa) != P::more || waiting() != P::waiting || short_turn() != P::done)
+                throw std::runtime_error("Unbacked recurrent admission did not honor the completion bound");
+            run(long_turn);
+            run(waiting);
+            out_a.clear();
+            out_b.clear();
+            model.set_kv_host_budget_bytes(page);
+        }
+        run(make(a, sa, out_a, prefilled_a));
+        run(make(b, sb, out_b, prefilled_b));
+        const auto expected_a = std::exchange(out_a, {});
+        const auto expected_b = std::exchange(out_b, {});
+        prefilled_a = prefilled_b = 0;
+        auto left = make(a, sa, out_a, prefilled_a);
+        auto right = make(b, sb, out_b, prefilled_b);
+        auto queued = model.serve_cuda_steps(ctx, {24}, 1, false, sc, {});
+        if (start(left, sa) != P::more || start(right, sb) != P::more || out_a.size() != 1 || out_b.size() != 1)
+            throw std::runtime_error("Full-context output limits serialized two short prompts");
+        const auto batch = [&] {
+            std::array rows{left.ready_batch_item(), right.ready_batch_item()};
+            if (!recurrent) model.serve_cuda_decode_batch(ctx, rows);
+        };
+        batch();
+        if (left() != P::more || right() != P::more || (!recurrent && sa.fused_decode_steps != 1))
+            throw std::runtime_error("Two last-page rows did not advance together");
+        batch();
+        if (left() != P::waiting || right() != P::waiting || queued() != P::waiting ||
+            out_a.size() != 2 || out_b.size() != 2 || right.ready_batch_item())
+            throw std::runtime_error("Page pressure sampled a blocked row or let a new request jump the queue");
+        if (left() != P::more || model.cuda_cache_memory().kv_pages > 2 ||
+            (recurrent && model.cuda_cache_memory().host_kv_pages != 1))
+            throw std::runtime_error("Head could not borrow the paused turn's KV page");
+        run(left);
+        if (queued() != P::waiting) throw std::runtime_error("Waiting head overtook an already parked turn");
+        run(right);
+        if (out_a != expected_a || out_b != expected_b || prefilled_a != 1 || prefilled_b != 1 ||
+            queued() != P::done || model.cuda_cache_memory().kv_pages > 2)
+            throw std::runtime_error("KV lease recovery changed samples, callbacks or queue progress");
+        out_a.clear();
+        out_b.clear();
+        auto first = make(a, sa, out_a, prefilled_a);
+        auto cancelled_turn = make(b, sb, out_b, prefilled_b);
+        if (start(first, sa) != P::more || start(cancelled_turn, sb) != P::more ||
+            first() != P::more || cancelled_turn() != P::more ||
+            first() != P::waiting || cancelled_turn() != P::waiting)
+            throw std::runtime_error("Cancellation fixture did not reach pressure");
+        cancel_b = true;
+        if (cancelled_turn() != P::done || !sb.cancelled) throw std::runtime_error("Parked cancellation lost");
+        run(first);
+        // A client callback can also fail while the other row is parked.
+        // Destroying the failed step must release its claim before resumption.
+        cancel_b = false;
+        out_b.clear();
+        auto survivor = make(b, sb, out_b, prefilled_b);
+        struct ClientError {};
+        int emitted = 0;
+        GenerationOptions broken;
+        broken.on_token = [&](int32_t) {
+            if (++emitted == 3) throw ClientError{};
+            return true;
+        };
+        try {
+            auto throwing = model.serve_cuda_steps(ctx, a, limit, false, sa, broken);
+            if (start(throwing, sa) != P::more || start(survivor, sb) != P::more || throwing() != P::more ||
+                survivor() != P::more || throwing() != P::waiting || survivor() != P::waiting)
+                throw std::runtime_error("Callback failure fixture did not reach pressure");
+            (void)throwing();
+            throw std::runtime_error("Client callback failure was swallowed");
+        } catch (const ClientError&) {}
+        run(survivor);
+        if (out_b != expected_b) throw std::runtime_error("Other request failed after callback exception");
+        model.set_num_slots(1);  // No outstanding lease after cancellation or error.
+    }
+
     // Secondary cache slot + Host KV spill protects the main conversation from short divergent requests.
     {
         auto long_hybrid = hybrid;

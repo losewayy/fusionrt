@@ -89,6 +89,9 @@ public:
     void release_cuda_sessions();
     void sleep_idle(CudaContext&, std::span<CudaSparseMoELayer>);
     void set_kv_vram_budget_bytes(size_t bytes) {
+        const auto old = cuda_kv_pool_.vram_budget_bytes();
+        if (num_leases_ && bytes && (!old || bytes < old))
+            throw std::logic_error("Cannot shrink KV VRAM backing while serving requests");
         cuda_kv_pool_.set_kv_vram_budget_bytes(bytes);
         requested_kv_budget_ = bytes;
     }
@@ -97,7 +100,11 @@ public:
     void identify_kv_model();
     void identify_kv_synthetic(uint64_t seed);
     void flush_kv_disk_cache(CudaContext&);
-    void set_kv_host_budget_bytes(size_t bytes) { cuda_kv_pool_.set_kv_host_budget_bytes(bytes); }
+    void set_kv_host_budget_bytes(size_t bytes) {
+        if (num_leases_ && bytes < cuda_kv_pool_.host_budget_bytes())
+            throw std::logic_error("Cannot shrink KV host backing while serving requests");
+        cuda_kv_pool_.set_kv_host_budget_bytes(bytes);
+    }
     void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
     void set_gdn_state_dtype(DType dtype) {
         if (dtype != DType::F32 && dtype != DType::BF16)
@@ -136,9 +143,14 @@ public:
     void truncate(int tokens);
     int mtp_kv_valid_len() const { return active().mtp_kv_valid_len; }
     void set_mtp_kv_valid_len(int tokens) { active().mtp_kv_valid_len = tokens; }
-    // A leased slot cannot be a prefix destination or a spill/eviction victim for another request.
+    // A parked turn keeps its slot identity while temporarily lending its pages.
+    // Only ordinary paged KV can be rebuilt from the text transcript alone.
+    enum class LeaseResult { ready, waiting, replay };
+    LeaseResult renew_lease(size_t index, int tokens, bool may_park);
     std::optional<size_t> try_lease(int tokens, std::span<const int32_t> reusable_prompt,
-                                    std::span<const CudaPrefixImage> images = {});
+                                    std::span<const CudaPrefixImage> images = {}, int end_tokens = 0,
+                                    bool has_embeddings = false);
+    bool lease_evicted(size_t index) const { return cuda_slots_[index]->lease_state == LeaseState::evicted; }
     void select_slot(size_t index);
     void release_lease(size_t index, bool keep_prefix);
     size_t num_leases() const { return num_leases_; }
@@ -212,6 +224,9 @@ private:
             return std::pair{kind != CheckpointKind::intermediate, tokens};
         }
     };
+    size_t lease_backing_pages(uint64_t order = 0, size_t pages = 0, bool may_spill = false) const;
+    bool reserve_lease_backing(uint64_t order, size_t pages, bool may_spill, size_t page_bytes);
+    enum class LeaseState { normal, parked, evicted, draining };
     struct CudaSession {
         CudaArena storage;
         std::vector<CudaKvView> kv;
@@ -231,6 +246,10 @@ private:
         uint64_t last_used = 0;
         size_t leased_pages = 0;  // Nonzero even on architectures without paged KV.
         detail::DecodeMemoryWindow decode_window;
+        size_t parked_pages = 0, lease_end_pages = 0;
+        LeaseState lease_state = LeaseState::normal;
+        bool lease_replayable = false;
+        bool pending_archive_cow = false;
     };
     struct ArchivedSlot {
         CudaKvPool::Table pages;
@@ -273,7 +292,7 @@ private:
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
     uint8_t* allocate_host_checkpoint(GdnSnapshot&, CudaSession* saving_slot, int prompt_tokens = 0);
     void clear_archived_slot();
-    bool evict_archive();
+    bool evict_archive(size_t max_tokens = std::numeric_limits<size_t>::max());
     void spill_orphaned_archive_pages(CudaContext&);
     bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool,
                                                std::vector<GdnCheckpoint>&);
@@ -288,7 +307,6 @@ private:
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};
     std::vector<ArchivedSlot> archived_slots_;
-    bool pending_archive_cow_ = false;
     DType cuda_kv_dtype_ = DType::F32;
     RuntimeElasticityController elasticity_;
     size_t active_slot_ = 0;
