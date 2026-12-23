@@ -123,18 +123,67 @@ CudaKvView make_cuda_kv_view(CudaArena& arena, DType dtype, int max_tokens, int 
 
 static int kv_pages_for(int tokens) { return tokens > 0 ? 1 + (tokens - 1) / kKvPageTokens : 0; }
 
+CudaKvPool::CudaKvPool() : available_host_(query_host_available_memory_bytes) {}
+
 void CudaKvPool::set_kv_vram_budget_bytes(size_t bytes) {
     if (bytes != 0 && bytes < reserved_bytes()) throw std::invalid_argument("KV VRAM budget is below existing allocation");
     vram_budget_bytes_ = bytes;
 }
 
 void CudaKvPool::set_kv_host_budget_bytes(size_t bytes) {
-    if (bytes < host_bytes()) throw std::invalid_argument("Host KV budget is below existing allocation");
+    if (checkpoints_.kv_capacity(bytes) < checkpoints_.kv_pinned() || bytes < checkpoints_.borrowed())
+        throw std::invalid_argument("Host KV budget is below existing allocation");
     host_budget_bytes_ = bytes;
 }
 
+size_t CudaKvPool::pin_room(size_t available) const {
+    const auto pins = cuda_pinned_host_usage();
+    return std::min(available - std::min(available, host_reserve_bytes_),
+                    pins.limit_bytes - std::min(pins.limit_bytes, pins.reserved_bytes));
+}
+
+void CudaKvPool::update_host_pins() {
+    while (!lease_spare_.empty() && host_pages_ + lease_spare_.size() > lease_pages_)
+        lease_spare_.pop_back();
+    checkpoints_.set_kv_pinned((host_pages_ + lease_spare_.size()) * page_bytes_);
+}
+
+// Already resident host pages are reusable backing: when an owner drops the
+// last reference, keep the pin if a non-replayable turn still depends on it.
+// Do not accept a second such turn on the strength of a RAM estimate alone.
+bool CudaKvPool::reserve_lease_pages(size_t count, size_t page_bytes) {
+    if (count == lease_pages_) return true;
+    if (count > lease_pages_) {
+        if (!page_bytes || (page_bytes_ && page_bytes != page_bytes_) ||
+            count > host_capacity_bytes() / page_bytes) return false;
+        const size_t held = host_pages_ + lease_spare_.size();
+        if (count > held && count - held > pin_room(available_host_()) / page_bytes) return false;
+        try {
+            lease_spare_.reserve(count);  // Subsequent drop() must not allocate.
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        for (size_t i = held; i < count; ++i) {
+            uint8_t* data = nullptr;
+            const auto status = cuda_host_alloc(&data, page_bytes);
+            if (status != cudaSuccess) {
+                update_host_pins();  // Roll back only the uncommitted increase.
+                if (status != cudaErrorMemoryAllocation) FUSIONRT_CUDA_CHECK(status);
+                (void)cudaGetLastError();
+                return false;
+            }
+            lease_spare_.emplace_back(data, cuda_host_free);
+        }
+        page_bytes_ = page_bytes;
+    }
+    lease_pages_ = count;
+    update_host_pins();
+    return true;
+}
+
 void CudaKvPool::set_kv_nvme_budget_bytes(size_t bytes) {
-    if (nvme_pages_ && (!bytes || static_cast<size_t>(nvme_pages_) > bytes / nvme_store_->aligned_page_bytes()))
+    if (bytes < nvme_auxiliary_bytes_ || (nvme_pages_ &&
+        static_cast<size_t>(nvme_pages_) > (bytes - nvme_auxiliary_bytes_) / nvme_store_->aligned_page_bytes()))
         throw std::invalid_argument("NVMe KV budget is below existing allocation");
     nvme_budget_bytes_ = bytes;
     if (nvme_store_) nvme_store_->set_budget_bytes(std::max(size_t{1}, bytes - std::min(bytes, nvme_auxiliary_bytes_)));
@@ -153,11 +202,16 @@ uint8_t* CudaKvPool::aligned_nvme_staging(size_t index) const {
     return reinterpret_cast<uint8_t*>((address + sector - 1) & ~(sector - 1));
 }
 
-bool CudaKvPool::ensure_nvme_tier() {
+static size_t nvme_page_stride(size_t bytes) {
+    constexpr auto sector = NvmePageStore::kSectorBytes;
+    return ((bytes + sector - 1) / sector) * sector;
+}
+
+bool CudaKvPool::ensure_nvme_tier(size_t keep_ram_bytes) {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return false;
     if (!nvme_store_) {
         const auto available = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_);
-        if (available < page_bytes_) return false;
+        if (available < nvme_page_stride(page_bytes_)) return false;
         auto store = std::make_unique<NvmePageStore>(page_bytes_, available, nvme_dir_);
         if (!store->valid()) return false;
         nvme_store_ = std::move(store);
@@ -165,8 +219,13 @@ bool CudaKvPool::ensure_nvme_tier() {
     if (!nvme_staging_[0]) {
         constexpr size_t batch_bytes = size_t{8} << 20;
         const auto stride = nvme_store_->aligned_page_bytes();
-        const auto count = std::clamp(batch_bytes / stride, size_t{1}, size_t{64});
-        const auto bytes = count * stride + NvmePageStore::kSectorBytes - 1;
+        const auto room = pin_room(available_host_());
+        const auto per_buffer = (room - std::min(room, keep_ram_bytes)) / nvme_staging_.size();
+        const auto padding = NvmePageStore::kSectorBytes - 1;
+        const auto fits = (per_buffer - std::min(per_buffer, padding)) / stride;
+        const auto count = std::min({std::max(size_t{1}, batch_bytes / stride), fits, nvme_free_pages()});
+        if (!count) return false;
+        const auto bytes = count * stride + padding;
         std::array<PinnedPage, 2> buffers{PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
         for (auto& buffer : buffers) {
             uint8_t* ptr = nullptr;
@@ -185,20 +244,35 @@ bool CudaKvPool::ensure_nvme_tier() {
 
 size_t CudaKvPool::nvme_free_pages() const {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return 0;
-    const size_t stride = ((page_bytes_ + NvmePageStore::kSectorBytes - 1) / NvmePageStore::kSectorBytes) *
-                          NvmePageStore::kSectorBytes;
+    const size_t stride = nvme_page_stride(page_bytes_);
     const size_t cap = (nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_)) / stride;
     return cap > static_cast<size_t>(nvme_pages_) ? cap - static_cast<size_t>(nvme_pages_) : 0;
 }
 
+size_t CudaKvPool::ram_free_pages(size_t room) const {
+    if (!page_bytes_) return 0;
+    const auto capacity = host_capacity_bytes();
+    return lease_spare_.size() +
+           std::min(capacity - std::min(capacity, checkpoints_.kv_pinned()), room) / page_bytes_;
+}
+
 size_t CudaKvPool::total_spill_free_pages() const {
-    if (page_bytes_ == 0) return 0;
-    const size_t ram_free = host_budget_bytes_ > host_bytes() ? (host_budget_bytes_ - host_bytes()) / page_bytes_ : 0;
-    return ram_free + nvme_free_pages();
+    if (!page_bytes_) return 0;
+    const size_t room = pin_room(available_host_());
+    const size_t ram = ram_free_pages(room);
+    const size_t disk = nvme_free_pages();
+    if (!disk || nvme_staging_[0]) return ram + disk;
+    // First use needs two aligned staging buffers. Either stay in RAM or
+    // reserve at least one page per buffer before promising a mixed spill.
+    const size_t staging = nvme_staging_.size() * (nvme_page_stride(page_bytes_) + NvmePageStore::kSectorBytes - 1);
+    if (staging > room) return ram;
+    return std::max(ram, ram_free_pages(room - staging) + disk);
 }
 
 size_t CudaKvPool::demote_host_pages_to_nvme(size_t max_pages) {
-    if (max_pages == 0 || host_pages_ == 0 || !ensure_nvme_tier()) return 0;
+    const size_t resident = host_pages_;
+    max_pages = std::min(max_pages, resident - std::min(resident, lease_pages_));
+    if (!max_pages || !host_pages_ || !nvme_free_pages() || !ensure_nvme_tier()) return 0;
     size_t moved = 0;
     for (auto& page : host_) {
         if (moved >= max_pages) break;
@@ -209,6 +283,7 @@ size_t CudaKvPool::demote_host_pages_to_nvme(size_t max_pages) {
         page.data.reset();
         --host_pages_;
         ++nvme_pages_;
+        update_host_pins();
         ++moved;
     }
     return moved;
@@ -257,8 +332,12 @@ void CudaKvPool::drop(int id) {
                 page.nvme_slot = -1;
                 --nvme_pages_;
             } else {
-                page.data.reset();
                 --host_pages_;
+                if (host_pages_ + lease_spare_.size() < lease_pages_)
+                    lease_spare_.push_back(std::move(page.data));
+                else
+                    page.data.reset();
+                update_host_pins();
             }
             page.next_free = host_free_;
             host_free_ = index;
@@ -322,9 +401,30 @@ void CudaKvPool::publish_spilled_page(const SpillPage& page, int host_id) {
 void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage> victims) {
     if (victims.empty()) return;
     host_.reserve(host_.size() + victims.size());
-    const bool prefer_nvme = nvme_budget_bytes_ > 0 && elastic_host::under_pressure();
-    size_t ram_free = (!prefer_nvme && host_budget_bytes_ > host_bytes())
-        ? (host_budget_bytes_ - host_bytes()) / page_bytes_ : 0;
+    const size_t available = available_host_();
+    const auto room = pin_room(available);
+    const auto prepaid = std::min(victims.size(), lease_spare_.size());
+    size_t ram_free = ram_free_pages(room);
+    // Pressure changes the preferred tier, not the sum of usable backing.
+    // Reserve room on disk only for whole pages left after auxiliary blobs.
+    // If the directory/staging is unavailable, keep the real host fallback.
+    const auto on_disk = std::min(victims.size() - prepaid, nvme_free_pages());
+    const bool pressure = on_disk && available < elastic_host::free_watermark_bytes();
+    if (on_disk && (pressure || ram_free < victims.size())) {
+        const auto required_ram = victims.size() - on_disk;
+        if (required_ram > ram_free)
+            throw KvVramExhausted("Not enough host or NVMe KV storage");
+        const bool cold = !nvme_staging_[0];
+        if (ensure_nvme_tier((required_ram - prepaid) * page_bytes_) && nvme_store_->has_capacity_for(on_disk)) {
+            // Do not rely on the OS having already charged fresh pinned pages.
+            const auto staging = cold ? nvme_staging_.size() *
+                (nvme_batch_pages_ * nvme_store_->aligned_page_bytes() + NvmePageStore::kSectorBytes - 1) : 0;
+            ram_free = ram_free_pages(std::min(room - std::min(room, staging), pin_room(available_host_())));
+            if (pressure) ram_free = std::min(ram_free, required_ram);
+        } else if (ram_free < victims.size()) {
+            throw KvVramExhausted("NVMe KV staging is unavailable");
+        }
+    }
 
     std::vector<PinnedPage> ram_batch;
     std::vector<size_t> ram_indices;
@@ -333,6 +433,11 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
     ram_indices.reserve(victims.size());
 
     for (size_t i = 0; i < victims.size(); ++i) {
+        if (i < prepaid) {
+            ram_indices.push_back(i);
+            --ram_free;
+            continue;
+        }
         if (ram_free > 0) {
             uint8_t* data = nullptr;
             const auto status = cuda_host_alloc(&data, page_bytes_);
@@ -374,7 +479,10 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
         try {
             for (size_t k = 0; k < ram_indices.size(); ++k) {
                 const auto& page = physical_[victims[ram_indices[k]].device_id];
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ram_batch[k].get(), page.data, page_bytes_,
+                // Keep preallocated pages in the pool until all IO succeeds.
+                auto* dst = k < prepaid ? lease_spare_[lease_spare_.size() - 1 - k].get()
+                                        : ram_batch[k - prepaid].get();
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, page.data, page_bytes_,
                                                     cudaMemcpyDeviceToHost, ctx.stream()));
             }
             ctx.synchronize();
@@ -422,11 +530,14 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
     for (size_t k = 0; k < ram_indices.size(); ++k) {
         const auto& victim = victims[ram_indices[k]];
         const int id = alloc_host_entry();
-        host_[id] = {std::move(ram_batch[k]), victim.owners.size(), -1, -1};
+        auto& memory = k < prepaid ? lease_spare_.back() : ram_batch[k - prepaid];
+        host_[id] = {std::move(memory), victim.owners.size(), -1, -1};
+        if (k < prepaid) lease_spare_.pop_back();
         ++host_pages_;
         for (size_t j = 0; j < victim.owners.size(); ++j) drop(victim.device_id);
         publish_spilled_page(victim, id);
     }
+    update_host_pins();
     for (size_t k = 0; k < nvme_indices.size(); ++k) {
         const auto& victim = victims[nvme_indices[k]];
         const int id = alloc_host_entry();
@@ -451,7 +562,8 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     if (incoming.size() != victims.size()) {
         throw KvVramExhausted("KV VRAM exhausted and host KV budget cannot hold the spill");
     }
-    // With both tiers full, reuse the incoming pages (pinned RAM or NVMe) for the outgoing pages.
+    // Reuse only incoming pinned pages: a failed in-place NVMe write would
+    // invalidate the last copy of the incoming KV state.
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const size_t aligned = detail::checked_align_up(arena.used(), size_t{256});
@@ -1031,6 +1143,8 @@ void CudaKvPool::release() {
     free_ = -1;
     host_.clear();
     host_pages_ = 0;
+    lease_pages_ = 0;
+    update_host_pins();
     nvme_pages_ = 0;
     host_free_ = -1;
     nvme_store_.reset();

@@ -14,18 +14,28 @@
 
 namespace fusionrt {
 
-bool CudaSessionManager::SnapshotStage::read(const GdnSnapshot& snapshot) {
+bool CudaSessionManager::SnapshotStage::read(const GdnSnapshot& snapshot, const CudaSessionManager& manager) {
     if (!snapshot.on_nvme()) return false;
     const auto size = snapshot.payload_bytes();
-    uint8_t* raw = nullptr;
-    const auto status = cuda_host_alloc(&raw, size);
-    if (status == cudaSuccess) pinned.reset(raw);
-    else {
-        (void)cudaGetLastError();
-        pageable.resize(size);
-        raw = pageable.data();
+    const auto& credit = manager.cuda_kv_pool_.checkpoints();
+    try {
+        host_ticket = manager.reserve_host_snapshot(size);
+        if (!host_ticket) return false;
+        const auto pins = manager.host_pinned_budget_bytes_;
+        uint8_t* raw = nullptr;
+        if (!credit.borrowed() && size <= pins - std::min(pins, credit.pinned())) {
+            if (cuda_host_alloc(&raw, size) == cudaSuccess) {
+                pinned.reset(raw);
+                host_ticket->pin(size);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (!pinned) pageable.resize(size);
+        return snapshot.nvme_blob->read({pinned ? pinned.get() : pageable.data(), size});
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    return snapshot.nvme_blob->read({raw, size});
 }
 
 void CudaSessionManager::refresh_nvme_footprint() {
@@ -53,6 +63,7 @@ bool CudaSessionManager::demote_archive_snapshot() {
                 s.nvme_blob_id = blob->id();
                 s.nvme_blob = std::move(blob);
                 std::vector<uint8_t>().swap(s.pageable_host);
+                s.host_ticket.reset();
                 refresh_nvme_footprint();
                 return true;
             } catch (const std::bad_alloc&) {
@@ -222,6 +233,10 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
         for (size_t i = 0; i < selected.size(); ++i) {
             auto& c = checkpoints[i];
             const auto& s = *selected[i]->snapshot;
+            // The writer can outlive this call. Its charge travels with the
+            // payload until the deferred copy has actually been released.
+            c.host_ticket = reserve_host_snapshot(s.total_bytes());
+            if (!c.host_ticket) return false;
             c.payload.resize(s.payload_bytes());
             if (s.on_nvme()) {
                 if (!s.nvme_blob->read(c.payload)) return false;
@@ -286,7 +301,9 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
     try {
         std::vector<KvDiskCache::Checkpoint> states;
         if (!cuda_kv_pool_.import_pages(ctx, slot.kv, loaded.pages, common, [&](const auto& accept) {
-            return kv_disk_cache_->read(entry, states, accept);
+            return kv_disk_cache_->read(entry, states, accept, [&](size_t payload, size_t tails) {
+                return reserve_host_snapshot(payload + tails * sizeof(CudaQsaIndexerState::TailRope));
+            });
         }, kv_reclaimer(ctx))) return {};
         for (auto& state : states) {
             if (state.tokens > static_cast<uint32_t>(common)) continue;
@@ -295,7 +312,9 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
             gdn->logits_bytes = static_cast<size_t>(state.logits);
             gdn->mtp_hidden_bytes = static_cast<size_t>(state.mtp);
             gdn->qsa_bytes = static_cast<size_t>(state.qsa);
+            gdn->host_ticket = std::move(state.host_ticket);
             gdn->pageable_host = std::move(state.payload);
+            gdn->qsa_tail_rope.reserve(state.tail_rope.size());
             for (const auto& tail : state.tail_rope)
                 gdn->qsa_tail_rope.push_back({tail.block, tail.offset, tail.explicit_positions != 0});
             GdnCheckpoint checkpoint{static_cast<int>(state.tokens), std::move(gdn), state.pinned,

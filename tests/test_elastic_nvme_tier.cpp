@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -326,6 +327,38 @@ static void test_kv_archive_tail() {
     }
 }
 
+static void test_host_checkpoint_credit() {
+    HostCheckpointBudget budget;
+    constexpr size_t page = 4096;
+    budget.target = 2 * page;
+    const size_t kv = 4 * page + 13;
+    const auto capacity = budget.limit(kv, 3 * page);
+    CHECK(capacity == budget.target + page + 13);
+    CHECK(budget.limit(kv, 5 * page) == budget.target);
+    const auto observer = budget;
+    {
+        auto anchor = budget.reserve(page, capacity);
+        CHECK(anchor);
+        anchor->pin(page);
+        CHECK(observer.pinned() == page && !budget.borrowed());
+        // One byte beyond the last spare partial page must not be promised.
+        CHECK(!budget.reserve(2 * page + 14, capacity));
+        auto prompt = budget.reserve(2 * page + 13, capacity);
+        CHECK(prompt && budget.kv_capacity(kv) == 3 * page);
+        auto in_transit = prompt;
+        prompt.reset();
+        CHECK(budget.used() == capacity && budget.pinned() == page);
+        CHECK(!budget.reserve(1, capacity));
+        in_transit.reset();
+        CHECK(budget.kv_capacity(kv) == kv && budget.used() == page);
+    }
+    CHECK(!observer.used() && !observer.pinned());
+    budget.target = 0;
+    CHECK(!budget.reserve(1, budget.limit(0, 0)));
+    budget.target = std::numeric_limits<size_t>::max() - 1;
+    CHECK(budget.limit(kv, 0) == std::numeric_limits<size_t>::max());
+}
+
 static void test_kv_disk_cache_integrity() {
     const auto root = std::filesystem::temp_directory_path() /
         ("fusionrt-kv-disk-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -344,8 +377,19 @@ static void test_kv_disk_cache_integrity() {
     std::iota(checkpoint.payload.begin(), checkpoint.payload.end(), uint8_t{2});
     std::vector<uint8_t> even(bytes, 0x65), odd(bytes, 0x23);
     const auto pages = [&](const auto& send) { return send(even) && send(odd); };
-    CHECK(writer.write_deferred(key, tokens, bytes, 2, 8, {checkpoint}, pages));
+    HostCheckpointBudget credit;
+    credit.target = checkpoint.payload.size() - 1;
+    {
+        std::vector<KvDiskCache::Checkpoint> batch{checkpoint};
+        batch.front().host_ticket = credit.reserve(checkpoint.payload.size(), credit.target + 1);
+        CHECK(credit.borrowed() == 1);
+        CHECK(writer.write_deferred(key, tokens, bytes, 2, 8, std::move(batch), [&](const auto& send) {
+            CHECK(credit.borrowed() == 1);
+            return pages(send);
+        }));
+    }
     writer.update_index_after_write(true);
+    CHECK(!credit.used());
     KvDiskCache reader(root, 56000, 4);
     reader.scan();
     CHECK(reader.entries().size() == 1);
@@ -412,6 +456,26 @@ static void test_kv_disk_cache_integrity() {
         CHECK(footer_crc == ~crc);
     }
     std::vector<KvDiskCache::Checkpoint> decoded;
+    {
+        const auto reserve = [&](size_t size, size_t tails) {
+            CHECK(size == checkpoint.payload.size() && tails == 1);
+            return credit.reserve(size, credit.target);
+        };
+        bool denied = false;
+        try {
+            (void)reader.read(entry, decoded, [](auto) { return true; }, reserve);
+        } catch (const std::runtime_error&) {
+            denied = true;
+        }
+        CHECK(denied && !credit.used() && decoded.empty() && reader.entries().size() == 1);
+        credit.target = checkpoint.payload.size();
+        CHECK(!reader.read(entry, decoded, [](auto) { return false; }, reserve));
+        CHECK(!credit.used());
+        CHECK(reader.read(entry, decoded, [](auto) { return true; }, reserve));
+        CHECK(credit.used() == checkpoint.payload.size());
+        decoded.clear();
+        CHECK(!credit.used());
+    }
     size_t read = 0;
     CHECK(reader.read(entry, decoded, [&](auto page) {
         return std::ranges::equal(page, read++ == 0 ? even : odd);
@@ -561,7 +625,8 @@ static void test_cuda_kv_pool_nvme_tier() {
     CudaKvView view_a{d_pt_a, plane_bytes, static_cast<int>(page_elems), max_pages, DType::F16, false};
     CudaKvView view_b{d_pt_b, plane_bytes, static_cast<int>(page_elems), max_pages, DType::F16, false};
 
-    CudaKvPool pool;
+    const auto pressured = elastic_host::free_watermark_bytes() - 1;
+    CudaKvPool pool([pressured] { return pressured; });
     // Allow 2 pages in VRAM, 1 page in RAM, and 4 pages on Tier-3 NVMe.
     pool.set_kv_vram_budget_bytes(2 * page_bytes);
     pool.set_kv_host_budget_bytes(1 * page_bytes);
@@ -585,14 +650,47 @@ static void test_cuda_kv_pool_nvme_tier() {
     FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs_a[0], pat0.data(), page_bytes, cudaMemcpyHostToDevice));
     FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs_a[1], pat1.data(), page_bytes, cudaMemcpyHostToDevice));
 
-    // Spill table A: overflows 1-page RAM budget cleanly onto Tier-3 NVMe!
+    // Under pressure, snapshot blobs leave room for just one whole page.
+    // Both tiers must contribute or this already admitted table cannot park.
+    pool.set_nvme_auxiliary_bytes(2 * page_bytes + 1);
+    const size_t staging = 2 * (page_bytes + NvmePageStore::kSectorBytes - 1);
+    pool.set_host_reserve_bytes(pressured - staging - page_bytes);
     CHECK(pool.spill_table_to_host(ctx, tab_a));
     CHECK(pool.pages() == 0);
-    CHECK(pool.host_pages() + pool.nvme_pages() == 2);
-    CHECK(pool.nvme_pages() >= 1);
-
-    // Demote any remaining RAM pages to NVMe -> 0 RAM pages, 2 NVMe pages!
-    pool.demote_host_pages_to_nvme();
+    CHECK(pool.host_pages() == 1 && pool.nvme_pages() == 1);
+    CHECK(pool.demote_host_pages_to_nvme() == 0);
+    bool rejected = false;
+    try {
+        pool.set_kv_nvme_budget_bytes(3 * page_bytes);  // One byte short including auxiliary blobs.
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected && pool.nvme_budget_bytes() == 4 * page_bytes);
+    const auto check_a = [&] {
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs_a.data(), d_pt_a, 2 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> got(page_bytes);
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(got.data(), ptrs_a[0], page_bytes, cudaMemcpyDeviceToHost));
+        CHECK(got == pat0);
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(got.data(), ptrs_a[1], page_bytes, cudaMemcpyDeviceToHost));
+        CHECK(got == pat1);
+    };
+    // Recycle a resident pin for a protected turn. Restore both tiers before
+    // demotion, then park again without any new RAM or pin headroom.
+    const auto observer = pool.checkpoints();
+    pool.set_host_reserve_bytes(pressured);
+    CHECK(pool.reserve_lease_pages(1, page_bytes) && observer.kv_pinned() == page_bytes);
+    pool.ensure(ctx, la, tab_a, 2 * kKvPageTokens, 2 * kKvPageTokens);
+    check_a();
+    CHECK(!pool.host_pages() && !pool.nvme_pages() && observer.kv_pinned() == page_bytes);
+    pool.set_kv_host_budget_bytes(2 * page_bytes);
+    CHECK(!pool.reserve_lease_pages(2, page_bytes));
+    CHECK(pool.spill_table_to_host(ctx, tab_a));
+    CHECK(pool.host_pages() == 1 && pool.nvme_pages() == 1 && observer.kv_pinned() == page_bytes);
+    pool.set_nvme_auxiliary_bytes(0);
+    CHECK(pool.demote_host_pages_to_nvme() == 0);
+    CHECK(pool.reserve_lease_pages(0, page_bytes));
+    CHECK(pool.demote_host_pages_to_nvme() == 1);
+    CHECK(!observer.kv_pinned());
     CHECK(pool.host_pages() == 0 && pool.nvme_pages() == 2);
 
     // Allocate 2 pages for table B in VRAM, then restore A from NVMe while spilling B!
@@ -603,16 +701,31 @@ static void test_cuda_kv_pool_nvme_tier() {
     CHECK(pool.pages() == 2);
 
     // Verify table A's restored GPU pages are 100% bit-exact after NVMe round-trip!
-    FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs_a.data(), d_pt_a, 2 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
-    std::vector<uint8_t> got0(page_bytes), got1(page_bytes);
-    FUSIONRT_CUDA_CHECK(cudaMemcpy(got0.data(), ptrs_a[0], page_bytes, cudaMemcpyDeviceToHost));
-    FUSIONRT_CUDA_CHECK(cudaMemcpy(got1.data(), ptrs_a[1], page_bytes, cudaMemcpyDeviceToHost));
-    CHECK(got0 == pat0);
-    CHECK(got1 == pat1);
+    check_a();
 
     pool.truncate(tab_a, 0);
     pool.truncate(tab_b, 0);
     CHECK(pool.pages() == 0 && pool.host_pages() == 0 && pool.nvme_pages() == 0);
+
+    // A disabled tier, fractional disk space and insufficient staging must
+    // all retain the host path. A one-byte shortfall may not modify ownership.
+    for (size_t disk : {size_t{0}, page_bytes - 1, 2 * page_bytes}) {
+        auto available = pressured;
+        CudaKvPool limited([&available] { return available; });
+        limited.set_kv_vram_budget_bytes(2 * page_bytes);
+        limited.set_kv_host_budget_bytes(2 * page_bytes);
+        limited.set_kv_nvme_budget_bytes(disk);
+        limited.set_host_reserve_bytes(available - 2 * page_bytes + 1);
+        CudaKvPool::Table table;
+        limited.ensure(ctx, la, table, 0, 2 * kKvPageTokens);
+        CHECK(!limited.spill_table_to_host(ctx, table));
+        CHECK(limited.pages() == 2 && !limited.host_pages() && !limited.nvme_pages() && !limited.page_outs());
+        ++available;
+        CHECK(limited.spill_table_to_host(ctx, table));
+        CHECK(limited.pages() == 0 && limited.host_pages() == 2 && limited.nvme_pages() == 0);
+        CHECK(limited.demote_host_pages_to_nvme() == 0);
+        limited.truncate(table, 0);
+    }
 
     cudaFree(d_pt_a);
     cudaFree(d_pt_b);
@@ -633,7 +746,7 @@ static void test_cuda_kv_pool_selective_sparse_restore() {
     CudaKvView view{d_pt, plane_bytes, static_cast<int>(page_elems), max_pages, DType::F16, false};
     std::array<CudaKvView, 1> layers{view};
 
-    CudaKvPool pool;
+    CudaKvPool pool([] { return elastic_host::free_watermark_bytes(); });
     pool.set_kv_vram_budget_bytes(4 * page_bytes);
     pool.set_kv_host_budget_bytes(2 * page_bytes);
     pool.set_kv_nvme_budget_bytes(4 * page_bytes);
@@ -777,6 +890,7 @@ int main() {
         test_nvme_aligned_batches();
         test_nvme_blob_roundtrip();
         test_kv_archive_tail();
+        test_host_checkpoint_credit();
         test_kv_disk_cache_integrity();
         measure_nvme_aligned_io();
         test_elastic_host_memory_reclaim();

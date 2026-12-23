@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fusionrt/host_checkpoint_budget.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,7 @@ public:
     };
     struct TailRope { int32_t block = -1, offset = 0; uint32_t explicit_positions = 0; };
     struct Checkpoint {
+        HostCheckpointBudget::Ticket host_ticket;  // Lifetime of an optional staging allocation; never serialized.
         uint32_t tokens = 0;
         bool pinned = false;
         uint64_t ssm = 0, logits = 0, mtp = 0, qsa = 0;
@@ -62,7 +65,9 @@ public:
     void update_index_after_write(bool wait);
     bool write(Key, std::span<const int32_t>, uint64_t page_bytes, uint32_t page_count,
                uint32_t mtp_valid, std::span<const Checkpoint>, const Pages&);
-    bool read(const Entry&, std::vector<Checkpoint>&, const ConsumePage&) const;
+    using ReserveCheckpoint = std::function<HostCheckpointBudget::Ticket(size_t payload, size_t tails)>;
+    bool read(const Entry&, std::vector<Checkpoint>&, const ConsumePage&,
+              const ReserveCheckpoint& reserve = {}) const;
     void mark_used(const std::filesystem::path&);
     void forget(const std::filesystem::path&);
 private:

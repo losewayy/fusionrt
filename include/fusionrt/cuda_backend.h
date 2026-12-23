@@ -1,7 +1,10 @@
 #pragma once
 
 #include "fusionrt/cuda_context.h"
+#include "fusionrt/host_checkpoint_budget.h"
 #include "fusionrt/nvme_page_store.h"
+
+#include <functional>
 
 namespace fusionrt {
 
@@ -13,6 +16,9 @@ public:
 
 class CudaKvPool {
 public:
+    CudaKvPool();
+    explicit CudaKvPool(std::function<size_t()> available) : available_host_(std::move(available)) {}
+    ~CudaKvPool() { checkpoints_.set_kv_pinned(0); }
     class Table {
     public:
         Table() = default;
@@ -57,6 +63,7 @@ public:
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);
+    void set_host_reserve_bytes(size_t bytes) { host_reserve_bytes_ = bytes; }
     void set_kv_nvme_budget_bytes(size_t bytes);
     void set_kv_nvme_dir(std::filesystem::path);
     // Physical pages transferred across the VRAM boundary since pool initialization.
@@ -64,6 +71,12 @@ public:
     size_t page_outs() const { return page_outs_; }
     size_t vram_budget_bytes() const { return vram_budget_bytes_; }
     size_t host_budget_bytes() const { return host_budget_bytes_; }
+    size_t host_capacity_bytes() const { return checkpoints_.kv_capacity(host_budget_bytes_); }
+    size_t host_available_bytes() const { return available_host_(); }
+    bool reserve_lease_pages(size_t count, size_t page_bytes);
+    size_t lease_pages() const { return lease_pages_; }
+    HostCheckpointBudget& checkpoints() { return checkpoints_; }
+    const HostCheckpointBudget& checkpoints() const { return checkpoints_; }
     size_t nvme_budget_bytes() const { return nvme_budget_bytes_; }
     size_t bytes() const { return pages_ * page_bytes_; }
     int pages() const { return pages_; }
@@ -107,8 +120,11 @@ private:
         int next_free = -1;
         int64_t nvme_slot = -1;
     };
-    bool ensure_nvme_tier();
+    bool ensure_nvme_tier(size_t keep_ram_bytes = 0);
     size_t nvme_free_pages() const;
+    size_t ram_free_pages(size_t room) const;
+    size_t pin_room(size_t available) const;
+    void update_host_pins();
     int missing_pages(const Table&, int first_page, int requested) const;
     int growable_pages(int missing) const;
     bool grow(int count);
@@ -137,7 +153,13 @@ private:
     size_t vram_budget_bytes_ = 0;
     size_t page_ins_ = 0;
     size_t page_outs_ = 0;
+    std::function<size_t()> available_host_;
+    size_t host_reserve_bytes_ = 0;
     size_t host_budget_bytes_ = 0;
+    HostCheckpointBudget checkpoints_;
+    // Only a deficit not covered by resident pages needs spare backing.
+    size_t lease_pages_ = 0;
+    std::vector<PinnedPage> lease_spare_;
     size_t nvme_budget_bytes_ = 0;
     std::vector<HostPage> host_;
     int host_pages_ = 0;

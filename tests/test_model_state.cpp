@@ -53,7 +53,7 @@ void CudaReviewTestAccess::verify_archive_budget(CudaContext& ctx, FusionModel& 
     auto& slot = manager.active();
     const auto latest = static_cast<int>(slot.cached_tokens.size());
     if (latest <= prompt_tokens) throw std::runtime_error("Expected a generated continuation");
-    const auto saved_budget = manager.host_checkpoint_budget_bytes_;
+    const auto saved_budget = manager.cuda_kv_pool_.checkpoints().target;
     const auto find = [&](int tokens) -> auto& {
         for (auto& c : slot.checkpoints) if (c.tokens == tokens) return c;
         throw std::runtime_error("Missing prompt or continuation checkpoint");
@@ -62,14 +62,14 @@ void CudaReviewTestAccess::verify_archive_budget(CudaContext& ctx, FusionModel& 
     if (!prompt.snapshot->logits_bytes || !prompt.snapshot->data)
         throw std::runtime_error("Expected device prompt logits");
     const auto& last = *find(latest).snapshot;
-    manager.host_checkpoint_budget_bytes_ = manager.host_checkpoint_usage() +
+    manager.cuda_kv_pool_.checkpoints().target = manager.cuda_kv_pool_.checkpoints().used() +
         (last.data ? last.total_bytes() : 0);
     std::vector<CudaSessionManager::GdnCheckpoint> selected;
     if (!manager.prune_and_demote_archive_checkpoints(ctx, slot, false, selected) ||
         selected.size() != 1 || selected.front().tokens != latest || !prompt.snapshot->data ||
-        manager.host_checkpoint_usage() > manager.host_checkpoint_budget_bytes_)
+        manager.cuda_kv_pool_.checkpoints().used() > manager.cuda_kv_pool_.checkpoints().target)
         throw std::runtime_error("Optional prompt displaced a required continuation");
-    manager.host_checkpoint_budget_bytes_ = saved_budget;
+    manager.cuda_kv_pool_.checkpoints().target = saved_budget;
 }
 
 bool CudaReviewTestAccess::demote_archive(FusionModel& model) {
@@ -141,8 +141,50 @@ size_t& CudaReviewTestAccess::checkpoint_reserve_override(FusionModel& model) {
     return model.sessions_->checkpoint_vram_reserve_override_;
 }
 size_t& CudaReviewTestAccess::checkpoint_host_budget(FusionModel& model) {
-    return model.sessions_->host_checkpoint_budget_bytes_;
+    return model.sessions_->cuda_kv_pool_.checkpoints().target;
 }
+void CudaReviewTestAccess::set_kv_available_bytes(FusionModel& model, size_t bytes) {
+    model.sessions_->cuda_kv_pool_.available_host_ = [bytes] { return bytes; };
+}
+void CudaReviewTestAccess::verify_checkpoint_lease_credit(FusionModel& model) {
+    auto& manager = *model.sessions_;
+    auto& pool = manager.cuda_kv_pool_;
+    auto& credit = pool.checkpoints();
+    const size_t page = manager.cuda_kv_page_bytes();
+    if (!page || !manager.needs_checkpoint()) throw std::runtime_error("Missing hybrid lease fixture");
+    manager.set_kv_vram_budget_bytes(3 * page);
+    manager.set_kv_host_budget_bytes(page + 1);
+    credit.target = 1;
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    if (manager.reserve_host_snapshot(2))
+        throw std::runtime_error("An explicit KV budget was lent to a checkpoint");
+    manager.enable_adaptive_host_budget(true);
+    const auto first = manager.try_lease(1, {}, {}, 3 * kKvPageTokens);
+    if (!first) throw std::runtime_error("Missing initial checkpoint lease");
+    auto held = credit.reserve(3, 3);
+    if (!held || pool.host_capacity_bytes() != page - 1 || manager.try_lease(1, {}, {}, 3 * kKvPageTokens))
+        throw std::runtime_error("Partial Host KV page counted as full backing");
+    held.reset();
+    set_kv_available_bytes(model, pool.host_reserve_bytes_ + page - 1);
+    if (manager.try_lease(1, {}, {}, 3 * kKvPageTokens) || credit.kv_pinned())
+        throw std::runtime_error("Lease admitted without physical spill backing");
+    set_kv_available_bytes(model, pool.host_reserve_bytes_ + page);
+    const auto second = manager.try_lease(1, {}, {}, 3 * kKvPageTokens);
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    if (!second || credit.kv_pinned() != page || manager.reserve_host_snapshot(3) || !manager.reserve_host_snapshot(2))
+        throw std::runtime_error("Checkpoint oversubscribed a promised host page");
+    set_kv_available_bytes(model, 0);
+    using Result = CudaSessionManager::LeaseResult;
+    if (manager.renew_lease(*second, kKvPageTokens + 1, true) != Result::waiting ||
+        credit.kv_pinned() != page ||
+        manager.renew_lease(*first, 3 * kKvPageTokens, true) != Result::ready)
+        throw std::runtime_error("Checkpoint displaced parked KV backing");
+    manager.release_lease(*first, false);
+    manager.release_lease(*second, false);
+    if (credit.used() || credit.kv_pinned() || pool.host_capacity_bytes() != page + 1)
+        throw std::runtime_error("Checkpoint credit did not return to the pool");
+}
+
 void CudaReviewTestAccess::verify_local_prefix(CudaContext& ctx, FusionModel& model) {
     auto& sessions = *model.sessions_;
     sessions.slot_local_keys_ = true;
@@ -172,7 +214,7 @@ void CudaReviewTestAccess::verify_local_prefix(CudaContext& ctx, FusionModel& mo
 
 void CudaReviewTestAccess::disable_checkpoint_storage(FusionModel& model) {
     model.sessions_->allocate_checkpoint_ = [](void**, size_t) { return cudaErrorMemoryAllocation; };
-    model.sessions_->host_checkpoint_budget_bytes_ = 0;
+    model.sessions_->cuda_kv_pool_.checkpoints().target = 0;
 }
 CudaGraphExec& CudaReviewTestAccess::graph(FusionModel& model) { return model.executor_->work_.decode_graph; }
 }  // namespace fusionrt
@@ -967,6 +1009,14 @@ void test_cuda_session_slots() {
                      "Hybrid GDN turn checkpoint fork against cold prefill");
     }
     ctx.weight_arena().reset(mark);
+
+    {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(hybrid);
+        model.set_num_slots(2);
+        model.init_synthetic(ctx, 29);
+        CudaReviewTestAccess::verify_checkpoint_lease_credit(model);
+    }
 
     // Host RAM spillover for GDN checkpoints under tight VRAM headroom and cudaMalloc OOM.
     for (const bool simulate_oom : {false, true}) {

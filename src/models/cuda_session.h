@@ -104,6 +104,8 @@ public:
         if (num_leases_ && bytes < cuda_kv_pool_.host_budget_bytes())
             throw std::logic_error("Cannot shrink KV host backing while serving requests");
         cuda_kv_pool_.set_kv_host_budget_bytes(bytes);
+        // A user-provided replacement is not a pool of automatic credits.
+        adaptive_host_budget_ = false;
     }
     void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
     void set_gdn_state_dtype(DType dtype) {
@@ -196,6 +198,7 @@ private:
     std::function<void()> invalidate_graph_;
     size_t pending_kv_commitment_bytes() const;
     struct GdnSnapshot {
+        HostCheckpointBudget::Ticket host_ticket;
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned_host{nullptr, cuda_host_free};
         std::vector<uint8_t> pageable_host;
@@ -276,9 +279,10 @@ private:
     size_t trim_qsa_backing(CudaSession&, int keep_tokens, CudaContext* pending = nullptr);
     void trim_sleeping_qsa(CudaSession&);
     struct SnapshotStage {
+        HostCheckpointBudget::Ticket host_ticket;
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned{nullptr, cuda_host_free};
         std::vector<uint8_t> pageable;
-        bool read(const GdnSnapshot&);
+        bool read(const GdnSnapshot&, const CudaSessionManager&);
         const uint8_t* bytes() const { return pinned ? pinned.get() : pageable.empty() ? nullptr : pageable.data(); }
     };
     bool demote_archive_snapshot();
@@ -290,13 +294,14 @@ private:
                          std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool, bool wait = false);
     std::optional<ArchivedSlot> load_disk_archive(CudaContext&, CudaSession&, const KvDiskCache::Entry&, int);
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
-    uint8_t* allocate_host_checkpoint(GdnSnapshot&, CudaSession* saving_slot, int prompt_tokens = 0);
+    uint8_t* allocate_host_checkpoint(GdnSnapshot&, CudaSession* saving_slot, int prompt_tokens = 0, bool anchor = false);
     void clear_archived_slot();
     bool evict_archive(size_t max_tokens = std::numeric_limits<size_t>::max());
     void spill_orphaned_archive_pages(CudaContext&);
     bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool,
                                                std::vector<GdnCheckpoint>&);
-    size_t host_checkpoint_usage(size_t* pinned = nullptr) const;
+    size_t host_checkpoint_limit(size_t bytes, bool allow_borrow) const;
+    HostCheckpointBudget::Ticket reserve_host_snapshot(size_t bytes) const;
     size_t reusable_archive_tokens(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix,
                       size_t covered, size_t new_work, bool borrowing = false);
@@ -319,7 +324,6 @@ private:
     std::unique_ptr<KvDiskCache> kv_disk_cache_;
     PrefixRestoreStats disk_prefix_;
     uint64_t model_disk_identity_ = 0;
-    size_t host_checkpoint_budget_bytes_ = size_t{2} << 30;
     size_t host_pinned_budget_bytes_ = std::numeric_limits<size_t>::max();
     bool adaptive_host_budget_ = false;
     DType gdn_state_dtype_ = DType::F32;

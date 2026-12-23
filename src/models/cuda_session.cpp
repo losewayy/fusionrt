@@ -221,21 +221,22 @@ size_t CudaSessionManager::reusable_archive_tokens(const CudaSession& s, bool ha
     return static_cast<size_t>(latest);
 }
 
-size_t CudaSessionManager::host_checkpoint_usage(size_t* pinned) const {
-    size_t total = 0;
-    if (pinned) *pinned = 0;
-    std::unordered_set<const GdnSnapshot*> seen;
-    const auto account = [&](const auto& entries) {
-        for (const auto& entry : entries) {
-            if (!entry.snapshot || !entry.snapshot->on_host() || !seen.insert(entry.snapshot.get()).second) continue;
-            total = fit_offload::add(total, entry.snapshot->total_bytes());
-            if (pinned && entry.snapshot->pinned_host)
-                *pinned = fit_offload::add(*pinned, entry.snapshot->payload_bytes());
-        }
-    };
-    for (const auto& slot : cuda_slots_) if (slot) account(slot->checkpoints);
-    for (const auto& archived : archived_slots_) account(archived.checkpoints);
-    return total;
+// Use the actual snapshot size, including the live QSA prefix. Explicit
+// budgets are hard limits. Automatic budgets can exchange only unused space,
+// without increasing the combined placement budget or the pin ceiling.
+size_t CudaSessionManager::host_checkpoint_limit(size_t bytes, bool allow_borrow) const {
+    const auto& credit = cuda_kv_pool_.checkpoints();
+    if (!allow_borrow || !adaptive_host_budget_ || !cuda_kv_pool_.host_budget_bytes() ||
+        (bytes <= credit.target && credit.used() <= credit.target - bytes)) return credit.target;
+    const auto reserve = static_cast<size_t>(std::max(0, weights_.config().moe.ram_reserve_mib)) << 20;
+    const auto floor = std::max(reserve, elastic_host::pageable_l2_floor_bytes());
+    const auto available = cuda_kv_pool_.host_available_bytes();
+    if (available < floor || bytes > available - floor) return credit.target;
+    return credit.limit(cuda_kv_pool_.host_budget_bytes(), credit.kv_pinned());
+}
+
+HostCheckpointBudget::Ticket CudaSessionManager::reserve_host_snapshot(size_t bytes) const {
+    return cuda_kv_pool_.checkpoints().reserve(bytes, host_checkpoint_limit(bytes, true));
 }
 
 bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, const CudaSession& slot,
@@ -261,15 +262,17 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
     const auto demote = [&](const GdnCheckpoint& entry, bool optional) {
         auto& snapshot = *entry.snapshot;
         if (!snapshot.data && !snapshot.pinned_host) return true;
-        if (snapshot.data) {
-            const auto bytes = snapshot.total_bytes();
-            if (bytes > host_checkpoint_budget_bytes_) return false;
-            while (host_checkpoint_usage() > host_checkpoint_budget_bytes_ - bytes) {
-                if (optional || !demote_archive_snapshot()) return false;
-            }
-        }
+        // For a pin-to-pageable conversion both copies coexist until the copy
+        // completes. If there is no staging room, retain the existing pin.
+        HostCheckpointBudget::Ticket ticket;
         std::vector<uint8_t> pageable;
         try {
+            const auto bytes = snapshot.total_bytes();
+            while (!(ticket = reserve_host_snapshot(bytes))) {
+                if (!snapshot.data) return true;
+                if (optional || bytes > host_checkpoint_limit(bytes, true)) return false;
+                if (!demote_archive_snapshot()) return false;
+            }
             pageable.resize(snapshot.payload_bytes());
         } catch (const std::bad_alloc&) {
             return false;
@@ -285,6 +288,7 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
         snapshot.pageable_host = std::move(pageable);
         snapshot.data.reset();
         snapshot.pinned_host.reset();
+        snapshot.host_ticket = std::move(ticket);
         return true;
     };
     selected.reserve(1 + (anchor && latest != anchor) + (prompt && prompt != anchor));
@@ -424,10 +428,7 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool 
     persist_archive(ctx, archived.pages, archived.cached_tokens, archived.cached_images,
                     disk_checkpoints, archived.mtp_kv_valid_len, archived.cached_fused);
     archived_slots_.push_back(std::move(archived));
-    if (elastic_host::under_pressure() ||
-        host_checkpoint_usage() >= host_checkpoint_budget_bytes_ - host_checkpoint_budget_bytes_ / 8) {
-        while (demote_archive_snapshot() && elastic_host::under_pressure()) {}
-    }
+    while (elastic_host::under_pressure() && demote_archive_snapshot()) {}
     return true;
 }
 
@@ -750,6 +751,7 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
 
 void CudaSessionManager::release_cuda_sessions() {
     invalidate_graph_();
+    if (kv_disk_cache_) kv_disk_cache_->update_index_after_write(true);
     clear_archived_slot();
     for (auto& slot : cuda_slots_) slot.reset();
     cuda_kv_pool_.release();
@@ -766,14 +768,13 @@ void CudaSessionManager::release_cuda_sessions() {
 }
 
 uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, CudaSession* saving_slot,
-                                                      int prompt_tokens) {
+                                                      int prompt_tokens, bool anchor) {
     const size_t bytes = snapshot.total_bytes();
-    if (bytes > host_checkpoint_budget_bytes_) return nullptr;
-    auto usage = [&] {
-        size_t pinned = 0;
-        const size_t total = host_checkpoint_usage(&pinned);
-        return std::pair{total, pinned};
-    };
+    const auto& credit = cuda_kv_pool_.checkpoints();
+    // Avoid spending spill space on every intermediate decode checkpoint,
+    // optional dense logits or the device copies about to sleep.
+    const auto limit = host_checkpoint_limit(bytes, saving_slot && (prompt_tokens || anchor));
+    if (bytes > limit || credit.used() > limit) return nullptr;
     auto evict_older = [](std::vector<GdnCheckpoint>& entries) {
         // Generated tails can be newer than the last client prompt. They may
         // contain logits too, so use the original checkpoint kind to rank them.
@@ -793,8 +794,8 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
         }
         return demote_archive_snapshot() || evict_archive();
     };
-    auto [used, pinned] = usage();
-    while (used > host_checkpoint_budget_bytes_ - bytes) {
+    size_t used = credit.used();
+    while (used > limit - bytes) {
         if (!saving_slot) return nullptr;
         if (!evict_one()) {
             // A growing prompt may fit alongside its system anchor but not alongside
@@ -807,7 +808,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
                 [](const auto& a, const auto& b) { return a.tokens < b.tokens; });
             if (latest == entries.end() || latest->tokens >= prompt_tokens || latest->pinned ||
                 latest->snapshot.use_count() != 1 || !latest->snapshot->on_host() ||
-                used - latest->snapshot->total_bytes() > host_checkpoint_budget_bytes_ - bytes)
+                used - latest->snapshot->total_bytes() > limit - bytes)
                 return nullptr;
             const bool mtp = snapshot.mtp_hidden_bytes != 0;
             if (std::none_of(entries.begin(), entries.end(), [&](const auto& entry) {
@@ -819,14 +820,22 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
             trace_checkpoint_eviction(latest->tokens, "prompt_rollover");
             entries.erase(latest);
         }
-        std::tie(used, pinned) = usage();
+        used = credit.used();
     }
+    try {
+        snapshot.host_ticket = credit.reserve(bytes, limit);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    if (!snapshot.host_ticket) return nullptr;
     const size_t payload = snapshot.payload_bytes();
     uint8_t* dst = nullptr;
-    if (payload <= host_pinned_budget_bytes_ - std::min(pinned, host_pinned_budget_bytes_)) {
+    if (!credit.borrowed() &&
+        payload <= host_pinned_budget_bytes_ - std::min(credit.pinned(), host_pinned_budget_bytes_)) {
         const auto alloc = cuda_host_alloc(&dst, payload);
         if (alloc == cudaSuccess) {
             snapshot.pinned_host.reset(dst);
+            snapshot.host_ticket->pin(payload);
             return dst;
         }
         if (alloc != cudaErrorMemoryAllocation) FUSIONRT_CUDA_CHECK(alloc);
@@ -835,6 +844,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, Cud
     try {
         snapshot.pageable_host.resize(payload);
     } catch (const std::bad_alloc&) {
+        snapshot.host_ticket.reset();
         return nullptr;
     }
     return snapshot.pageable_host.data();
@@ -878,6 +888,7 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
     };
     for (auto& archived : archived_slots_) demote_list(archived.checkpoints);
     for (auto& slot : cuda_slots_) if (slot) demote_list(slot->checkpoints);
+    demoted.clear();  // Do not keep charges alive when spill retries evict a history.
 
     const auto spill_all = [&] {
         std::vector<CudaKvPool::Table*> tables;
@@ -955,7 +966,7 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
         }
         const int keep_tokens = best->tokens;
         SnapshotStage staged;
-        if (best->snapshot->on_nvme() && !staged.read(*best->snapshot)) {
+        if (best->snapshot->on_nvme() && !staged.read(*best->snapshot, *this)) {
             clear_cuda_history();
             trim_qsa_backing(slot, 0);
             return false;
@@ -1016,9 +1027,11 @@ size_t CudaSessionManager::lease_backing_pages(uint64_t order, size_t pages, boo
 }
 
 bool CudaSessionManager::reserve_lease_backing(uint64_t order, size_t pages, bool may_spill, size_t page_bytes) {
-    if (!page_bytes || !cuda_kv_pool_.vram_budget_bytes()) return true;
-    return lease_backing_pages(order, pages, may_spill) <=
-        fit_offload::add(cuda_kv_pool_.vram_budget_bytes() / page_bytes, cuda_kv_pool_.host_budget_bytes() / page_bytes);
+    if (!page_bytes || !cuda_kv_pool_.vram_budget_bytes())
+        return cuda_kv_pool_.reserve_lease_pages(0, page_bytes);
+    const auto peak = lease_backing_pages(order, pages, may_spill);
+    const auto gpu = cuda_kv_pool_.vram_budget_bytes() / page_bytes;
+    return cuda_kv_pool_.reserve_lease_pages(peak - std::min(peak, gpu), page_bytes);
 }
 
 std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const int32_t> reusable_prompt,
@@ -1133,6 +1146,7 @@ void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
     leased_pages_ -= std::exchange(slot.leased_pages, 0);
     --num_leases_;
     slot.last_used = ++slot_clock_;
+    if (cuda_kv_pool_.lease_pages()) reserve_lease_backing(0, 0, false, cuda_kv_page_bytes());
     if (!keep_prefix) {
         cuda_kv_pool_.truncate(slot.pages, 0);
         trim_qsa_backing(slot, 0);
@@ -1762,7 +1776,13 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         copy_snapshot(device_dst, cudaMemcpyDeviceToDevice);
     } else if (payload_bytes) {
         auto* host_dst = allocate_host_checkpoint(*snapshot, logits_only ? nullptr : &slot,
-            kind == CheckpointKind::intermediate ? 0 : tokens);
+            kind == CheckpointKind::intermediate ? 0 : tokens, keep_pinned);
+        if (trace_cuda_prefix() && kind != CheckpointKind::intermediate) {
+            const auto& credit = cuda_kv_pool_.checkpoints();
+            std::clog << "CUDA prefix host snapshot: tokens=" << tokens << " bytes=" << snapshot->total_bytes()
+                      << " saved=" << (host_dst != nullptr) << " used=" << credit.used()
+                      << " target=" << credit.target << " borrowed=" << credit.borrowed() << '\n';
+        }
         if (!host_dst) return;
         copy_snapshot(host_dst, cudaMemcpyDeviceToHost);
         ctx.synchronize();
@@ -2213,7 +2233,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     if (trim_qsa_backing(slot, length, &ctx) && has_elastic_vmm_pools())
         promote_cuda_expert_slabs(ctx, length, weights_.borrowable_experts(), true);
     SnapshotStage staged;
-    if (best.snapshot && best.snapshot->on_nvme() && !staged.read(*best.snapshot)) {
+    if (best.snapshot && best.snapshot->on_nvme() && !staged.read(*best.snapshot, *this)) {
         prefix = 0;
         truncate(0);
         best.snapshot.reset();
@@ -2267,7 +2287,7 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
     return {.requested_kv_bytes = requested_kv_budget_, .releasable_session_bytes = releasable,
             .commitment_tokens = kv_commitment_tokens_, .slots = num_slots(),
             .host_kv_budget_bytes = cuda_kv_pool_.host_budget_bytes(),
-            .host_checkpoint_budget_bytes = host_checkpoint_budget_bytes_,
+            .host_checkpoint_budget_bytes = cuda_kv_pool_.checkpoints().target,
             .adaptive_host_budget = adaptive_host_budget_,
             .gdn_state_dtype = gdn_state_dtype_};
 }
@@ -2294,7 +2314,7 @@ void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitmen
         if (!nvme_kv_override_)
             cuda_kv_pool_.set_kv_nvme_budget_bytes(allow_nvme && *budget.host_kv_bytes > 0 ? size_t{8} << 30 : 0);
     }
-    if (budget.host_checkpoint_bytes) host_checkpoint_budget_bytes_ = *budget.host_checkpoint_bytes;
+    if (budget.host_checkpoint_bytes) cuda_kv_pool_.checkpoints().target = *budget.host_checkpoint_bytes;
     if (budget.host_pinned_bytes) host_pinned_budget_bytes_ = *budget.host_pinned_bytes;
     graph_reserve_bytes_ = budget.graph_bytes;
     may_evict_paused_cuda_slots_ = true;
@@ -2302,6 +2322,8 @@ void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitmen
 
 void CudaSessionManager::start_sessions(DType dtype, size_t slab_count) {
     cuda_kv_dtype_ = dtype;
+    const auto reserve = static_cast<size_t>(std::max(0, weights_.config().moe.ram_reserve_mib)) << 20;
+    cuda_kv_pool_.set_host_reserve_bytes(reserve);
     elasticity_ = {};
     if (slab_count) expert_slabs_.resize(slab_count);
     cuda_slots_[0] = make_cuda_session();

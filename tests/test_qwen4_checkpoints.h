@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 #include "test_temp_directory.h"
+#include "fusionrt/elastic_host_memory.h"
 
 namespace fusionrt::test {
 
@@ -240,6 +241,10 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     const auto final_logits = prefill(final_prompt, static_cast<int>(continued.size()));
 
     cold.prefill_cached_cuda(ctx, continued, true, nullptr, nullptr, nullptr, nullptr, 0, embeds);
+    // The synthetic INT_MAX reserve forces the planner to keep recurrent state
+    // on device. Supply exactly the independent KV allowance above that reserve.
+    CudaReviewTestAccess::set_kv_available_bytes(cold,
+        (static_cast<size_t>(keep_checkpoint_on_device.moe.ram_reserve_mib) + 2) << 20);
     cold.sleep_cuda(ctx);
     const auto no_host_room = cold.cuda_cache_memory();
     if (!cold.wake_cuda(ctx) || no_host_room.host_ssm_bytes || !no_host_room.host_kv_pages)
@@ -341,6 +346,28 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     compare_graph(wide_image);
     compare_graph({});
     compare_graph(embeds);
+
+    // Force the same failure mode as an oversized pooled QSA prefix without
+    // constructing a million-token fixture. Never override live RAM pressure.
+    constexpr size_t room = 2 * 1024 * 1024;
+    limited.reset_kv_and_state(ctx);
+    budget = 1;
+    limited.set_kv_host_budget_bytes(room);
+    request(0);
+    request(0);
+    if (limited.cuda_cache_memory().host_ssm_bytes)
+        throw std::runtime_error("An explicit Host KV budget was borrowed for QSA");
+    limited.enable_adaptive_host_cache(true);
+    CudaReviewTestAccess::set_kv_available_bytes(limited, elastic_host::pageable_l2_floor_bytes());
+    request(0);
+    if (limited.cuda_cache_memory().host_ssm_bytes)
+        throw std::runtime_error("QSA borrowed during RAM pressure");
+    CudaReviewTestAccess::set_kv_available_bytes(limited, std::numeric_limits<size_t>::max());
+    request(0);
+    const auto held = limited.cuda_cache_memory().host_ssm_bytes;
+    if (held <= budget || held > room + budget)
+        throw std::runtime_error("QSA did not borrow within the automatic KV budget");
+    request(static_cast<int>(history.size()));
 
     // Isolate the malformed checkpoint from valid shorter prefixes in the other model.
     CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(ctx, cold, left, embeds);

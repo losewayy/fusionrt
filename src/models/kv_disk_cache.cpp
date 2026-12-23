@@ -15,6 +15,7 @@
 #include <memory>
 #include <utility>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 
 #ifdef _WIN32
@@ -375,7 +376,7 @@ bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint6
     auto transfer = std::make_shared<Transfer>();
     auto pending = std::async(std::launch::async,
         [transfer, dir = directory_, budget = budget_, threshold = min_tokens_, key, page_bytes, page_count,
-         mtp_valid, ids = std::vector<int32_t>(tokens.begin(), tokens.end()), cp = std::move(checkpoints)]() {
+         mtp_valid, ids = std::vector<int32_t>(tokens.begin(), tokens.end()), cp = std::move(checkpoints)]() mutable {
             bool result = false;
             try {
                 KvDiskCache writer(dir, budget, threshold);
@@ -400,6 +401,7 @@ bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint6
             } catch (const std::exception&) {
                 result = false;
             }
+            cp.clear();  // The completed future may stay indexed after the writer exits.
             {
                 const std::lock_guard lock(transfer->mutex);
                 transfer->consumer_done = true;
@@ -507,7 +509,8 @@ bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_
     return true;
 }
 
-bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints, const ConsumePage& consume) const {
+bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints, const ConsumePage& consume,
+                       const ReserveCheckpoint& reserve) const {
 #ifdef _WIN32
     // Windows reads the packed checkpoints and pages in order. Hint at
     // sequential access while allowing an atomic cache replacement or eviction.
@@ -562,6 +565,13 @@ bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints,
         const auto payload = c.ssm + c.logits + c.mtp + c.qsa;
         consumed += meta.size() + uint64_t{tails} * sizeof(TailRecord) + payload;
         if (consumed > h.checkpoint_bytes) return false;
+        if (reserve) {
+            c.host_ticket = reserve(static_cast<size_t>(payload), tails);
+            // Propagate a resource failure, not a corrupt-file result: keep
+            // this entry indexed for the next, less constrained request.
+            if (!c.host_ticket) throw std::runtime_error("Insufficient host budget for disk checkpoint");
+        }
+        c.tail_rope.reserve(tails);
         for (uint32_t j = 0; j < tails; ++j) {
             TailRecord bytes{};
             if (!read(bytes)) return false;
