@@ -482,22 +482,28 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          DraftProvider* draft, CudaPrefillProgress* progress) {
     // Admission covers the whole turn. Map KV and side state only through
     // this phase, and release all borrowed expert windows before growing.
+    std::optional<ImagePrefillSuffix> suffix;
     if (use_fused && !capture_mtp_hidden_ && !sizing_workspace_ && !layer_trace && !op_trace &&
-        !replay && !ctx.moe_route_trace && inputs_embeds.empty() && !rope_offset &&
+        !replay && !ctx.moe_route_trace &&
         !weights_.loop_plan().enabled()) {
+        const auto images = inputs_embeds;
+        const int origin = start_pos;
+        const int initial_offset = rope_offset;
         while (count > 0) {
             int rows = sessions_.elastic_prefill_rows(start_pos, count);
             if (rows >= count) break;
-            if (save_prefix_checkpoints && prefix_anchor_tokens > start_pos + rows &&
+            if (inputs_embeds.empty() && save_prefix_checkpoints && prefix_anchor_tokens > start_pos + rows &&
                 prefix_anchor_tokens - start_pos - rows < kWindowPrefillRows / 2)
                 rows = std::min(count, prefix_anchor_tokens - start_pos);
-            if (rows == count) break;
+            const auto phase = image_prefill_phase(inputs_embeds, count, rows);
+            rows = phase.rows;
+            if (rows == count) break; // A leading image includes the final logits row.
             const bool anchor = save_prefix_checkpoints && prefix_anchor_tokens > start_pos &&
                                 prefix_anchor_tokens <= start_pos + rows;
             const bool skip = draft && draft->window_size() > 0 && count - rows >= draft->window_size();
             execute_prefill_phase(ctx, token_ids, rows, start_pos, use_fused, nullptr, nullptr, false,
-                                  anchor, {}, cancel, nullptr, false, prefix_anchor_tokens, nullptr,
-                                  0, skip ? nullptr : draft, progress);
+                                  anchor, phase.spans, cancel, nullptr, false, prefix_anchor_tokens, nullptr,
+                                  rope_offset, skip ? nullptr : draft, progress);
             if (skip) draft->skip_prefill(start_pos, rows, {token_ids, static_cast<size_t>(rows)});
             weights_.finish_moe_async_step(ctx, true);
             start_pos += rows;
@@ -505,6 +511,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             count -= rows;
             if (anchor && start_pos == prefix_anchor_tokens)
                 save_prefix_checkpoint(ctx, start_pos, nullptr, true);
+            if (!inputs_embeds.empty()) {
+                // Always rebase from the original suffix. Earlier cached
+                // images are already accounted for in initial_offset.
+                suffix.emplace(images, start_pos - origin);
+                inputs_embeds = suffix->spans;
+                rope_offset = initial_offset + suffix->rope_offset;
+            }
         }
     }
     execute_prefill_phase(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, compute_logits,
@@ -598,7 +611,9 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
     const double cpu_bw = std::max(1.0, ctx.cost_hardware().cpu_q4_gemv_gbps);
     const double pcie_bw = std::max(1.0, ctx.cost_hardware().pcie_h2d_gbps);
     const int cpu_passes = group_width > 0 ? (1 + (count - 1) / group_width) : 2;
-    const bool shared_text_window = inputs_embeds.empty() && !rope_offset &&
+    // A cached image leaves only a scalar rotary offset. These text paths
+    // pass it through to attention; no image mask or DeepStack rows remain.
+    const bool shared_text_window = inputs_embeds.empty() &&
         (!layered || (cpu_passes > 1) || (pcie_bw > cpu_bw)) && count >= minimum &&
         !pools.empty() && std::ranges::all_of(pools, [](const auto& p) { return p && p->readonly_cache; });
     const bool allow_prefill_windows = !loop_enabled &&
@@ -606,7 +621,7 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
         !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed));
     const auto ranked_mode = qwen4_prefill::ranked_prompt(pools);
     const bool ranked_chunks = !loop_enabled && layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
-        !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
+        !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !layer_trace && !op_trace &&
         ranked_mode != qwen4_prefill::RankedPrompt::Disabled;
     const bool group_prompt = !loop_enabled && ranked_chunks && !capture_mtp_hidden_ && !pa.enabled &&
         capacity >= 2 * CudaPromptGroup::tile && (!draft || draft->window_size() >= count) &&
@@ -647,7 +662,7 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
         return pos;
     };
     if (safe_boundary(prefix_anchor_tokens) != prefix_anchor_tokens) prefix_anchor_tokens = 0;
-    if (lean_checkpoints && count >= kWindowPrefillRows &&
+    if (lean_checkpoints && inputs_embeds.empty() && !rope_offset && count >= kWindowPrefillRows &&
         prefix_anchor_tokens > start_pos && prefix_anchor_tokens < end &&
         (prefix_anchor_tokens - start_pos) < kWindowPrefillRows / 2) {
         prefix_anchor_tokens = 0;
@@ -814,7 +829,8 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                 // Only the final unreserved tile after an explicit checkpoint
                 // can share this sweep. Leave the live logits row untouched.
                 const int suffix_rows = end - checkpoint;
-                if (target_rows == count && start_pos == 0 && use_fused && !compute_logits && !sizing_workspace_ &&
+                if (inputs_embeds.empty() && !rope_offset &&
+                    target_rows == count && start_pos == 0 && use_fused && !compute_logits && !sizing_workspace_ &&
                     !pa.enabled && !qwen4_prefill::enabled() && save_prefix_checkpoints &&
                     checkpoint == prefix_anchor_tokens && checkpoint > kMoePrefillUntiledRows &&
                     suffix_rows >= std::max(qwen4_prefill::kCheckpointRows, minimum) &&
@@ -860,16 +876,17 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                 target -= step;
             }
         }
-        if (!pool_entered && sessions_.has_elastic_vmm_pools() && inputs_embeds.empty() && !rope_offset) {
+        if (!pool_entered && sessions_.has_elastic_vmm_pools()) {
             // Before falling back to eager rows, trade overlap for fewer
-            // full scans of the expert bank. Keep the same physical tiles.
+            // full scans of the expert bank. Positions stay in the original
+            // arena and offset-aware residuals keep the FP32 layout above.
             for (int rows = kMoePrefillUbatchMax; rows > capacity && rows >= kWindowPrefillRows; rows /= 2) {
                 if (rows <= count && try_sweep_impl(rows, false, false, true)) break;
             }
         }
     }
     if (!pool_entered && !layered && !ordered_layers.empty() && std::max(count, logical_rows) > capacity &&
-        !capture_mtp_hidden_ && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {
+        !capture_mtp_hidden_ && !layer_trace && !op_trace && inputs_embeds.empty()) {
         layer_plan = plan_cuda_layer_prefill(ws);
         if (!layer_plan.empty()) {
             const int target_tile = std::min(eager.rows, kMoePrefillLayerTileRows);
@@ -1022,7 +1039,7 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
             }
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
-                position, rows, layer_tile, last && compute_logits, cancel, progress);
+                position, rows, layer_tile, last && compute_logits, cancel, progress, rope_offset);
         } else if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
@@ -1190,9 +1207,11 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
             ? prefix_anchor_tokens - start_pos : 0;
         const auto plan = image_prefill_plan(inputs_embeds, count, anchor, kWindowPrefillRows, kKvPageTokens);
         const auto consume = [&](int rows, std::span<const InputEmbedding> images) {
+            const bool skip = draft && draft->window_size() > 0 && count - rows >= draft->window_size();
             execute_prefill_chunks(ctx, token_ids, rows, start_pos, use_fused, nullptr, nullptr, false,
                                    save_prefix_checkpoints, images, cancel, nullptr, false, prefix_anchor_tokens,
-                                   nullptr, rope_offset, draft, progress);
+                                   nullptr, rope_offset, skip ? nullptr : draft, progress);
+            if (skip) draft->skip_prefill(start_pos, rows, {token_ids, static_cast<size_t>(rows)});
             weights_.finish_moe_async_step(ctx, true);
             token_ids += rows;
             start_pos += rows;
@@ -1206,9 +1225,8 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
             media.emplace(inputs_embeds, plan.text);
             inputs_embeds = media->spans;
         }
-        // The final text tokens need logits, but do not justify another
-        // complete sweep of the expert bank. Retain a checkpoint after the
-        // image and return the borrowed scratch before handling the tail.
+        // Return the borrowed scratch and retain a checkpoint after the image.
+        // The remaining text can be a short logits tail or a long continuation.
         if (plan.media) {
             consume(plan.media, inputs_embeds);
             inputs_embeds = {};

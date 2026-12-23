@@ -467,6 +467,45 @@ void test_vision_feature_hash_cpu() {
     check(suffix.spans.size() == 2 && suffix.spans[0].start == 6 && suffix.spans[0].content_hash == multi &&
               suffix.spans[1].start == 14 && !suffix.spans[1].content_hash.has_value(),
           "ImagePrefillSuffix failed to preserve content_hash");
+    // A slot may yield on any row budget, but never expose partial image
+    // state. Check every candidate anchor, including both image interiors.
+    auto media = spans;
+    const std::array deepstack{dummy_rows};
+    media[1].deepstack = deepstack;
+    constexpr int length = 26;
+    const auto whole = image_rope_positions(0, length, media);
+    for (int budget = 1; budget <= length; ++budget) for (int anchor = 0; anchor <= length; ++anchor) {
+        int seen = 0;
+        for (int pos = 0; pos < length;) {
+            const ImagePrefillSuffix rest(media, pos);
+            const auto phase = image_prefill_phase(rest.spans, length - pos, budget, anchor - pos);
+            const int end = pos + phase.rows;
+            check(phase.rows > 0 && end <= length, "Image phase made no progress or exceeded the prompt");
+            check(phase.rows <= budget || (phase.spans.size() == 1 && phase.spans.front().start == 0 &&
+                  phase.rows == phase.spans.front().rows.shape[0]), "Only a leading image may exceed a slot quantum");
+            const auto inside = [](int n) { return (10 < n && n < 14) || (18 < n && n < 22); };
+            check(!inside(end) && (inside(anchor) || anchor <= pos || anchor >= end),
+                  "Phase crossed a valid checkpoint or cut an image");
+            for (const auto& image : phase.spans) {
+                check(seen < 2 && image.start + pos == media[seen].start &&
+                      image.start + image.rows.shape[0] <= phase.rows &&
+                      image.bidirectional == media[seen].bidirectional &&
+                      image.content_hash == media[seen].content_hash &&
+                      image.deepstack.data() == media[seen].deepstack.data(), "Image phase lost mask, identity or features");
+                ++seen;
+            }
+            const auto sliced = image_rope_positions(pos, phase.rows, phase.spans, rest.rope_offset);
+            for (int row = 0; row < phase.rows; ++row) {
+                const int text = pos + row + rest.rope_offset;
+                const auto coords = sliced.empty() ? std::array<int32_t, 4>{text, text, text, text} : sliced[row];
+                check(coords == whole[pos + row], "A phase changed M-RoPE coordinates");
+            }
+            pos = end;
+        }
+        check(seen == 2, "A phase lost or repeated an image");
+    }
+    const auto plan = image_prefill_plan(media, 64, 16, 32, 8);
+    check(plan.media == 22 && !plan.text, "A long text continuation must leave the image pass");
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA

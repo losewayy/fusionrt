@@ -1340,6 +1340,8 @@ void test_stage7b_cuda_vision() {
         opts.on_token = [&](int32_t id) { ids.push_back(id); return true; };
         GenerationStats stats;
         auto step = serving.serve_cuda_steps(ctx, p.tokens, 6, false, stats, opts);
+        if (&p == &a && (step() != GenerationProgress::more || seen_cached >= 0 || !ids.empty()))
+            throw std::runtime_error("A multi-slot image request must yield before the oversized image");
         for (auto progress = step(); progress != GenerationProgress::done; progress = step()) {
             if (progress == GenerationProgress::waiting) throw std::runtime_error("Vision serve turn failed to lease");
         }
@@ -1355,6 +1357,68 @@ void test_stage7b_cuda_vision() {
     if (!std::equal(warm.begin(), warm.end(), cold.begin() + followup.tokens.size()))
         throw std::runtime_error("Vision serve suffix changed generated tokens");
     run(b, image_start);
+    {
+        std::atomic_bool stop{false};
+        GenerationOptions cancelled;
+        cancelled.inputs_embeds = a.inputs_embeds;
+        cancelled.cancel = &stop;
+        GenerationStats stats;
+        auto step = serving.serve_cuda_steps(ctx, a.tokens, 2, false, stats, cancelled);
+        if (step() != GenerationProgress::more || stats.generated_tokens)
+            throw std::runtime_error("The pending image must remain cancellable at a text boundary");
+        stop.store(true);
+        if (step() != GenerationProgress::done || !stats.cancelled || stats.generated_tokens)
+            throw std::runtime_error("Cancelled image prefill must release its lease before decode");
+    }
+    {
+        // Rebase a second image and an image-free suffix on a different slot
+        // quantum than the cold physical tiles. The anchor lies inside image 1.
+        auto grid = cfg;
+        grid.dense.mrope_sections = {4, 6, 6};
+        grid.deepstack_layers = 1;
+        FusionModel multi(grid);
+        multi.set_num_slots(2);
+        multi.init_synthetic(ctx, 71);
+        ctx.set_prefill_batch(3);
+        const std::array features{a.inputs_embeds[0].rows};
+        const std::array<InputEmbedding, 2> spans{{
+            {2, a.inputs_embeds[0].rows, false, {}, 2, 2, features},
+            {9, b.inputs_embeds[0].rows, false, {}, 2, 2, features}}};
+        const std::vector<int32_t> tokens{1, 4, 2, 2, 2, 2, 5, 6, 7, 2, 2, 2, 2, 8, 9, 10, 11};
+        GenerationOptions opts;
+        opts.inputs_embeds = spans;
+        const auto expected = multi.generate_cuda(ctx, tokens, 6, true, false, nullptr, false, 0, -1, opts);
+        opts.reuse_prefix = true;
+        opts.prefix_anchor_tokens = 4;
+        // A physical tile can end inside a causal image. Interrupt image 2
+        // there: only the complete first image and following text are reusable.
+        const int second = spans[1].start;
+        {
+            std::atomic_bool stop{false};
+            auto interrupted = opts;
+            interrupted.cancel = &stop;
+            interrupted.on_prefill_progress = [&](int cached, int completed, double) {
+                const int pos = cached + completed;
+                if (pos > second && pos < second + spans[1].rows.shape[0]) stop.store(true);
+            };
+            GenerationStats interrupted_stats;
+            auto phase = multi.serve_cuda_steps(ctx, tokens, 6, false, interrupted_stats, interrupted);
+            while (phase() == GenerationProgress::more) {}
+            if (!stop.load() || !interrupted_stats.cancelled || interrupted_stats.generated_tokens)
+                throw std::runtime_error("Cancelling inside the second image must drain before decode");
+        }
+        int reused = -1;
+        opts.on_prefill = [&](int, int cached) { reused = cached; return true; };
+        auto actual = tokens;
+        opts.on_token = [&](int32_t id) { actual.push_back(id); return true; };
+        GenerationStats stats;
+        auto step = multi.serve_cuda_steps(ctx, tokens, 6, false, stats, opts);
+        while (step() == GenerationProgress::more) {}
+        if (reused != second)
+            throw std::runtime_error("Retry must preserve complete images but never use a partially filled image");
+        if (actual != expected || stats.generated_tokens != 6)
+            throw std::runtime_error("Sliced image prefill changed the M-RoPE/DeepStack continuation");
+    }
     std::cout << "  [PASS] mmproj prefill and leased CUDA generation: image cache parity and invalidation\n";
 }
 

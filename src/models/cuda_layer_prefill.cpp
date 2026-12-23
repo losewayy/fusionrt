@@ -88,7 +88,8 @@ std::vector<CudaIRSegment> plan_cuda_layer_prefill(CudaIRWorkspace& workspace) {
 void execute_cuda_layer_prefill(CudaContext& ctx, CudaIRWorkspace& workspace, const CudaSessionManager& sessions,
                                 std::span<const CudaIRSegment> segments, Tensor& hidden, const Tensor& ids,
                                 Tensor& logits, int position, int rows, int tile_rows,
-                                bool compute_logits, const std::atomic_bool* cancel, CudaPrefillProgress* progress) {
+                                bool compute_logits, const std::atomic_bool* cancel, CudaPrefillProgress* progress,
+                                int rope_offset) {
     const auto& graph = *workspace.plan_graph;
     const auto& weights = *workspace.weights;
     workspace.dsa_keys = &sessions.dsa_keys();
@@ -108,7 +109,8 @@ void execute_cuda_layer_prefill(CudaContext& ctx, CudaIRWorkspace& workspace, co
             execute_ir_graph_cuda(graph, workspace, ctx, residual, ids.slice_dim0(row, count), logits,
                 count, position + row, position + row, nullptr, nullptr, weights.dense_layers(),
                 weights.gdn_layers(), sessions.kv(), sessions.gdn(), weights.moe_layers(), true,
-                nullptr, nullptr, nullptr, compute_logits && !routed && tile.last, false, &segment);
+                nullptr, nullptr, nullptr, compute_logits && !routed && tile.last, false, &segment,
+                nullptr, nullptr, nullptr, CudaIRVision{nullptr, rope_offset, {}, 0});
         }
         if (progress) progress->layer(ctx.stream(), rows, ++layers, static_cast<int>(segments.size()));
     }

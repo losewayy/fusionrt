@@ -55,9 +55,41 @@ inline ImagePrefillPlan image_prefill_plan(std::span<const InputEmbedding> image
     const int media = end - text;
     // The workspace planner can tile a single logical pass. A tile boundary
     // inside an image does not require another transfer of the expert bank.
-    const bool whole = media >= window / 2 &&
-        count > end && count - end < page && (anchor <= text || anchor >= end);
+    // Isolate a long causal continuation too: it can borrow the normal text
+    // workspace even when the image itself is too short for a window.
+    const int tail = count - end;
+    const bool whole = tail >= window || (tail > 0 && media >= window / 2 &&
+                                          tail < page && (anchor <= text || anchor >= end));
     return {text, whole ? media : 0};
+}
+
+// A scheduling boundary must also be a valid cache/rollback boundary.
+// Do not expose a partially consumed image even if its attention is causal.
+// A leading image wider than the requested quantum is one logical unit;
+// the executor still tiles its physical work and validates bidirectional masks.
+struct ImagePrefillPhase {
+    int rows;
+    std::span<const InputEmbedding> spans;
+};
+
+inline ImagePrefillPhase image_prefill_phase(std::span<const InputEmbedding> images, int remaining,
+                                             int budget, int anchor = 0) {
+    int rows = std::min(remaining, std::max(1, budget));
+    size_t included = 0;
+    for (const auto& image : images) {
+        if (anchor > 0 && anchor <= image.start) rows = std::min(rows, anchor);
+        if (image.start >= rows) break;
+        const int end = image.start + static_cast<int>(image.rows.shape[0]);
+        if (anchor > image.start && anchor < end) anchor = 0;
+        if (end > rows && image.start > 0) {
+            rows = image.start;
+            break;
+        }
+        ++included;
+        rows = std::max(rows, end);
+    }
+    if (anchor > 0) rows = std::min(rows, anchor);
+    return {rows, images.first(included)};
 }
 
 struct ImagePrefillSuffix {

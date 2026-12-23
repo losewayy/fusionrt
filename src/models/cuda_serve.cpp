@@ -234,17 +234,18 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     // A full GDN checkpoint contains the last logits, including for a forked prefix.
                     executor_->ensure_kv(ctx, turn.pos, turn.pos);
                 } else {
-                    // Preserve image span/bidirectional semantics. Single-slot turns run all
-                    // prefill chunks inside one CudaExpertPrefillPhase to avoid repeated
-                    // MoE borrow/restore cycles; multi-slot turns yield between chunks.
+                    // Yield only at a complete image or text boundary. Future
+                    // images must not write positions outside this turn's tile.
                     const ImagePrefillSuffix suffix(opts.inputs_embeds, turn.pos);
-                    const bool yield_chunks = suffix.spans.empty() && sessions_->num_slots() > 1;
-                    int rows = yield_chunks ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
+                    const bool yield_chunks = sessions_->num_slots() > 1;
+                    const int budget = yield_chunks ? executor_->prefill_batch_limit(ctx) : left;
                     const bool has_anchor = yield_chunks && turn.reuse() && sessions_->needs_checkpoint() &&
                         opts.prefix_anchor_tokens > turn.pos && opts.prefix_anchor_tokens < stats.prompt_tokens;
-                    if (has_anchor) rows = std::min(rows, opts.prefix_anchor_tokens - turn.pos);
+                    const auto phase = image_prefill_phase(suffix.spans, left, budget,
+                        has_anchor ? opts.prefix_anchor_tokens - turn.pos : 0);
+                    const int rows = phase.rows;
                     executor_->execute_prefill_chunks(ctx, turn.tokens.data() + turn.pos, rows, turn.pos, true,
-                        nullptr, nullptr, rows == left, turn.reuse() && sessions_->needs_checkpoint(), suffix.spans,
+                        nullptr, nullptr, rows == left, turn.reuse() && sessions_->needs_checkpoint(), phase.spans,
                         opts.cancel, nullptr, false, opts.prefix_anchor_tokens, nullptr, suffix.rope_offset,
                         nullptr, turn.progress.enabled());
                     turn.pos += rows;
@@ -256,6 +257,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     }
                     if (rows < left) {
                         ctx.synchronize();
+                        weights_->finish_moe_async_step(ctx, false);
                         stats.prefill_ms += elapsed_ms(start);
                         return Progress::more;
                     }

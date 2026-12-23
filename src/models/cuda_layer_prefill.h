@@ -22,7 +22,8 @@ size_t cuda_layer_prefill_scratch_bytes(const CudaModelWeights&, int logical_row
 void execute_cuda_layer_prefill(CudaContext&, CudaIRWorkspace&, const CudaSessionManager&,
                                 std::span<const CudaIRSegment>, Tensor& hidden, const Tensor& ids,
                                 Tensor& logits, int position, int rows, int tile_rows,
-                                bool compute_logits, const std::atomic_bool* cancel, CudaPrefillProgress* progress);
+                                bool compute_logits, const std::atomic_bool* cancel, CudaPrefillProgress* progress,
+                                int rope_offset = 0);
 
 }  // namespace fusionrt
 #endif
