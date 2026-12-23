@@ -55,9 +55,17 @@ struct PinL2TierBudgets {
 struct PinL2Share {
     size_t cold = 0, tail = 0, all_cold = 0, all_tail = 0;
     size_t user_cap = std::numeric_limits<size_t>::max();
+    size_t swap_wave = 0;
 
     PinL2Share observed(size_t own, size_t total) const noexcept {
-        return {cold, tail + own, all_cold, all_tail + total, user_cap};
+        return {cold, tail + own, all_cold, all_tail + total, user_cap, swap_wave};
+    }
+
+    // A promotion can evict at most one L1 expert. Preserve the full cold
+    // complement first. Cold rows can use ordinary pages, but simultaneous
+    // D2H copies each need a distinct pinned destination until completion.
+    size_t swap_slots(size_t slots, size_t pins, size_t missing_cold) const noexcept {
+        return std::min({swap_wave, slots - std::min(slots, missing_cold), pins});
     }
 
     size_t bytes(size_t budget) const noexcept {
@@ -140,6 +148,26 @@ inline PinL2TierBudgets pin_l2_tier_budgets(size_t available, size_t floor,
     return pin_l2_tier_budgets(available, floor, floor, pinned_cap, total_cap);
 }
 
+inline size_t pin_l2_user_limit(int gib) noexcept {
+    return gib < 0 ? std::numeric_limits<size_t>::max() : static_cast<size_t>(gib) << 30;
+}
+
+// Each promotion can return one resident victim. Both static and elastic
+// pools have at most one wave in flight, bounded by the issuing scheduler.
+inline size_t pin_l2_swap_slots(size_t cold, size_t resident, size_t layers,
+                                size_t per_layer, size_t max_moves) noexcept {
+    const size_t pairs = std::min({cold, resident, max_moves});
+    return per_layer && layers > pairs / per_layer ? pairs : layers * per_layer;
+}
+
+inline PinL2TierBudgets pin_l2_static_room(size_t available, int ram_reserve_mib, int pin_l2_gib,
+                                          size_t pin_room, size_t owned_bytes = 0) noexcept {
+    const auto floor = compute_pin_l2_floor_bytes(ram_reserve_mib);
+    const auto pageable = std::min(floor, compute_pageable_l2_floor_bytes(ram_reserve_mib));
+    const auto limit = pin_l2_user_limit(pin_l2_gib);
+    return pin_l2_tier_budgets(available, floor, pageable, pin_room, limit - std::min(limit, owned_bytes));
+}
+
 // A prefetched window may fault its full payload into the working set.
 inline bool fits_prefetched_window(size_t available, size_t floor, size_t window) noexcept {
     return available > floor && window <= available - floor;
@@ -220,7 +248,6 @@ class ElasticPinnedL2 {
 public:
     static constexpr int kSlabSlots = 128;
     static constexpr int kTrickleSlabSlots = 16;
-    static constexpr int kSwapSpareSlots = 16;
 
     struct Slab {
         int slot_begin = 0;
@@ -401,9 +428,9 @@ private:
     bool launch(std::vector<PinL2Candidate> candidates, Slab* upgrade = nullptr);
     void register_slab(Slab& slab);
     bool pin_room(size_t bytes) const;
-    size_t refill_bytes(size_t available) const noexcept;
+    size_t refill_bytes(size_t available) const;
     void install_spares(Slab spare_slab);
-    bool allocate_spares(Slab& slab, int device, size_t gate, size_t up, size_t down);
+    size_t allocate_spares(size_t slots, size_t pins, size_t missing_cold);
     bool spare_busy_locked() const;
     PinL2Pressure pressure_locked(size_t available, bool simulated) const;
     bool trim_due(size_t available, bool simulated) const;
@@ -465,7 +492,7 @@ private:
     std::vector<const uint8_t*> down_ptrs_;
     std::vector<std::atomic<uint8_t>> slot_pinned_;
     // Number of subsequent slots in the same allocation, published with map_.
-    static_assert(std::max({kSlabSlots, kTrickleSlabSlots, kSwapSpareSlots}) - 1 <= std::numeric_limits<uint8_t>::max());
+    static_assert(std::max(kSlabSlots, kTrickleSlabSlots) - 1 <= std::numeric_limits<uint8_t>::max());
     std::vector<uint8_t> slab_tail_;
     std::vector<int32_t> slot_to_gid_;
     std::jthread worker_;

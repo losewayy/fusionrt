@@ -2,6 +2,7 @@
 #include "loop_plan.h"
 #include "cuda_weight_layout.h"
 #include "cuda_expert_cache.h"
+#include "cuda_elastic_pinned_l2.h"
 #include "../cuda/vmm_elastic_kv.h"
 #include "expert_store.h"
 #include "cuda_memory_budget.h"
@@ -1077,8 +1078,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         trunk_experts_gpu < trunk_experts_total) {
         built_arena = build_placement_arena(raw.cfg.moe, costs, heat, moe_layer_ids, experts_per_layer,
             raw.cfg.gpu_experts, trunk_experts_gpu, choice.ranked_experts, fprof_prior_arena.get(), persist_heat_profile,
-            mapped_experts && (arena_cross_layer || encoded_experts), reclaimable_raw_heap,
-            offload_tok_emb ? tok_emb_bytes : 0, report);
+            override_count < 0 && raw.cfg.moe.pin_l2_gib != 0 &&
+                !(mapped_experts && (arena_cross_layer || encoded_experts)), reclaimable_raw_heap,
+            offload_tok_emb && !gather_tok_emb ? tok_emb_bytes : 0, report);
     }
     // Failure to seed the global heat table may fall back to per-bucket
     // rankings. It cannot turn a committed VMM loan into fixed allocations.

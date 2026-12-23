@@ -78,7 +78,7 @@ std::shared_ptr<GlobalExpertArena> build_placement_arena(
     const MoEConfig& config, std::span<const MoeLayerCost> costs, std::span<const MoeLayerHeat> heat,
     std::span<const int> moe_layer_ids, int experts_per_layer, std::span<const int> placements,
     int experts_gpu, std::span<const std::vector<int32_t>> ranked_experts, const GlobalExpertArena* fprof_prior_arena,
-    bool persist_heat_profile, bool readonly_host_source, size_t reclaimable_raw_heap,
+    bool persist_heat_profile, bool materialize_l2, size_t reclaimable_raw_heap,
     size_t offloaded_embedding_bytes, CudaPlacementReport& report) {
     GlobalExpertArena::Config arena_config{};
     arena_config.num_layers = static_cast<int>(moe_layer_ids.size());
@@ -156,39 +156,30 @@ std::shared_ptr<GlobalExpertArena> build_placement_arena(
             }
         }
         size_t l2_bytes = 0;
-        size_t max_unit = 0;
         for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
             const auto& cost = costs[moe_layer_ids[a]];
             const int cold = experts_per_layer - std::min(placements[moe_layer_ids[a]], experts_per_layer);
             size_t unit = 0;
-            for (const auto bytes : cost.expert_tensor_bytes) unit += (bytes + 255) & ~size_t{255};
-            max_unit = std::max(max_unit, unit);
+            for (const auto bytes : cost.expert_tensor_bytes)
+                unit += materialize_l2 ? bytes : ((bytes + 255) & ~size_t{255});
             l2_bytes += unit * static_cast<size_t>(std::max(0, cold));
         }
-        const size_t raw_host_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
-        const size_t host_avail = raw_host_avail - std::min(raw_host_avail, offloaded_embedding_bytes);
-        if (readonly_host_source) {
-            // The mmap owns every CPU expert; the only pinned weight bytes
-            // belong to the model-wide staging cache, not the complement.
+        if (!materialize_l2) {
+            // Explicit layouts and mmap-backed elastic pools do not pre-pin
+            // the static complement. An elastic pool reports live usage later.
             report.expert_ssd_spill_bytes = l2_bytes;
-        } else if (host_avail > 0) {
-            const size_t ram_reserve = static_cast<size_t>(std::max(0, config.ram_reserve_mib)) << 20;
-            const size_t usable = host_avail - std::min(host_avail, ram_reserve);
-            // Allow page-locking up to 80% of usable host RAM for the L2 expert complement
-            // plus small exchange spare slots when available (avoiding arbitrary 3 GiB caps).
-            const auto pins = cuda_pinned_host_usage();
-            const size_t pin_headroom = pins.limit_bytes - pins.reserved_bytes;
-            // Capacity for decode bridge, session pages and loaders is not
-            // part of the legacy L2 complement.
-            constexpr size_t other_host_pins = size_t{512} << 20;
-            const size_t pinned_cap = std::min(usable - usable / 5,
-                pin_headroom - std::min(pin_headroom, other_host_pins));
-            const size_t spare = size_t{32} * max_unit;
-            report.l2_pinned_bytes = std::min(l2_bytes + spare, pinned_cap);
-            report.l2_pageable_bytes = std::min(l2_bytes, usable) - std::min(l2_bytes, report.l2_pinned_bytes);
-            report.expert_ssd_spill_bytes = l2_bytes - std::min(l2_bytes, usable);
         } else {
-            report.l2_pageable_bytes = l2_bytes;
+            // Placement can forecast reclaimed storage. Only the loader can
+            // spend actual headroom or allocate temporary exchange slots.
+            const auto available = fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap);
+            const auto pins = cuda_pinned_host_usage();
+            const auto room = pin_l2_static_room(available - std::min(available, offloaded_embedding_bytes),
+                config.ram_reserve_mib, config.pin_l2_gib,
+                pin_l2_room(std::numeric_limits<size_t>::max(), pins.limit_bytes,
+                            pins.reserved_bytes, offloaded_embedding_bytes));
+            report.l2_pinned_bytes = std::min(l2_bytes, room.pinned_bytes);
+            report.l2_pageable_bytes = std::min(l2_bytes, room.total_bytes) - report.l2_pinned_bytes;
+            report.expert_ssd_spill_bytes = l2_bytes - std::min(l2_bytes, room.total_bytes);
         }
         report.moe_global_arena = true;
         report.l1_expert_slots = arena.l1_slots();

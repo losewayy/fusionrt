@@ -1614,6 +1614,17 @@ void test_review_input_validation() {
             reject([&] { (void)cli::parse_integer(option, value); });
         if (cli::parse_integer(option, "4") != 4) throw std::runtime_error("CLI integer parser rejected a valid value");
     }
+    const auto check_units = [&]<size_t unit>(std::string_view option) {
+        constexpr size_t limit = std::min<size_t>(std::numeric_limits<int>::max(),
+                                                  std::numeric_limits<size_t>::max() / unit);
+        if (cli::parse_memory_units<unit>(option, "0") != 0 ||
+            static_cast<size_t>(cli::parse_memory_units<unit>(option, std::to_string(limit))) != limit)
+            throw std::runtime_error("CLI rejected a representable memory budget");
+        reject([&] { (void)cli::parse_memory_units<unit>(option, "-1"); });
+        reject([&] { (void)cli::parse_memory_units<unit>(option, std::to_string(limit + 1)); });
+    };
+    check_units.operator()<size_t{1} << 20>("--ram-reserve-mib");
+    check_units.operator()<size_t{1} << 30>("--pin-l2");
     cli::SpeculativeArgs speculative;
     if (!speculative.parse("--spec-ngram", "4")) throw std::runtime_error("Missing --spec-ngram");
     speculative.validate(true);

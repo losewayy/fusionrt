@@ -206,6 +206,7 @@ struct CudaMoePool {
                         size_t pinned_cap_bytes, size_t total_cap_bytes = 0,
                         PinL2Share share = {}, std::shared_ptr<PinL2HostBudget> budget = {});
     std::vector<PinL2Candidate> pin_l2_candidates();
+    int rotation_budget(const CostHardware& hw, int eligible) const noexcept;
     int pin_l2_begin(int retained = -1) const noexcept {
         return pin_l2_tail_begin(l1_slots, has_elastic_vmm() ? min_l1_slots : 0,
                                  static_cast<int>(layers.size()), retained);
@@ -228,6 +229,10 @@ struct CudaMoePool {
                                   CpuMoeL2Slabs& out, bool allow_partial = false) const;
 
     // Disjoint pinned L2 host tier (L1 U L2 bijection across all pool layers)
+    // Largest batch currently issued by the non-rotating swap scheduler.
+    static constexpr int kMaxStaticSwapMoves = 64;
+    // A layer may promote experts observed in earlier steps, beyond top-k.
+    static constexpr int kMaxStaticSwapMovesPerLayer = 8;
     bool disjoint_l2 = false;
     int l2_slab_slots = 256;
     int l2_total_slots = 0;
@@ -250,7 +255,7 @@ struct CudaMoePool {
     int borrow_backup_begin = 0;
     std::vector<int32_t> borrow_saved_gids;
 
-    bool init_disjoint_l2(int cold_slots, int spare_slots = 32);
+    bool init_disjoint_l2(int cold_slots, int spare_slots, size_t pin_room);
     void assign_initial_l2(int pool_layer, int expert, const void* gate_src, const void* up_src, const void* down_src);
     bool fill_cpu_l2_slabs(int pool_layer, CpuMoeL2Slabs& out) const;
     void await_inflight_evict_if_needed(int pool_layer, std::span<const int32_t> routed_ids);

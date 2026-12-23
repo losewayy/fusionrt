@@ -353,6 +353,11 @@ void test_cuda_frontier(CudaContext& ctx) {
             model.set_moe_gpu_experts(resident);
             std::string error;
             if (!model.load_gguf(ctx, f.path, &error, 64, true)) throw std::runtime_error(error);
+            if (resident > 0 && resident < f.experts) {
+                const auto report = model.cuda_placement();
+                if (!report || report->l2_pinned_bytes)
+                    throw std::runtime_error("An explicit GGUF layout must not report phantom pinned L2 slabs");
+            }
             const auto logits = model.forward_prefill_cuda(ctx, prompt, 0, true);
             max_error = std::max(max_error, codec_rel_l2(logits, ref));
             require_codec_close(DType::F32, "Frontier MoE CPU reference", logits, ref);
@@ -1389,6 +1394,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
 
     constexpr int kLayers = 1;
     constexpr int kCandExperts = 2 * ElasticPinnedL2::kSlabSlots;  // 128 pinned + 128 anon
+    constexpr int kTestSpares = 3;
     constexpr int kExperts = kCandExperts + 32;
     // Keep each plane 64-byte aligned even at an odd OS-page split.
     const auto desc = Tensor::make_contiguous({kExperts, 4, 256}, DType::Q4_K, Backend::CPU);
@@ -1405,16 +1411,18 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     std::vector<PinL2Candidate> cands;
     cands.reserve(kCandExperts);
     for (int e = 0; e < kCandExperts; ++e) {
-        cands.push_back({0, e, 0, -1, static_cast<double>(kCandExperts - e)});
+        cands.push_back({0, e, e < ElasticPinnedL2::kSlabSlots ? 0 : 1, -1, static_cast<double>(kCandExperts - e)});
     }
 
-    const size_t pinned_cap = static_cast<size_t>(ElasticPinnedL2::kSlabSlots + ElasticPinnedL2::kSwapSpareSlots) * unit;
-    const size_t total_cap = static_cast<size_t>(kCandExperts + ElasticPinnedL2::kSwapSpareSlots) * unit;
+    const size_t pinned_cap = static_cast<size_t>(ElasticPinnedL2::kSlabSlots + kTestSpares) * unit;
+    const size_t total_cap = static_cast<size_t>(kCandExperts + kTestSpares) * unit;
 
     const size_t floor = compute_pin_l2_floor_bytes(0);
     const size_t anon_floor = std::min(floor, compute_pageable_l2_floor_bytes(0));
     const size_t recovered = floor + total_cap + ElasticPinnedL2::kSlabSlots * unit;
-    const PinL2Share share{total_cap, 0, total_cap, 0, total_cap};
+    const size_t first_slab = ElasticPinnedL2::kSlabSlots * unit;
+    const PinL2Share share{first_slab, total_cap - first_slab, first_slab,
+                           total_cap - first_slab, total_cap, kTestSpares};
     std::atomic<size_t> available{recovered};
     auto budget = std::make_shared<PinL2HostBudget>();
     budget->available = [&available] { return available.load(); };
@@ -1423,7 +1431,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     // page charge of the swap allocation. A constant sample would grant those
     // same pages again to the next slab after recovery.
     const auto initial_pins = cuda_pinned_host_usage().live_bytes;
-    const auto window = cuda_host_page_span(ElasticPinnedL2::kSwapSpareSlots * unit) +
+    const auto window = cuda_host_page_span(kTestSpares * unit) +
                         cuda_host_page_span(ElasticPinnedL2::kSlabSlots * unit);
     budget->nonlocal_room = [initial_pins, window](int, bool) {
         const auto used = cuda_pinned_host_usage().live_bytes;
@@ -1497,8 +1505,8 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         if (sp < 0) break;
         spares.push_back(sp);
     }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
-            "Two-tier L2 must reserve kSwapSpareSlots DMA-pinned spare slots");
+    require(spares.size() == static_cast<size_t>(kTestSpares),
+            "Two-tier L2 must reserve the configured return wave");
     const int32_t dst_slot = spares.back();
     spares.pop_back();
     for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
@@ -1529,7 +1537,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         if (sp < 0) break;
         spares.push_back(sp);
     }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots - 1),
+    require(spares.size() == static_cast<size_t>(kTestSpares - 1),
             "Quarantined src_slot must not be re-acquired before reclaim_quarantined_spares()");
     for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
     spares.clear();
@@ -1544,7 +1552,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         if (sp < 0) break;
         spares.push_back(sp);
     }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
+    require(spares.size() == static_cast<size_t>(kTestSpares),
             "reclaim_quarantined_spares must conserve all swap spare slots");
     bool found_recycled = false;
     for (const int32_t sp : spares) {
@@ -1583,7 +1591,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         if (sp < 0) break;
         spares.push_back(sp);
     }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots - 1),
+    require(spares.size() == static_cast<size_t>(kTestSpares - 1),
             "Demotion spare dem_dst must remain busy before reclaim_quarantined_spares()");
     for (const int32_t sp : spares) l2.release_unused_swap_spare(sp);
     spares.clear();
@@ -1607,7 +1615,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         if (sp < 0) break;
         spares.push_back(sp);
     }
-    require(spares.size() == static_cast<size_t>(ElasticPinnedL2::kSwapSpareSlots),
+    require(spares.size() == static_cast<size_t>(kTestSpares),
             "reclaim_quarantined_spares must return dem_dst to swap_free_slots_");
     bool found_dem_dst = false;
     for (const int32_t sp : spares) {
@@ -1665,7 +1673,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
         l2.trim_if_pressured(0, /*force_simulated=*/true);
         require(l2.ready_slots() == 0, "Severe trim must release pinned slab after anonymous slab");
         require(l2.slot_of(0, kVictimE) == dst_slot && l2.writable_ptr(held_spare, 0) &&
-                budget->resident.load() == ElasticPinnedL2::kSwapSpareSlots * unit,
+                budget->resident.load() == kTestSpares * unit,
                 "A checked-out spare must protect the complete DMA allocation");
         l2.release_unused_swap_spare(held_spare);
         int spare_remaining = 0;
@@ -1676,12 +1684,12 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
             ++spare_remaining;
             spares.push_back(sp);
         }
-        require(spare_remaining == ElasticPinnedL2::kSwapSpareSlots - 1,
+        require(spare_remaining == kTestSpares - 1,
                 "All unallocated swap_spare_slab_ slots must remain valid after trimming slabs_");
         for (const auto sp : spares) l2.release_unused_swap_spare(sp);
         spares.clear();
         available.store(1);
-        require(l2.maintenance_due() && l2.trim_if_pressured(0, true) == ElasticPinnedL2::kSwapSpareSlots * unit &&
+        require(l2.maintenance_due() && l2.trim_if_pressured(0, true) == kTestSpares * unit &&
                 !l2.has(0, kVictimE) && !l2.writable_ptr(held_spare, 0) && l2.acquire_swap_spare() < 0 &&
                 !budget->resident.load() && !l2.maintenance_due(),
                 "Once quiescent under pressure even a spare-only pool must drop all mappings and charges");
@@ -1725,7 +1733,7 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
                 !std::memcmp(down, bytes->data() + e * unit_plane, unit_plane),
                 "A recovered expert must retain both original weight planes");
     }
-    for (int i = 0; i < ElasticPinnedL2::kSwapSpareSlots; ++i)
+    for (int i = 0; i < kTestSpares; ++i)
         require(l2.acquire_swap_spare() >= kCandExperts, "Recovery must restore the complete DMA spare pool");
     require(l2.acquire_swap_spare() < 0, "Recovery duplicated a DMA spare");
     l2.release();
@@ -1928,6 +1936,33 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     sibling.release();
     l2.release();
     require(!budget->observed_tail.load() && !budget->resident.load(), "Donor recovery leaked a shared charge");
+    // No replica candidates: since planning, all remaining RAM has become
+    // necessary for this pool's cold rows plus an unstarted sibling's.
+    // Later a single extra row becomes affordable, well below a full wave.
+    cold.resize(small);
+    budget->pending_pins = {};
+    budget->nonlocal_room = [recovered](int, bool) { return recovered; };
+    available.store(floor + cold_bytes + cuda_host_page_span(cold_bytes));
+    const PinL2Share narrow{cold_bytes, kTestSpares * unit, 2 * cold_bytes, kTestSpares * unit,
+                            2 * cold_bytes + unit, kTestSpares};
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cold,
+             cold_bytes + unit, cold_bytes + unit, narrow, budget);
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto* cold_start = l2.ptr(0, 0, 0, nullptr, true);
+    require(cold_start && l2.ready_slots() == small && l2.acquire_swap_spare() < 0 &&
+            budget->resident.load() == cold_bytes, "Exchange staging cannot displace a cold expert");
+    available.store(floor);
+    require(!l2.maintenance_due(), "Optional staging must stay above the pinned watermark");
+    available.store(recovered);
+    require(l2.maintenance_due() && l2.refill(cold) && !l2.packing() && !l2.maintenance_due() &&
+            l2.ptr(0, 0, 0) == cold_start && budget->resident.load() == cold_bytes + unit,
+            "Recover exactly one spare without repacking a full cold cache");
+    const auto destination = l2.acquire_swap_spare();
+    require(destination >= small && l2.acquire_swap_spare() < 0 && !l2.refill(cold),
+            "A single affordable destination must be exclusive across maintenance");
+    l2.release_unused_swap_spare(destination);
+    l2.release();
+    require(!budget->resident.load(), "Releasing a partial wave must refund its charge");
     std::cout << "  [PASS] ElasticPinnedL2 two-tier slabs, swap recycling, trim and recovery\n";
 }
 

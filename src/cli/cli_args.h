@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +21,17 @@ T parse_integer(std::string_view option, std::string_view value) {
     if (result.ec != std::errc{} || result.ptr != end)
         throw std::invalid_argument("Invalid integer for " + std::string(option));
     return number;
+}
+
+// Placement stores the user's unit count in an int. A reserve must also
+// be representable in bytes; actual availability is checked at placement.
+template <size_t BytesPerUnit>
+int parse_memory_units(std::string_view option, std::string_view value) {
+    static_assert(BytesPerUnit > 0);
+    const int units = parse_integer(option, value);
+    if (units < 0 || static_cast<size_t>(units) > std::numeric_limits<size_t>::max() / BytesPerUnit)
+        throw std::invalid_argument("Invalid memory size for " + std::string(option));
+    return units;
 }
 
 struct SpeculativeArgs {

@@ -32,6 +32,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <tuple>
@@ -331,17 +332,23 @@ void upload_projections(CudaContext& ctx, CudaArena& arena, const std::array<con
     }
 }
 
-// Budget for materializing the L2 cold-expert complement out of the weight
-// file mapping. Page-locked memory is preferred while `pinned_remaining`
-// lasts; the rest still becomes owned pageable RAM so decode never faults on
-// file-backed pages.
+// A placement forecast is not a reservation. Each static pool rechecks the
+// live floors after the embedding, workspace and any staging allocations.
 struct L2HostBudget {
     bool enabled = false;
-    size_t pinned_remaining = 0;
-    size_t owned_remaining = 0;
+    int device = 0, ram_reserve_mib = 0, pin_l2_gib = 0;
+    size_t cold_remaining = 0;
     size_t pinned_bytes = 0;
     size_t owned_bytes = 0;
     std::shared_ptr<PinL2HostBudget> pins = std::make_shared<PinL2HostBudget>();
+
+    PinL2TierBudgets room() const {
+        return pin_l2_static_room(pins->available(), ram_reserve_mib, pin_l2_gib,
+                                  pins->pin_room(device), owned_bytes);
+    }
+    size_t exchange_room(size_t pinned) const {
+        return pinned - std::min(pinned, cold_remaining);
+    }
 };
 
 std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes) {
@@ -361,26 +368,28 @@ void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
     if (!budget.enabled || tensor.bytes().empty()) return;
     const auto source = tensor.bytes();
     const bool file_backed = tensor.is_file_backed();
-    // Heap-backed Safetensors tensors already occupy owned host RAM; only allocate
-    // from owned_remaining when promoting out of a file mapping, and only copy
-    // heap-backed tensors when promoting them into pinned host buffers.
-    if (file_backed && source.size() > budget.owned_remaining) return;
-    if (!file_backed && source.size() > budget.pinned_remaining) return;
+    const auto room = budget.room();
+    if (source.size() > room.total_bytes) return;
+    const size_t charge = cuda_host_page_span(source.size());
+    const bool can_pin = charge && charge <= room.pinned_bytes;
+    if (!file_backed && !can_pin) return;  // already pageable
     const std::vector<int64_t> dims(tensor.desc.shape.begin(), tensor.desc.shape.begin() + tensor.desc.ndim);
     std::shared_ptr<uint8_t> pinned;
-    if (source.size() <= budget.pinned_remaining) pinned = alloc_pinned_host(source.size());
+    if (can_pin) pinned = alloc_pinned_host(source.size());
     HostTensor owned;
     if (pinned) {
         std::memcpy(pinned.get(), source.data(), source.size());
-        budget.pinned_remaining -= source.size();
         budget.pinned_bytes += source.size();
         owned = HostTensor::owned(dims, tensor.desc.dtype, std::move(pinned), source.size());
     } else {
         if (!file_backed) return;
-        owned = HostTensor::create(dims, tensor.desc.dtype);
+        try {
+            owned = HostTensor::create(dims, tensor.desc.dtype);
+        } catch (const std::bad_alloc&) {
+            return;  // The original mapped source remains valid.
+        }
         std::memcpy(owned.storage.data(), source.data(), owned.storage.size());
     }
-    if (file_backed) budget.owned_remaining -= source.size();
     budget.owned_bytes += source.size();
     owned.desc.name = tensor.desc.name;
     owned.hadamard_signs = std::move(tensor.hadamard_signs);
@@ -823,9 +832,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (!reserve_prefetch || !unit || p.E >= UINT16_MAX / reserve ||
                 p.l1_slots < static_cast<int>(p.layers.size()) + reserve) return false;
             if (readonly_cache) return true;
-            const int cold = static_cast<int>(p.layers.size()) * p.E - p.l1_slots;
-            return l2 && l2->enabled &&
-                std::min(l2->pinned_remaining, l2->owned_remaining) / unit >= static_cast<size_t>(cold + reserve + 1);
+            return l2 && l2->enabled && l2->exchange_room(l2->room().pinned_bytes) / unit > reserve;
         };
         size_t pool_index = 0;
         for (auto& b : buckets) {
@@ -885,13 +892,18 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             const auto allocate_l2 = [&](int cold_slots, int min_spare) {
                 const size_t unit = p.slot_weight_bytes();
                 if (!l2 || !l2->enabled || cold_slots <= 0 || !unit) return false;
-                const size_t available_slots = std::min(l2->pinned_remaining, l2->owned_remaining) / unit;
-                if (available_slots < static_cast<size_t>(cold_slots + min_spare)) return false;
-                const int spare = static_cast<int>(std::min(size_t{32}, available_slots - cold_slots));
-                if (!p.init_disjoint_l2(cold_slots, spare)) return false;
-                const size_t bytes = static_cast<size_t>(cold_slots + spare) * unit;
-                l2->pinned_remaining -= bytes;
-                l2->owned_remaining -= bytes;
+                // No pool may spend the next pool's cold budget on exchange
+                // slots. Prefetch also turns some L1 residents into cold rows.
+                const auto carved = static_cast<size_t>(cold_slots - cold);
+                const auto room = l2->room();
+                const size_t extra = l2->exchange_room(room.pinned_bytes) / unit;
+                if (room.pinned_bytes / unit < static_cast<size_t>(cold_slots) || extra < carved) return false;
+                const size_t wave = pin_l2_swap_slots(cold_slots, static_cast<size_t>(p.l1_slots) - carved,
+                    p.layers.size(), CudaMoePool::kMaxStaticSwapMovesPerLayer, CudaMoePool::kMaxStaticSwapMoves);
+                const int spare = static_cast<int>(std::min(extra - carved, wave));
+                if (spare < min_spare || !p.init_disjoint_l2(cold_slots, spare, room.pinned_bytes)) return false;
+                l2->cold_remaining -= std::min(l2->cold_remaining, static_cast<size_t>(cold) * unit);
+                const size_t bytes = (static_cast<size_t>(cold_slots) + spare) * unit;
                 l2->pinned_bytes += bytes;
                 l2->owned_bytes += bytes;
                 return true;
@@ -1370,9 +1382,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             const size_t anon_floor = std::min(pinned_floor, compute_pageable_l2_floor_bytes(cfg_out.moe.ram_reserve_mib));
             size_t comfort_budget = (avail > pinned_floor) ? (avail - pinned_floor) : 0;
             size_t cold_extend_budget = (avail > anon_floor) ? (avail - anon_floor) : 0;
-            const size_t user_cap = cfg_out.moe.pin_l2_gib > 0
-                ? static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30
-                : std::numeric_limits<size_t>::max();
+            const size_t user_cap = pin_l2_user_limit(cfg_out.moe.pin_l2_gib);
             comfort_budget = std::min(comfort_budget, user_cap);
             cold_extend_budget = std::min(cold_extend_budget, user_cap);
             const auto host_budget = l2 ? l2->pins : std::make_shared<PinL2HostBudget>();
@@ -1386,6 +1396,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             const size_t n_pools = built_pools.size();
             std::vector<size_t> cold_demands(n_pools, 0);
             std::vector<size_t> tail_demands(n_pools, 0);
+            std::vector<size_t> swap_waves(n_pools, 0);
             size_t total_cold = 0;
             size_t total_tail = 0;
             for (size_t bi = 0; bi < n_pools; ++bi) {
@@ -1396,8 +1407,15 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 const size_t cold = total_exps > static_cast<size_t>(p->l1_slots)
                     ? (total_exps - static_cast<size_t>(p->l1_slots)) : 0;
                 const size_t tail = static_cast<size_t>(p->l1_slots - p->pin_l2_begin());
+                // A single batch can be in flight. Exchange space and replicas
+                // compete for the same optional share, never for cold rows.
+                const int moves = p->prefetch_slots ? 0 : p->rotation_budget(ctx.cost_hardware(), p->l1_slots);
+                const int cap = moves > 0 ? moves : CudaMoePool::kMaxStaticSwapMoves;
+                const int per_layer = moves > 0 ? std::max(1, cfg_out.moe.top_k / 2)
+                                               : CudaMoePool::kMaxStaticSwapMovesPerLayer;
+                swap_waves[bi] = pin_l2_swap_slots(cold, p->l1_slots, p->layers.size(), per_layer, cap);
                 cold_demands[bi] = cold * unit;
-                tail_demands[bi] = tail * unit;
+                tail_demands[bi] = std::max(tail, swap_waves[bi]) * unit;
                 total_cold += cold_demands[bi];
                 total_tail += tail_demands[bi];
             }
@@ -1414,7 +1432,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                           << " host_total_mib=" << (host_total_budget >> 20) << '\n';
             }
             for (size_t bi = 0; bi < n_pools; ++bi) {
-                const PinL2Share share{cold_demands[bi], tail_demands[bi], total_cold, total_tail, user_cap};
+                const PinL2Share share{cold_demands[bi], tail_demands[bi], total_cold, total_tail,
+                                       user_cap, swap_waves[bi]};
                 // A transient lack of room at load time leaves an empty cache
                 // eligible for refill; only the configured cap is permanent.
                 if (share.bytes(user_cap) == 0) continue;
@@ -1934,20 +1953,16 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     }
     global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
-    // Eagerly materialize the L2 cold-expert complement into owned host RAM so
-    // decode reads resident pages instead of faulting the weight file mapping.
     L2HostBudget l2_host;
-    {
+    if (moe_gpu_experts_override_ < 0 && weight_placement.report.moe_global_arena &&
+        !weight_placement.readonly_expert_cache && raw.cfg.moe.pin_l2_gib != 0) {
         const auto& report = weight_placement.report;
-        const size_t host_available = query_host_available_memory_bytes() + raw_heap_storage_bytes(raw);
-        if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
-            host_available >= (size_t{4} << 30) && report.l2_pinned_bytes > 0) {
-            l2_host.enabled = true;
-            l2_host.pinned_remaining = report.l2_pinned_bytes;
-            l2_host.owned_remaining = report.l2_pinned_bytes + report.l2_pageable_bytes;
-            std::clog << "MoE L2 host complement resident_bytes=" << l2_host.owned_remaining
-                      << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
-        }
+        l2_host.enabled = true;
+        l2_host.device = ctx.info().device_id;
+        l2_host.pins->wddm = ctx.info().wddm;
+        l2_host.ram_reserve_mib = raw.cfg.moe.ram_reserve_mib;
+        l2_host.pin_l2_gib = raw.cfg.moe.pin_l2_gib;
+        l2_host.cold_remaining = report.l2_pinned_bytes + report.l2_pageable_bytes + report.expert_ssd_spill_bytes;
     }
     const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan, {},
@@ -1972,10 +1987,6 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
             const auto staging = CudaKvPool::cold_nvme_staging_bytes(page, usage.cold_nvme_budget());
             return usage.pending_pins(page, window, checkpoints, staging, cuda_host_page_span(page));
         };
-    }
-    if (l2_host.enabled) {
-        l2_host.pins->wddm = ctx.info().wddm;
-        l2_host.pinned_remaining = std::min(l2_host.pinned_remaining, l2_host.pins->pin_room(ctx.info().device_id));
     }
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
@@ -2035,6 +2046,21 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
+    if (placement_->moe_global_arena && !weight_placement.readonly_expert_cache) {
+        // Preflight is a forecast. A failed slab or explicit placement can
+        // leave full planes, sliced cold rows, or no extra copies at all.
+        placement_->l2_pinned_bytes = l2_host.pinned_bytes;
+        placement_->l2_pageable_bytes = placement_->expert_ssd_spill_bytes = 0;
+        for (const auto& layer : moe_layers_) {
+            const auto cold = layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
+            for (const auto* plane : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w}) {
+                if (plane->is_file_backed() && plane->desc.shape[0] > 0)
+                    placement_->expert_ssd_spill_bytes += plane->bytes().size() / plane->desc.shape[0] * cold;
+                else if (!plane->is_pinned())
+                    placement_->l2_pageable_bytes += plane->bytes().size();
+            }
+        }
+    }
     sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);

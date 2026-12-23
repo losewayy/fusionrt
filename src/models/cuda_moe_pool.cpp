@@ -313,6 +313,16 @@ void CudaMoePool::release_pinned_l2() {
     if (readonly_cache) readonly_cache->set_direct_io_overflow(false);
 }
 
+int CudaMoePool::rotation_budget(const CostHardware& hw, int eligible) const noexcept {
+    const int raw = moe_rotation_budget(hw, CudaExpertCache::slot_bytes, slot_weight_bytes(), eligible);
+    // The staging ring and link are shared. Use the same model-wide split
+    // when reserving a return wave and issuing it.
+    const auto count = static_cast<int>(layers.size());
+    if (raw <= 0 || count <= 0 || model_moe_layers <= count) return raw;
+    return std::max(1, static_cast<int>((static_cast<int64_t>(raw) * count +
+                                       model_moe_layers / 2) / model_moe_layers));
+}
+
 void CudaMoePool::init_pinned_l2(CudaContext& ctx, int ram_reserve_mib,
                                  size_t pinned_cap_bytes, size_t total_cap_bytes,
                                  PinL2Share share, std::shared_ptr<PinL2HostBudget> budget) {
@@ -407,7 +417,7 @@ bool CudaMoePool::fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32
                                     pin_l2_cpu_scratch_map_, out, allow_partial);
 }
 
-bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
+bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots, size_t pin_room) {
     if (cold_slots <= 0 || slot_weight_bytes() == 0) return false;
     l2_slabs.clear();
     l2_gate_host_ptrs.clear();
@@ -418,7 +428,14 @@ bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
     disjoint_l2 = false;
     l2_total_slots = 0;
 
-    l2_slab_slots = 256;
+    // Each plane is a separate CUDA allocation. In particular the last slab
+    // can cost more locked pages than its logical weight bytes suggest.
+    const auto pin = [&](size_t bytes) -> std::shared_ptr<uint8_t> {
+        const auto charge = cuda_host_page_span(bytes);
+        if (!charge || charge > pin_room) return {};
+        pin_room -= charge;
+        return alloc_pinned_bytes(bytes);
+    };
     const int total_slots = cold_slots + std::max(0, spare_slots);
     l2_init_cursor = 0;
     const int num_slabs = (total_slots + l2_slab_slots - 1) / l2_slab_slots;
@@ -428,15 +445,15 @@ bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
         const int cap = std::min(l2_slab_slots, total_slots - s * l2_slab_slots);
         L2Slab sl;
         sl.cap_slots = cap;
-        sl.gate_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_gate);
+        sl.gate_host = pin(static_cast<size_t>(cap) * unit_gate);
         if (!sl.gate_host) return false;
         sl.gate_dev = resolve_dev_ptr(sl.gate_host);
         if (unit_up > 0) {
-            sl.up_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_up);
+            sl.up_host = pin(static_cast<size_t>(cap) * unit_up);
             if (!sl.up_host) return false;
             sl.up_dev = resolve_dev_ptr(sl.up_host);
         }
-        sl.down_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_down);
+        sl.down_host = pin(static_cast<size_t>(cap) * unit_down);
         if (!sl.down_host) return false;
         sl.down_dev = resolve_dev_ptr(sl.down_host);
 
@@ -2147,15 +2164,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const bool can_rotate = mapped_rotations() &&
         (restored_tail_begin_ > 0 || pinned_l2.active() || elastic_host::host_memory_healthy());
     const int first_slot = rotation_first_slot();
-    const int raw_rotations = can_rotate
-        ? moe_rotation_budget(ctx.cost_hardware(), CudaExpertCache::slot_bytes, slot_weight_bytes(),
-                              l1_slots - first_slot) : 0;
-    // All pools share one PCIe link and one CudaExpertCache staging ring; split
-    // the hardware rotation budget across multi-pool models by layer proportion.
-    const int rotations = (raw_rotations > 0 && model_moe_layers > static_cast<int>(L) && L > 0)
-        ? std::max(1, static_cast<int>((static_cast<int64_t>(raw_rotations) * static_cast<int64_t>(L) +
-                                        model_moe_layers / 2) / model_moe_layers))
-        : raw_rotations;
+    const int rotations = can_rotate ? rotation_budget(ctx.cost_hardware(), l1_slots - first_slot) : 0;
     // Staged multi-row windows pay for the copy in the heat comparison.
     // Reconsider them each window without queuing behind a busy issuer.
     const bool grouped = max_step_m > 1 && can_rotate;
@@ -2184,11 +2193,11 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             const int total_budget = rotations > 0 ? rotations : fprof_seeded
                 ? (miss_rate > 0.25 ? 12 : (miss_rate > 0.16 ? 8 : 4))
                 : (!regular_tick ? 48
-                   : (miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4))));
+                   : (miss_rate > 0.20 ? kMaxStaticSwapMoves : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4))));
             const int per_layer = rotations > 0 ? std::max(1, layers.front().layer->cfg.top_k / 2) : fprof_seeded
                 ? (miss_rate > 0.25 ? 2 : 1)
                 : (!regular_tick ? 4
-                   : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1))));
+                   : (miss_rate > 0.20 ? kMaxStaticSwapMovesPerLayer : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1))));
             int dbg_moves = 0;
             size_t spec_swap_bytes = 0;
             const bool want_swap_bytes = dp.active || spec_pp != nullptr;

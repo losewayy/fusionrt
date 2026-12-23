@@ -425,8 +425,7 @@ struct CudaPlacementOptions {
             return true;
         }
         if (option == "--vram-reserve-mib" || option == "--ram-reserve-mib") {
-            const int mb = parse_integer(option, value);
-            if (mb < 0 || mb > (1 << 20)) throw std::invalid_argument("Expected 0..1048576 MiB for " + std::string(option));
+            const int mb = cli::parse_memory_units<mib>(option, value);
             if (option == "--vram-reserve-mib") vram_reserve_mib = mb;
             else ram_reserve_mib = mb;
             specified = cuda_only = true;
@@ -436,9 +435,7 @@ struct CudaPlacementOptions {
             if (value == "auto") {
                 pin_l2_gib = -1;
             } else {
-                const int gib = parse_integer(option, value);
-                if (gib < 0 || gib > 1024) throw std::invalid_argument("Expected auto or 0..1024 GiB for --pin-l2");
-                pin_l2_gib = gib;
+                pin_l2_gib = cli::parse_memory_units<1024 * mib>(option, value);
             }
             specified = cuda_only = true;
             return true;

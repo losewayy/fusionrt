@@ -648,6 +648,21 @@ void unified_cost_planner_tests() {
                 "Pinned L2 floor must track OS comfort watermark when ram_reserve_mib is 0");
         require(compute_pin_l2_floor_bytes(8192, 4 * gib) == 8 * gib,
                 "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
+        const auto physical = compute_pin_l2_floor_bytes(0);
+        const auto narrow = pin_l2_static_room(physical + MiB, 0, -1, unlimited);
+        const auto pageable = pin_l2_static_room(physical + 2 * gib, 0, 1, 0);
+        require(narrow.pinned_bytes == MiB && narrow.total_bytes >= MiB &&
+                !pageable.pinned_bytes && pageable.total_bytes == gib &&
+                !pin_l2_static_room(physical + MiB, 0, 0, unlimited).total_bytes &&
+                !pin_l2_static_room(physical + MiB, 0, 1, unlimited, gib + 1).total_bytes &&
+                pin_l2_static_room(physical + gib, 0, 1, unlimited, gib - MiB).pinned_bytes == MiB &&
+                !pin_l2_static_room(4 * gib, 4096, -1, unlimited).total_bytes,
+                "Static L2 must honor live RAM, user limits and a pageable-only complement");
+        require(pin_l2_swap_slots(2, 3, 1, 4, 8) == 2 && pin_l2_swap_slots(100, 1, 2, 8, 8) == 1 &&
+                pin_l2_swap_slots(100, 70, 6, 8, 70) == 48 && pin_l2_swap_slots(0, 3, 1, 8, 1) == 0 &&
+                pin_l2_swap_slots(100, 70, unlimited, 8, 10) == 10 &&
+                pin_l2_swap_slots(100, 70, 12, 8, 64) == 64 && pin_l2_swap_slots(100, 70, 12, 0, 64) == 0,
+                "An exchange wave can only pair a routed cold expert with a live L1 victim");
         require(compute_pageable_l2_floor_bytes(0) <= compute_pin_l2_floor_bytes(0),
                 "Pageable CPU-L2 floor must never exceed pinned L2 floor");
         require(compute_pageable_l2_floor_bytes(0, 2 * gib) == 2 * gib &&
@@ -682,6 +697,13 @@ void unified_cost_planner_tests() {
                 "L2 polling must detect crossed boundaries without double charging a step");
         const PinL2Share first{3 * gib, gib, 4 * gib, 4 * gib, 6 * gib};
         const PinL2Share second{gib, 3 * gib, 4 * gib, 4 * gib, 6 * gib};
+        const PinL2Share exchange{128, 32, 128, 32, 160, 9};
+        require(exchange.swap_slots(128, 128, 128) == 0 && exchange.swap_slots(129, 129, 128) == 1 &&
+                exchange.swap_slots(131, 131, 128) == 3 && exchange.swap_slots(160, 160, 128) == 9 &&
+                exchange.swap_slots(160, 100, 128) == 9 && exchange.swap_slots(160, 0, 128) == 0 &&
+                exchange.swap_slots(160, 3, 128) == 3 && exchange.swap_slots(127, 100, 128) == 0 &&
+                exchange.swap_slots(8, 8, 6) == 2,
+                "Exchange space follows actual cold and pin room, even below one slab");
         require(first.bytes(2 * gib) == 3 * gib / 2 && second.bytes(2 * gib) == gib / 2 &&
                 first.bytes(8 * gib) == 7 * gib / 2 && second.bytes(8 * gib) == 5 * gib / 2,
                 "Mixed pools must share one user cap and prioritize cold experts before L1 replicas");
