@@ -274,6 +274,8 @@ private:
     size_t qsa_checkpoint_layers(const CudaSession&, bool include_mtp) const;
     size_t qsa_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
     bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp) const;
+    static std::vector<GdnCheckpoint>::iterator checkpoint_victim(CudaSession&, int next_tokens,
+                                                                  size_t host_shortfall = 0);
     void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&, const uint8_t* host_override = nullptr);
     int qsa_cells(int tokens) const;
     void ensure_qsa_backing(CudaSession&, int, const std::function<void(size_t, bool)>&);

@@ -153,11 +153,12 @@ void CudaKvPool::update_host_pins() {
 // Already resident host pages are reusable backing: when an owner drops the
 // last reference, keep the pin if a non-replayable turn still depends on it.
 // Do not accept a second such turn on the strength of a RAM estimate alone.
-bool CudaKvPool::reserve_lease_pages(size_t count, size_t page_bytes) {
+bool CudaKvPool::reserve_lease_pages(size_t count, size_t page_bytes,
+                                    const std::function<void()>& return_loan) {
     if (count == lease_pages_) return true;
     if (count > lease_pages_) {
         if (!page_bytes || (page_bytes_ && page_bytes != page_bytes_) ||
-            count > host_capacity_bytes() / page_bytes) return false;
+            count > (return_loan ? host_budget_bytes() : host_capacity_bytes()) / page_bytes) return false;
         const size_t held = host_pages_ + lease_spare_.size();
         if (count > held && count - held > pin_room(available_host_()) / page_bytes) return false;
         try {
@@ -175,6 +176,20 @@ bool CudaKvPool::reserve_lease_pages(size_t count, size_t page_bytes) {
                 return false;
             }
             lease_spare_.emplace_back(data, cuda_host_free);
+        }
+        // Grant the lease only after the real pins exist. A rejected pin
+        // must leave every rollback point and the previous lease intact.
+        if (return_loan && count > host_capacity_bytes() / page_bytes) {
+            try {
+                return_loan();
+            } catch (...) {
+                update_host_pins();
+                throw;
+            }
+            if (count > host_capacity_bytes() / page_bytes) {
+                update_host_pins();
+                return false;
+            }
         }
         page_bytes_ = page_bytes;
     }

@@ -774,10 +774,12 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         host_kv_budget = host.kv_bytes;
         host_checkpoint_budget = host.checkpoint_bytes;
         host_commit.host_kv_bytes = host.kv_bytes;
-        host_commit.host_checkpoint_bytes = host.checkpoint_bytes;
+        host_commit.host_checkpoint_bytes = CudaPlacementCommitment::CheckpointBytes{
+            host.checkpoint_bytes, host.pageable_spare};
         host_commit.host_pinned_bytes = host.pinned_bytes;
         std::clog << "Host cache budget host_kv_bytes=" << host.kv_bytes
                   << " host_checkpoint_bytes=" << host.checkpoint_bytes
+                  << " checkpoint_pageable_spare=" << host.pageable_spare
                   << " pinned_limit_bytes=" << host.pinned_bytes
                   << " cpu_weight_bytes=" << cpu_weight_bytes << '\n';
     };

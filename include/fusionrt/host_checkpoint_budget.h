@@ -51,6 +51,7 @@ public:
     };
     using Ticket = std::shared_ptr<Charge>;
     size_t target = size_t{2} << 30;  // Existing non-adaptive default.
+    size_t pageable_spare = 0;        // Unassigned placement budget; never a pin reservation.
     size_t used() const { return usage_->bytes.load(std::memory_order_relaxed); }
     // A by-value observer shares the counters even after the pool is gone.
     // KV pins include physical spare pages held for non-replayable leases.
@@ -58,10 +59,12 @@ public:
     size_t kv_pinned() const { return usage_->kv_pinned.load(std::memory_order_relaxed); }
     size_t kv_budget() const { return usage_->kv_budget.load(std::memory_order_relaxed); }
     size_t cold_nvme_budget() const { return usage_->cold_nvme_budget.load(std::memory_order_relaxed); }
-    size_t borrowed() const {
-        const auto bytes = used();
-        return bytes > target ? bytes - target : 0;
+    // Only charges beyond both dedicated ranges consume host KV capacity.
+    size_t borrowed(size_t held) const {
+        return remaining(remaining(held, target), pageable_spare);
     }
+    size_t borrowed() const { return borrowed(used()); }
+    bool can_pin() const { return used() <= target; }
     size_t kv_capacity(size_t kv) const { return remaining(kv, borrowed()); }
 
     // The driver's usage already includes resident pins. A pageable loan
@@ -69,7 +72,7 @@ public:
     size_t pending_pins(size_t page, size_t window, size_t checkpoint_pins, size_t staging,
                         size_t page_charge = 0) const {
         const auto held = used();
-        const auto loan = remaining(held, target);
+        const auto loan = borrowed(held);
         const auto kv = std::min(window, remaining(kv_budget(), loan));
         // Each new KV page is a separate allocation, rounded by the OS.
         const auto pages = page ? remaining(kv, kv_pinned()) / page : 0;
@@ -83,7 +86,7 @@ public:
     // One physical pin is either occupied or spare, never both.
     size_t limit(size_t kv, size_t pinned_kv) const {
         const auto spare = kv - std::min(kv, pinned_kv);
-        return add(target, spare);
+        return add(add(target, pageable_spare), spare);
     }
     Ticket reserve(size_t bytes, size_t capacity) const {
         if (bytes > capacity || used() > capacity - bytes) return {};

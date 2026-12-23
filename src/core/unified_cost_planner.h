@@ -189,7 +189,8 @@ inline size_t select_unified_kv_candidate(std::span<const UnifiedKvCandidate> ca
 // Workload-aware host KV + recurrent checkpoint cache planner.
 // Replaces fixed 75%/25% splits and arbitrary 12 GiB ceilings:
 //   - Pure GQA models (recurrent_snapshot_bytes == 0) allocate 0 bytes to checkpoints.
-//   - Recurrent models (GDN/QSA) size checkpoints from actual snapshot bytes (up to 8 snapshots).
+//   - The fixed recurrent state sizes the ordinary target. Longer prefixes
+//     can also need pooled keys, logits and optional MTP state.
 //   - Host KV budget is bounded by actual model max_kv_bytes, spare RAM, and pin headroom.
 inline HostCacheBudget plan_workload_host_cache_budget(
     size_t available, size_t total, size_t resident_weights, size_t ram_reserve,
@@ -207,7 +208,8 @@ inline HostCacheBudget plan_workload_host_cache_budget(
 
     size_t checkpoint_target = 0;
     if (recurrent_snapshot_bytes > 0) {
-        // Reserve room for up to 8 recurrent checkpoints, bounded by half the host cache.
+        // Keep the existing placement split for ordinary snapshots. This is
+        // neither an allocation nor a limit on the size of a restorable prompt.
         constexpr size_t kTargetSnapshots = 8;
         const size_t desired = recurrent_snapshot_bytes <= (std::numeric_limits<size_t>::max() / kTargetSnapshots)
             ? recurrent_snapshot_bytes * kTargetSnapshots : cache_cap;
@@ -219,7 +221,10 @@ inline HostCacheBudget plan_workload_host_cache_budget(
     const size_t kv = std::min(kv_cap, pins);
     const size_t checkpoint = recurrent_snapshot_bytes > 0
         ? std::min(checkpoint_target, cache_cap - kv) : 0;
-    return {kv, checkpoint, pins - kv};
+    // Pinned room may be zero while plenty of RAM is pageable. Required
+    // snapshots can use this slack before competing for unused host KV.
+    const size_t pageable_spare = recurrent_snapshot_bytes ? cache_cap - kv - checkpoint : 0;
+    return {kv, checkpoint, pins - kv, pageable_spare};
 }
 
 }  // namespace fusionrt

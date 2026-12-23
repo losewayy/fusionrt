@@ -65,7 +65,8 @@ struct CudaPlacementCommitment {
     // Set only when the planner re-derived adaptive host budgets; unset keeps
     // the budgets already applied through the session setters.
     std::optional<size_t> host_kv_bytes;
-    std::optional<size_t> host_checkpoint_bytes;
+    struct CheckpointBytes { size_t target, pageable_spare; };
+    std::optional<CheckpointBytes> host_checkpoint_bytes;
     std::optional<size_t> host_pinned_bytes;
     size_t kv_page_bytes = 0;
     size_t active_kv_bytes = 0;

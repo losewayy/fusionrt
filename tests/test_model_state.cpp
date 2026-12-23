@@ -12,6 +12,7 @@
 #include "../src/cuda/sequence/qsa_attention.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include <bit>
 #include "test_qwen4_checkpoints.h"
 
 namespace fusionrt {
@@ -152,9 +153,85 @@ void CudaReviewTestAccess::verify_checkpoint_lease_credit(FusionModel& model) {
     auto& credit = pool.checkpoints();
     const size_t page = manager.cuda_kv_page_bytes();
     if (!page || !manager.needs_checkpoint()) throw std::runtime_error("Missing hybrid lease fixture");
+    {
+        // Exercise the live eviction policy without allocating a million-token KV.
+        using Manager = CudaSessionManager;
+        Manager::CudaSession history;
+        auto& entries = history.checkpoints;
+        auto append = [&](int t) {
+            auto victim = manager.checkpoint_victim(history, t);
+            if (victim != entries.end()) entries.erase(victim);
+            entries.push_back({t, std::make_shared<Manager::GdnSnapshot>(), false, Manager::CheckpointKind::prompt});
+        };
+        constexpr int end = 1 << 20;
+        size_t expected = 1;
+        for (int distance = end / 2; distance >= kKvPageTokens; distance /= 2) {
+            append(end - distance);
+            ++expected;
+        }
+        append(end);
+        if (entries.size() != expected || entries.front().tokens != end / 2)
+            throw std::runtime_error("Sparse page-scale rollback boundaries lost on a long history");
+        constexpr unsigned span = 256;
+        for (int start : {64, end - static_cast<int>(span)}) {
+            entries.clear();
+            for (int t = start; t <= start + static_cast<int>(span); t += 4) append(t);
+            if (entries.size() > std::bit_width(span) + 2u || entries.front().tokens != start ||
+                !std::ranges::any_of(entries, [start](const auto& e) { return e.tokens == start + 224; }))
+                throw std::runtime_error("Dense appends crowded out the root or a recent rollback scale");
+        }
+        entries.clear();
+        for (int t : {100, 200, 300, 400}) {
+            append(t);
+            auto& state = *entries.back().snapshot;
+            state.ssm_bytes = t == 200 ? 4 : 1;
+            state.pageable_host.resize(state.ssm_bytes);
+        }
+        // Equal replay loss. One large private eviction suffices; a shared
+        // reference does not free its bytes. Keep the prompt and MTP boundary.
+        if (manager.checkpoint_victim(history, 0, 4) != entries.begin() + 1)
+            throw std::runtime_error("Host pressure ignored reclaimable snapshot bytes");
+        const auto shared = entries[1].snapshot;
+        history.mtp_kv_valid_len = 100;
+        if (manager.checkpoint_victim(history, 0, 4) != entries.begin() + 2)
+            throw std::runtime_error("Shared or MTP snapshot displaced a privately releasable row");
+    }
+    // A hard pin limit of zero must not prohibit pageable prompt rollback.
+    // Use byte-sized accounting to exercise the real allocation path with
+    // no dependency on the test host's memory pressure.
+    manager.set_kv_host_budget_bytes(0);
+    credit.target = 1;
+    credit.pageable_spare = 1;
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    if (manager.reserve_host_snapshot(2))
+        throw std::runtime_error("Explicit host settings used automatic checkpoint slack");
+    manager.enable_adaptive_host_budget(true);
+    set_kv_available_bytes(model, 0);
+    if (manager.reserve_host_snapshot(2))
+        throw std::runtime_error("A large pageable checkpoint ignored live RAM pressure");
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    {
+        CudaSessionManager::GdnSnapshot snap;
+        snap.ssm_bytes = 2;
+        if (manager.allocate_host_checkpoint(snap, &manager.active()) ||
+            manager.reserve_host_snapshot(3))
+            throw std::runtime_error("Optional or oversized checkpoint consumed unassigned RAM");
+        if (!manager.allocate_host_checkpoint(snap, &manager.active(), 1) || snap.pageable_host.size() != 2 ||
+            credit.pinned() || credit.borrowed() || credit.used() != 2 || pool.host_capacity_bytes())
+            throw std::runtime_error("Required checkpoint failed with free RAM and no host KV pins");
+    }
+    if (credit.used()) throw std::runtime_error("Pageable snapshot charge did not retire");
     manager.set_kv_vram_budget_bytes(3 * page);
     manager.set_kv_host_budget_bytes(page + 1);
     credit.target = 1;
+    credit.pageable_spare = 2;
+    {
+        const auto observer = credit;
+        auto staged = credit.reserve(3, 3);
+        if (!staged || observer.pending_pins(page, 2 * page, 0, 0) != page)
+            throw std::runtime_error("Dedicated pageable memory reduced the pending KV pin commitment");
+    }
+    credit.pageable_spare = 0;
     set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
     if (manager.reserve_host_snapshot(2))
         throw std::runtime_error("An explicit KV budget was lent to a checkpoint");
@@ -183,6 +260,40 @@ void CudaReviewTestAccess::verify_checkpoint_lease_credit(FusionModel& model) {
     manager.release_lease(*second, false);
     if (credit.used() || credit.kv_pinned() || pool.host_capacity_bytes() != page + 1)
         throw std::runtime_error("Checkpoint credit did not return to the pool");
+
+    // One old prompt has become optional. Two bytes of borrowed capacity
+    // prevent a full page from fitting. An unsuccessful lease must preserve
+    // every entry; a successful one returns only the private predecessor.
+    auto& slot = manager.active();
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    slot.cached_tokens.assign(3, 1);
+    const auto bytes = slot.ssm_bytes + sizeof(float);
+    credit.target = 3 * bytes - 2;
+    for (int t : {1, 2, 3}) {
+        auto snap = std::make_shared<CudaSessionManager::GdnSnapshot>();
+        snap->ssm_bytes = slot.ssm_bytes;
+        snap->logits_bytes = sizeof(float);
+        snap->pageable_host.resize(bytes);
+        snap->host_ticket = manager.reserve_host_snapshot(bytes);
+        if (!snap->host_ticket) throw std::runtime_error("Missing private rollback charge");
+        slot.checkpoints.push_back({t, std::move(snap), t == 1, CudaSessionManager::CheckpointKind::prompt});
+    }
+    auto shared = slot.checkpoints[1].snapshot;
+    auto need_page = [&] { return manager.reserve_lease_backing(0, 4, false, page); };
+    if (credit.borrowed() != 2 || need_page() || slot.checkpoints.size() != 3)
+        throw std::runtime_error("A shared predecessor cannot repay a lease");
+    shared.reset();
+    set_kv_available_bytes(model, 0);
+    if (need_page() || credit.borrowed() != 2 || slot.checkpoints.size() != 3)
+        throw std::runtime_error("Rejected lease dropped usable history");
+    set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+    if (!need_page() || credit.borrowed() || credit.kv_pinned() != page || slot.checkpoints.size() != 2 ||
+        !slot.checkpoints.front().pinned || slot.checkpoints.back().tokens != 3)
+        throw std::runtime_error("A private predecessor blocked a real lease or displaced the prompt");
+    slot.checkpoints.clear();
+    slot.cached_tokens.clear();
+    if (!manager.reserve_lease_backing(0, 0, false, page) || credit.used() || credit.kv_pinned())
+        throw std::runtime_error("Repayment leaked a page or snapshot");
 }
 
 void CudaReviewTestAccess::verify_local_prefix(CudaContext& ctx, FusionModel& model) {
@@ -1126,6 +1237,42 @@ void test_cuda_session_slots() {
         expect_close(reused, {cold.begin(), cold.end()}, 5e-4, 5e-4,
                      spill_host ? "Pinned GDN /compact restore from Host RAM" : "Pinned GDN /compact restore from VRAM");
         ctx.weight_arena().reset(mark);
+    }
+
+    // An agent can move its explicit anchor forward while extending a
+    // conversation. Compaction may later return to the original system text.
+    for (const bool pin_existing : {false, true}) {
+        auto rewind = ctx.weight_arena().scoped_rewind();
+        FusionModel model(hybrid);
+        model.init_synthetic(ctx, 73);
+        if (pin_existing)
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+        const std::vector<int32_t> system(70, 1);
+        auto history = system;
+        if (pin_existing) model.prefill_cached_cuda(ctx, history);
+        for (int anchor : {70, 100, 130}) {
+            // Exercise both pinning an existing prompt and taking a fresh
+            // checkpoint between the old and new prompt endpoints.
+            history.resize(anchor + (pin_existing ? 30 : 10), 2);
+            model.prefill_cached_cuda(ctx, history, true, &prefilled, nullptr, nullptr, nullptr, anchor);
+        }
+        for (int turn = 0; turn < 16; ++turn) {
+            history.insert(history.end(), 4, 3);
+            model.prefill_cached_cuda(ctx, history, true, &prefilled, nullptr, nullptr, nullptr, 130);
+            if (prefilled != 4) throw std::runtime_error("Moving an anchor broke live GDN append");
+        }
+        auto compacted = system;
+        compacted.insert(compacted.end(), 45, 4);
+        const auto restored = model.prefill_cached_cuda(ctx, compacted, true, &prefilled);
+        if (prefilled != 45) throw std::runtime_error("Nearby boundaries displaced the shared GDN root");
+        auto changed = compacted;
+        changed[system.size() - 1] = 5;
+        model.prefill_cached_cuda(ctx, changed, true, &prefilled);
+        if (prefilled != static_cast<int>(changed.size()))
+            throw std::runtime_error("A changed system token reused a longer GDN checkpoint");
+        model.reset_kv_and_state(ctx);
+        const auto cold = model.forward_prefill_cuda(ctx, compacted, 0);
+        expect_close(restored, {cold.begin(), cold.end()}, 5e-4, 5e-4, "Moving GDN anchor vs cold prefill");
     }
 
     // Multi-slot serve_cuda_steps pinned checkpoint + /compact fork.

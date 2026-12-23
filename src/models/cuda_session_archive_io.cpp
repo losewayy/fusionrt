@@ -23,7 +23,7 @@ bool CudaSessionManager::SnapshotStage::read(const GdnSnapshot& snapshot, const 
         if (!host_ticket) return false;
         const auto pins = manager.host_pinned_budget_bytes_;
         uint8_t* raw = nullptr;
-        if (!credit.borrowed() && size <= pins - std::min(pins, credit.pinned())) {
+        if (credit.can_pin() && size <= pins - std::min(pins, credit.pinned())) {
             if (cuda_host_alloc(&raw, size) == cudaSuccess) {
                 pinned.reset(raw);
                 host_ticket->pin(size);

@@ -73,7 +73,8 @@ public:
     size_t host_budget_bytes() const { return checkpoints_.kv_budget(); }
     size_t host_capacity_bytes() const { return checkpoints_.kv_capacity(host_budget_bytes()); }
     size_t host_available_bytes() const { return available_host_(); }
-    bool reserve_lease_pages(size_t count, size_t page_bytes);
+    bool reserve_lease_pages(size_t count, size_t page_bytes,
+                             const std::function<void()>& return_loan = {});
     size_t lease_pages() const { return lease_pages_; }
     HostCheckpointBudget& checkpoints() { return checkpoints_; }
     const HostCheckpointBudget& checkpoints() const { return checkpoints_; }

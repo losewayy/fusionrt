@@ -1,5 +1,6 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
+#include "fusionrt/host_checkpoint_budget.h"
 #include "../src/core/unified_cost_planner.h"
 #include "../src/io/direct_mapped_reader.h"
 #include "../src/models/cuda_dma_coalesce.h"
@@ -585,6 +586,35 @@ void unified_cost_planner_tests() {
             24 * gib, 32 * gib, 4 * gib, 4 * gib, 8 * gib, true, 64 * mib, 4 * gib);
         require(rec.checkpoint_bytes == 512 * mib && rec.kv_bytes == 4 * gib,
                 "Recurrent host cache must size checkpoints from snapshot size and honor max_kv_bytes");
+        // After weights/reserve: 12 GiB spare with a 4 GiB mapped cache.
+        // A long-context snapshot exceeds the ordinary fixed-state target.
+        constexpr size_t snapshot = 704 * mib;
+        for (const size_t pins : {size_t{0}, gib}) {
+            const auto plan = plan_workload_host_cache_budget(
+                20 * gib, 32 * gib, 4 * gib, 4 * gib, pins, true, 64 * mib, 8 * gib);
+            HostCheckpointBudget credit;
+            credit.target = plan.checkpoint_bytes;
+            credit.pageable_spare = plan.pageable_spare;
+            require(plan.kv_bytes == pins && !plan.pinned_bytes && snapshot > credit.target &&
+                    credit.limit(pins, 0) == 4 * gib && credit.limit(pins, pins) == 4 * gib - pins,
+                    "Pageable room must neither require nor consume a host KV pin");
+            auto large = credit.reserve(snapshot, credit.limit(pins, pins));
+            require(large && !credit.can_pin() && !credit.borrowed() && credit.kv_capacity(pins) == pins,
+                    "A pageable-only checkpoint displaced host KV");
+            const auto rest = credit.limit(pins, pins) - snapshot;
+            auto filled = credit.reserve(rest, credit.limit(pins, pins));
+            require(filled && !credit.reserve(1, credit.limit(pins, pins)),
+                    "A checkpoint crossed the combined host ceiling");
+            if (pins) {
+                auto loan = credit.reserve(1, credit.limit(pins, 0));
+                require(loan && credit.borrowed() == 1 && credit.kv_capacity(pins) == pins - 1,
+                        "Unused KV must be charged only after all dedicated pageable room");
+            }
+            filled.reset();
+            large.reset();
+            require(!credit.used() && credit.can_pin(), "A released pageable charge was retained");
+        }
+        require(!gqa.pageable_spare, "A pure KV model cannot borrow recurrent checkpoint slack");
     }
 
     // Adjacent virtual ranges can belong to independent CUDA registrations.

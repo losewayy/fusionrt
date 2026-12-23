@@ -79,6 +79,7 @@ struct HostCacheBudget {
     size_t kv_bytes = 0;
     size_t checkpoint_bytes = 0;
     size_t pinned_bytes = 0;  // Pinned ceiling; the remainder falls back to pageable memory.
+    size_t pageable_spare = 0;  // Unassigned cache space, never an additional pin reservation.
 };
 
 struct CostHardware {
