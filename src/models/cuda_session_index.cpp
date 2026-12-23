@@ -65,12 +65,13 @@ size_t CudaSessionManager::trim_qsa_backing(CudaSession& slot, int keep_tokens, 
 
 void CudaSessionManager::trim_sleeping_qsa(CudaSession& slot) {
     if (slot.qwen4exp.qsa.empty() || slot.leased_pages) return;
-    // Do not discard the only copy of an appendable state. A full snapshot
-    // includes the pooled keys, partial block and its position metadata.
+    // Do not discard the only copy of an appendable state. Require pooled keys
+    // to be backed off-GPU (host or NVMe) in addition to the mutable tail.
     const int tokens = static_cast<int>(slot.cached_tokens.size());
     const bool restorable = tokens && std::ranges::any_of(slot.checkpoints, [&](const GdnCheckpoint& entry) {
         return entry.tokens == tokens &&
-            checkpoint_complete(slot, entry, weights_.has_native_mtp() && slot.mtp_kv_valid_len >= tokens);
+            checkpoint_complete(slot, entry, weights_.has_native_mtp() && slot.mtp_kv_valid_len >= tokens,
+                                /*from_archive=*/true);
     });
     trim_qsa_backing(slot, restorable ? 0 : std::max(tokens, slot.qwen4exp.committed_tokens));
 }

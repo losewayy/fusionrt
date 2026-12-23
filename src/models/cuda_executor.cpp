@@ -1115,6 +1115,11 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                 }
             }
             checkpoint = checkpoint_after(checkpoint, next_checkpoint);
+        } else if (save_prefix_checkpoints && !last && (borrowed_scratch_scope || layer_tile) &&
+                   !prompt_suffix && position + rows < end && safe_boundary(position + rows) == position + rows) {
+            // Live-slot checkpoints are O(1) (~67 MiB on Qwen4-35B-A3B regardless of context),
+            // so preserve completed sweep boundaries for rollback on cancel or save failure.
+            save_prefix_checkpoint(ctx, position + rows, nullptr, position + rows == prefix_anchor_tokens);
         }
         if (progress) progress->complete(start_pos + begin - position);
         if (pa.enabled) {
@@ -1385,6 +1390,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         throw;
     } catch (...) {
         sessions_.clear_cuda_history();
+        sessions_.truncate(0);
         throw;
     }
 }

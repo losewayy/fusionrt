@@ -130,6 +130,70 @@ void CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(
     if (sessions.prepare_prefix(ctx, prefix, true, CudaSessionManager::PrefixOutput::state_only,
                                 {}, nullptr, true, images).length != 0)
         throw std::runtime_error("An incomplete Qwen4Exp checkpoint counted as a prefix hit");
+
+    // Verify a checkpoint with qsa_tail_rope but neither qsa_pooled nor qsa_pooled_live is rejected.
+    if (!slot.qwen4exp.qsa.empty() && static_cast<int>(prefix.size()) >= model.config().qwen4exp.qsa_block_tokens) {
+        auto missing_pooled = std::make_shared<CudaSessionManager::GdnSnapshot>();
+        missing_pooled->ssm_bytes = slot.ssm_bytes;
+        missing_pooled->qsa_tail_rope.resize(slot.qwen4exp.qsa.size());
+        missing_pooled->qsa_bytes = sessions.qsa_tail_checkpoint_bytes(
+            slot, static_cast<int>(prefix.size()), slot.qwen4exp.qsa.size());
+        missing_pooled->pageable_host.resize(missing_pooled->payload_bytes());
+        slot.checkpoints = {{static_cast<int>(prefix.size()), missing_pooled}};
+        if (sessions.checkpoint_complete(slot, slot.checkpoints.back(), false, false))
+            throw std::runtime_error("Checkpoint missing both qsa_pooled and qsa_pooled_live passed validation");
+        missing_pooled->qsa_pooled_live = true;
+        if (sessions.checkpoint_complete(slot, slot.checkpoints.back(), false, true))
+            throw std::runtime_error("Live-only QSA checkpoint passed archive validation");
+    }
+
+    // Verify rollback_to_prefix failure truncates KV pages to 0 and clears committed_tokens.
+    sessions.ensure_cuda_kv(ctx, 0, static_cast<int>(prefix.size()));
+    slot.qwen4exp.committed_tokens = static_cast<int>(prefix.size());
+    slot.checkpoints.clear();
+    if (sessions.rollback_to_prefix(ctx, prefix, static_cast<int>(prefix.size()), true, images))
+        throw std::runtime_error("rollback_to_prefix succeeded without a valid checkpoint");
+    if (sessions.cuda_kv_pool_.pages() != 0 || slot.qwen4exp.committed_tokens != 0)
+        throw std::runtime_error("rollback_to_prefix failure leaked KV pages or left stale committed_tokens");
+
+    // Verify release_lease(false) clears committed_tokens even without VMM shrinking.
+    const auto leased = sessions.try_lease(static_cast<int>(prefix.size()), prefix, images);
+    if (!leased) throw std::runtime_error("Failed to acquire lease for clear_slot_state check");
+    sessions.select_slot(*leased);
+    sessions.active().qwen4exp.committed_tokens = static_cast<int>(prefix.size());
+    sessions.release_lease(*leased, false);
+    if (sessions.active().qwen4exp.committed_tokens != 0 || sessions.cuda_kv_pool_.pages() != 0)
+        throw std::runtime_error("release_lease(false) left stale committed_tokens or KV pages");
+
+    // Verify pinned archived snapshots can also be demoted to NVMe under host pressure.
+    const test::TestTempDirectory pin_nvme("pin-archive-nvme");
+    const auto saved_target = sessions.cuda_kv_pool_.checkpoints().target;
+    sessions.cuda_kv_pool_.checkpoints().target = std::max(saved_target, size_t{4096});
+    sessions.configure_nvme_kv(size_t{4} << 20, pin_nvme.dir);
+    auto pinned_snap = std::make_shared<CudaSessionManager::GdnSnapshot>();
+    constexpr size_t pin_bytes = 256;
+    uint8_t* raw_pin = nullptr;
+    if (cuda_host_alloc(&raw_pin, pin_bytes) == cudaSuccess) {
+        pinned_snap->pinned_host.reset(raw_pin);
+        std::memset(raw_pin, 0x5a, pin_bytes);
+        pinned_snap->ssm_bytes = pin_bytes;
+        pinned_snap->host_ticket = sessions.reserve_host_snapshot(pin_bytes);
+        if (!pinned_snap->host_ticket) throw std::runtime_error("Failed to reserve ticket for pinned demote test");
+        pinned_snap->host_ticket->pin(pin_bytes);
+        CudaSessionManager::ArchivedSlot archived;
+        archived.cached_tokens = prefix;
+        archived.checkpoints.push_back({static_cast<int>(prefix.size()), pinned_snap, true});
+        archived.last_used = 1;
+        sessions.archived_slots_.push_back(std::move(archived));
+        const bool demoted = sessions.demote_archive_snapshot();
+        const bool ok = demoted && pinned_snap->on_nvme() && !pinned_snap->pinned_host;
+        sessions.clear_archived_slot();
+        sessions.cuda_kv_pool_.checkpoints().target = saved_target;
+        if (!ok) throw std::runtime_error("demote_archive_snapshot failed to demote pinned archive snapshot to NVMe");
+    } else {
+        (void)cudaGetLastError();
+        sessions.cuda_kv_pool_.checkpoints().target = saved_target;
+    }
 }
 
 decltype(CudaKvPool::allocate_)& CudaReviewTestAccess::allocator(FusionModel& model) {

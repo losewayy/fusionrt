@@ -198,6 +198,38 @@ private:
     CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
     size_t pending_kv_commitment_bytes() const;
+    struct QsaPooledBackup {
+        struct NvmeChunk {
+            std::shared_ptr<const NvmeBlobStore::Blob> blob;
+            int64_t id = -1;
+            size_t offset = 0;
+            size_t size = 0;
+        };
+        size_t layers = 0;
+        int pooled_cells = 0;
+        size_t row_bytes = 0;
+        size_t bytes = 0;
+        HostCheckpointBudget::Ticket host_ticket;
+        std::vector<uint8_t> pageable_host;
+        std::vector<NvmeChunk> nvme_chunks;
+
+        bool on_nvme() const {
+            if (!bytes || nvme_chunks.empty()) return false;
+            size_t covered = 0;
+            for (const auto& ch : nvme_chunks) {
+                if (!ch.blob || ch.id < 0 || ch.offset != covered || ch.size == 0 || ch.blob->size() != ch.size)
+                    return false;
+                if (ch.size > bytes - covered) return false;
+                covered += ch.size;
+            }
+            return covered == bytes;
+        }
+        bool on_host() const { return bytes == 0 || pageable_host.size() == bytes; }
+        bool covers(size_t need_layers, int need_cells) const {
+            if (!need_layers || need_cells <= 0) return true;
+            return layers >= need_layers && pooled_cells >= need_cells && (on_host() || on_nvme());
+        }
+    };
     struct GdnSnapshot {
         HostCheckpointBudget::Ticket host_ticket;
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
@@ -209,7 +241,9 @@ private:
         size_t ssm_bytes = 0;
         size_t logits_bytes = 0;
         size_t mtp_hidden_bytes = 0;
-        size_t qsa_bytes = 0;
+        size_t qsa_bytes = 0;  // O(1) mutable QSA tail bytes only (raw_tail_k + tail_positions).
+        bool qsa_pooled_live = false;  // [0, tokens / qsa_block_tokens) lives in live slot GPU pooled_k.
+        std::shared_ptr<QsaPooledBackup> qsa_pooled;
         std::vector<CudaQsaIndexerState::TailRope> qsa_tail_rope;
 
         bool on_host() const { return !data && (pinned_host != nullptr || !pageable_host.empty()); }
@@ -270,17 +304,31 @@ private:
     size_t session_storage_bytes() const;
     size_t cuda_kv_page_bytes() const;
     size_t compute_vram_reserve(size_t static_reserve) const;
+    void clear_slot_state(CudaSession&) noexcept;
     bool needs_checkpoint(const CudaSession&) const;
     size_t qsa_checkpoint_layers(const CudaSession&, bool include_mtp) const;
+    size_t qsa_pooled_bytes(int tokens, size_t layers) const;
+    size_t qsa_tail_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
     size_t qsa_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
-    bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp) const;
+    bool qsa_live_pooled_valid(const CudaSession&, int tokens, size_t layers) const;
+    bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp,
+                             bool from_archive = false) const;
     static std::vector<GdnCheckpoint>::iterator checkpoint_victim(CudaSession&, int next_tokens,
                                                                   size_t host_shortfall = 0);
-    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&, const uint8_t* host_override = nullptr);
+    bool restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&,
+                                  const uint8_t* host_override = nullptr, bool pooled_already_on_gpu = false);
     int qsa_cells(int tokens) const;
     void ensure_qsa_backing(CudaSession&, int, const std::function<void(size_t, bool)>&);
     size_t trim_qsa_backing(CudaSession&, int keep_tokens, CudaContext* pending = nullptr);
     void trim_sleeping_qsa(CudaSession&);
+    bool write_qsa_pooled_to_nvme(CudaContext&, const CudaSession&, QsaPooledBackup&);
+    bool demote_qsa_pooled_to_nvme(QsaPooledBackup&);
+    bool read_qsa_pooled_layer_from_nvme(const QsaPooledBackup&, size_t layer, size_t bytes, uint8_t* dst) const;
+    bool restore_qsa_pooled(CudaContext&, CudaSession&, const QsaPooledBackup&, size_t layers, int cells);
+    std::shared_ptr<QsaPooledBackup> materialize_qsa_pooled(CudaContext&, const CudaSession&, int max_tokens,
+                                                            size_t max_layers, bool allow_nvme, bool saving_slot,
+                                                            bool allow_borrow);
+    bool materialize_slot_qsa_pooled(CudaContext&, CudaSession&, bool allow_nvme, bool saving_slot, bool allow_borrow);
     struct SnapshotStage {
         HostCheckpointBudget::Ticket host_ticket;
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned{nullptr, cuda_host_free};
@@ -288,13 +336,15 @@ private:
         bool read(const GdnSnapshot&, const CudaSessionManager&);
         const uint8_t* bytes() const { return pinned ? pinned.get() : pageable.empty() ? nullptr : pageable.data(); }
     };
+    bool demote_archive_qsa_pooled();
     bool demote_archive_snapshot();
     void refresh_nvme_footprint();
     KvDiskCache::Key disk_key(bool fused) const;
     bool uses_canonical_disk_math() const;
     const GdnCheckpoint* canonical_disk_checkpoint(std::span<const GdnCheckpoint>, size_t tokens) const;
     bool persist_archive(CudaContext&, const CudaKvPool::Table&, std::span<const int32_t>,
-                         std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool, bool wait = false);
+                         std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool,
+                         bool wait = false, const CudaSession* live_source = nullptr);
     std::optional<ArchivedSlot> load_disk_archive(CudaContext&, CudaSession&, const KvDiskCache::Entry&, int);
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
     uint8_t* allocate_host_checkpoint(GdnSnapshot&, CudaSession* saving_slot, int prompt_tokens = 0, bool anchor = false);

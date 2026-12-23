@@ -369,6 +369,120 @@ inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
         throw std::runtime_error("QSA did not borrow within the automatic KV budget");
     request(static_cast<int>(history.size()));
 
+    // O(1) frontier checkpoints: pooled_k (32 blocks * 32 * 4B = 4096B) stays live on GPU
+    // rather than being duplicated into every host snapshot.
+    {
+        FusionModel o1({});
+        if (!o1.load_gguf(ctx, path, &error)) throw std::runtime_error(error);
+        o1.set_kv_host_budget_bytes(2 * 1024 * 1024);
+        CudaReviewTestAccess::checkpoint_allocator(o1) = [](void**, size_t) { return cudaErrorMemoryAllocation; };
+        auto& o1_budget = CudaReviewTestAccess::checkpoint_host_budget(o1);
+        int rows = 0;
+        // Measure single-checkpoint O(1) frontier size on a 17-token prompt (tail=1, no page boundary).
+        const std::vector<int32_t> short_prompt(17, 3);
+        (void)o1.prefill_cached_cuda(ctx, short_prompt, true, &rows);
+        const auto frontier_bytes = o1.cuda_cache_memory().host_ssm_bytes;
+        std::vector<int32_t> long_prompt(kKvPageTokens + 1, 3);
+        const size_t pooled_bytes = (long_prompt.size() / static_cast<size_t>(o1.config().qwen4exp.qsa_block_tokens)) *
+            static_cast<size_t>(head) * sizeof(float);
+        if (!frontier_bytes || pooled_bytes <= 512)
+            throw std::runtime_error("Unexpected QSA frontier/pooled sizing");
+        // Budget holds exactly ONE O(1) frontier checkpoint (far smaller than frontier + pooled_k).
+        o1.reset_kv_and_state(ctx);
+        o1_budget = frontier_bytes;
+        const auto tight_logits = o1.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        cold.reset_kv_and_state(ctx);
+        const auto first_logits = cold.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        expect_close(tight_logits, {first_logits.begin(), first_logits.end()}, 1e-4, 1e-4, "O(1) QSA tight budget prefill");
+        if (o1.cuda_cache_memory().host_ssm_bytes != frontier_bytes)
+            throw std::runtime_error("O(1) QSA prompt checkpoint copied pooled_k or failed tight save: used=" +
+                                     std::to_string(o1.cuda_cache_memory().host_ssm_bytes) +
+                                     " expected_frontier=" + std::to_string(frontier_bytes));
+        const auto retry_logits = o1.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        if (rows != 0) throw std::runtime_error("O(1) QSA exact retry missed cached prompt");
+        expect_close(retry_logits, {first_logits.begin(), first_logits.end()}, 1e-4, 1e-4, "O(1) QSA exact retry logits");
+
+        // Tight sleep round-trip: frontier fits in host RAM, pooled_k does not (no NVMe) ->
+        // GPU pooled_k must be retained across sleep/wake and restore exact logits.
+        o1.sleep_cuda(ctx);
+        const auto sleep_mem = o1.cuda_cache_memory();
+        if (!o1.wake_cuda(ctx) || sleep_mem.host_ssm_bytes > frontier_bytes)
+            throw std::runtime_error("Tight-budget QSA sleep violated host budget or failed wake");
+        const auto woke_logits = o1.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        if (rows != 0) throw std::runtime_error("Tight-budget QSA sleep lost live pooled_k checkpoint");
+        expect_close(woke_logits, {first_logits.begin(), first_logits.end()}, 1e-4, 1e-4, "Tight-budget QSA woke logits");
+
+        // Decode advances and saves a second checkpoint without duplicating pooled_k.
+        o1_budget = std::numeric_limits<size_t>::max();
+        GenerationOptions gen_opts;
+        gen_opts.reuse_prefix = true;
+        const auto o1_gen = o1.generate_cuda(ctx, long_prompt, 5, true, false, nullptr, false, 0, -1, gen_opts);
+        cold.reset_kv_and_state(ctx);
+        const auto cold_gen = cold.generate_cuda(ctx, long_prompt, 5, true, false);
+        if (o1_gen != cold_gen) throw std::runtime_error("O(1) QSA decode output differed from cold run");
+        const auto after_gen = o1.cuda_cache_memory().host_ssm_bytes;
+        if (after_gen <= frontier_bytes || after_gen - frontier_bytes > frontier_bytes)
+            throw std::runtime_error("Second QSA checkpoint duplicated pooled_k bytes");
+
+        // Cross-slot live fork of a qsa_pooled_live checkpoint copies pooled_k D2D.
+        cached.reset_kv_and_state(ctx);
+        std::vector<int32_t> fork_base(65, 6);
+        auto fork_a = fork_base, fork_b = fork_base;
+        fork_a.insert(fork_a.end(), {7, 8, 9});
+        fork_b.insert(fork_b.end(), {10, 11, 12});
+        cached.prefill_cached_cuda(ctx, fork_base, true, &rows);
+        cold.reset_kv_and_state(ctx);
+        const auto expected_b = cold.generate_cuda(ctx, fork_b, 4, true, false);
+        std::atomic_bool cancel_a{false};
+        GenerationStats stats_a, stats_b;
+        GenerationOptions opts_a, opts_b;
+        opts_a.reuse_prefix = true;
+        opts_a.cancel = &cancel_a;
+        opts_b.reuse_prefix = true;
+        auto got_b = fork_b;
+        opts_b.on_token = [&](int32_t id) { got_b.push_back(id); return true; };
+        auto step_a = cached.serve_cuda_steps(ctx, fork_a, 4, false, stats_a, opts_a);
+        if (step_a() != GenerationProgress::more) throw std::runtime_error("Cross-slot fork A did not start");
+        auto step_b = cached.serve_cuda_steps(ctx, fork_b, 4, false, stats_b, opts_b);
+        if (step_b() != GenerationProgress::more || stats_b.prefilled_tokens != 3)
+            throw std::runtime_error("Cross-slot live QSA fork missed prefix");
+        cancel_a = true;
+        while (step_a() == GenerationProgress::more) {}
+        while (step_b() == GenerationProgress::more) {}
+        if (got_b != expected_b) throw std::runtime_error("Cross-slot live QSA fork output diverged from cold");
+
+        // Archive + NVMe demotion of both frontier snapshot and shared QsaPooledBackup restores exact logits.
+        const TestTempDirectory arch_nvme("qwen4-arch-nvme");
+        FusionModel archived_nvme({});
+        archived_nvme.enable_secondary_cache_slot(true);
+        archived_nvme.set_num_slots(2);
+        if (!archived_nvme.load_gguf(ctx, path, &error)) throw std::runtime_error(error);
+        archived_nvme.set_kv_host_budget_bytes(2 * 1024 * 1024);
+        archived_nvme.configure_nvme_kv(size_t{4} << 20, arch_nvme.dir);
+        CudaReviewTestAccess::checkpoint_allocator(archived_nvme) =
+            [](void**, size_t) { return cudaErrorMemoryAllocation; };
+        std::vector<int32_t> other_prompt(kKvPageTokens + 1, 10);
+        std::vector<int32_t> third_prompt(kKvPageTokens + 1, 11);
+        archived_nvme.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        archived_nvme.prefill_cached_cuda(ctx, other_prompt, true, &rows);
+        archived_nvme.prefill_cached_cuda(ctx, third_prompt, true, &rows);
+        if (!CudaReviewTestAccess::has_archive(archived_nvme, long_prompt))
+            throw std::runtime_error("Expected Qwen4Exp long_prompt to be archived");
+        const auto before_demote_host = archived_nvme.cuda_cache_memory().host_ssm_bytes;
+        if (!CudaReviewTestAccess::demote_archive(archived_nvme))
+            throw std::runtime_error("Failed to demote archived Qwen4Exp frontier snapshot to NVMe");
+        // Second call demotes the shared QsaPooledBackup to NVMe once no unshared frontier remains.
+        if (!CudaReviewTestAccess::demote_archive(archived_nvme))
+            throw std::runtime_error("Failed to demote archived Qwen4Exp QsaPooledBackup to NVMe");
+        const auto after_demote_host = archived_nvme.cuda_cache_memory().host_ssm_bytes;
+        if (after_demote_host + pooled_bytes > before_demote_host)
+            throw std::runtime_error("NVMe demotion did not free archived QsaPooledBackup host bytes");
+        const auto restored_arch = archived_nvme.prefill_cached_cuda(ctx, long_prompt, true, &rows);
+        if (rows != 0) throw std::runtime_error("NVMe-demoted Qwen4Exp archive missed exact retry");
+        expect_close(restored_arch, {first_logits.begin(), first_logits.end()}, 1e-4, 1e-4,
+                     "NVMe-demoted Qwen4Exp archive logits");
+    }
+
     // Isolate the malformed checkpoint from valid shorter prefixes in the other model.
     CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(ctx, cold, left, embeds);
     std::cout << "  [PASS] Loaded Qwen4Exp QSA/PLE append, cross-slot fork, cancellation, sleep and resume\n";
