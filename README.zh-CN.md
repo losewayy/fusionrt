@@ -46,7 +46,9 @@ CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBIL
 
 CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，首问需等待加载。空闲时可用 `--idle-sleep SEC` 休眠并保留权重，或用 `--idle-unload SEC` 卸载权重。两项默认关闭，都从队列进入空闲时开始计时。查看 `GET /health` 的 `lifecycle` 可区分未加载（`unloaded`）、就绪（`ready`）和休眠（`sleeping`）。
 
-休眠或已卸载时，`GET /health` 返回 HTTP 200 和 `service_ready=false`，仍可发送推理请求。若返回 HTTP 503 且 `lifecycle=fatal_gpu_error`，请记录 `fatal_error` 并重启服务。流式请求即使收到 HTTP 200，也要检查[流内错误](docs/CLI_GUIDE.md#健康检查与流式错误)。Chat 和 Completions 在报错后仍可能发送 `[DONE]`。
+休眠或已卸载时，`GET /health` 返回 HTTP 200 和 `service_ready=false`，仍可发送推理请求。若返回 HTTP 503 且 `lifecycle=fatal_gpu_error`，请记录 `fatal_error` 并重启服务；若停滞看门狗（`FUSIONRT_WATCHDOG_S`，默认 `60` 秒）检测到停滞请求，`GET /health` 也会返回 HTTP 503（`status="stalled"`、`service_ready=false`）。流式请求即使收到 HTTP 200，也要检查[流内错误](docs/CLI_GUIDE.md#健康检查与流式错误)。Chat 和 Completions 在报错后仍可能发送 `[DONE]`。
+
+`--max-seq` 默认为 `4096`（低于模型元数据上下文长度时启动日志会提示）。CUDA 稀疏注意力（QSA）的前沿检查点不包含实时 `pooled_k` 缓冲区，并共享归档备份以减少重复占用。Vulkan 遇到 CUDA 专用参数（KV 预算、CPU 线程、MoE 路由追踪、`--fit`）及 `qwen3vl_merger` 视觉投影会直接报错退出。`device_profile.v1` 画像现已兼容 `inferpeak` 的 `heuristic_l2_bytes`、`pcie_d2h_latency_us`、`pcie_latency_source` 及 `null` 可选上限字段。
 
 CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
 

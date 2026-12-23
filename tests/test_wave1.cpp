@@ -1,4 +1,6 @@
 #include "test_temp_directory.h"
+#include "fusionrt/cost_model.h"
+#include "fusionrt/device_profile.h"
 #include "../src/server/http_transport.h"
 #include "../src/server/agent.h"
 #include "../src/server/inference_queue.h"
@@ -1154,6 +1156,77 @@ void test_wave2_rc4_server_contracts() {
     std::cout << "  [PASS] Wave 2 RC-4 server reliability (D1/D3/D4/D5/D6/D7/D9)\n";
 }
 
+void test_wave3_rc5_device_profile() {
+    TestTempDirectory storage{"wave3_profile"};
+    const auto write_and_load = [&](std::string_view name, std::string_view json) {
+        const auto path = storage.dir / name;
+        std::ofstream(path, std::ios::binary) << json;
+        return DeviceProfile::load(path.string());
+    };
+
+    // F4: inferpeak @ ad90c69 device_profile.v1 with null optional ceilings,
+    // heuristic_l2_bytes, pcie_d2h_latency_us, and pcie_latency_source.
+    {
+        const auto p = write_and_load("ad90c69.json", R"({
+            "schema_version": "device_profile.v1",
+            "measured_dp4a_tops": null,
+            "measured_fp16_tc_tflops": null,
+            "measured_int8_tc_tflops": null,
+            "measured_dp4a_gemv_gbps": null,
+            "empirical_l1_kb": null,
+            "reported_l2_bytes": null,
+            "heuristic_l2_bytes": 50331648,
+            "l2_size_bytes": 33554432,
+            "pcie_h2d_latency_us": 6.5,
+            "pcie_d2h_latency_us": 7.25,
+            "pcie_latency_source": "measured_directional"
+        })");
+        require(p.loaded_from_file && p.measured_fp16_tc_tflops == 0.0 &&
+                p.measured_int8_tc_tflops == 0.0 && p.measured_dp4a_gemv_gbps == 0.0 &&
+                p.empirical_l1_kb == 0 && p.reported_l2_bytes == 0 &&
+                p.heuristic_l2_bytes == 50331648ULL &&
+                p.pcie_h2d_latency_us == 6.5 && p.pcie_d2h_latency_us == 7.25 &&
+                p.pcie_latency_source == "measured_directional",
+                "F4: device_profile.v1 must tolerate null ceilings and parse heuristic L2 & PCIe metadata");
+    }
+
+    // F4: fallback to l2_size_bytes when both reported_l2_bytes and heuristic_l2_bytes are 0.
+    {
+        const auto reported = write_and_load("fallback_reported.json", R"({
+            "schema_version": "device_profile.v1",
+            "l2_size_bytes": 67108864
+        })");
+        require(reported.reported_l2_bytes == 67108864ULL && reported.heuristic_l2_bytes == 0,
+                "F4: l2_size_bytes must populate reported_l2_bytes when l2_size_heuristic is absent/false");
+
+        const auto heuristic = write_and_load("fallback_heuristic.json", R"({
+            "schema_version": "device_profile.v1",
+            "l2_size_bytes": 50331648,
+            "l2_size_heuristic": true,
+            "pcie_latency_source": null
+        })");
+        require(heuristic.heuristic_l2_bytes == 50331648ULL && heuristic.reported_l2_bytes == 0 &&
+                heuristic.pcie_latency_source.empty(),
+                "F4: l2_size_bytes with l2_size_heuristic=true must populate heuristic_l2_bytes");
+    }
+
+    // F4: invalid non-string pcie_latency_source must still throw.
+    {
+        bool threw = false;
+        try {
+            (void)write_and_load("bad_source.json", R"({
+                "schema_version": "device_profile.v1",
+                "pcie_latency_source": 123
+            })");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "F4: non-string pcie_latency_source must be rejected");
+    }
+
+    std::cout << "  [PASS] Wave 3 RC-5 device_profile.v1 loader (F4)\n";
+}
+
 }  // namespace
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -1173,6 +1246,7 @@ void test_wave1_inputs() {
     test_profile_discovery();
     test_auto_mmproj_identity();
     test_wave2_rc4_server_contracts();
+    test_wave3_rc5_device_profile();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
                           .l2_bytes = 32 * 1024 * 1024};
     cost_detail::MmqResidency residency{65536, 48, 16, 1024};

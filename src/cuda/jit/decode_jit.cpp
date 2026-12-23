@@ -1,6 +1,7 @@
 #include "decode_jit.h"
 #include "nvrtc_jit_cache.h"
 
+#include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_context.h"
 
 #include <algorithm>
@@ -107,9 +108,7 @@ DecodeKernel prewarm_decode(CudaContext& ctx, DecodeSpec s) {
     const unsigned scratch = shared_bytes(fixed);
     const bool norm = fixed.op == DecodeOp::norm || fixed.op == DecodeOp::add_norm;
     const unsigned total_shared = scratch + (norm ? std::min(fixed.k, 1024) / 32 * sizeof(float) : 0);
-    const int empirical_l1 = ctx.device_profile().empirical_l1_kb;
-    if (total_shared > static_cast<unsigned>(ctx.info().shared_mem_per_block) ||
-        (empirical_l1 > 0 && total_shared > static_cast<uint64_t>(empirical_l1) * 1024)) return {};
+    if (total_shared > static_cast<unsigned>(ctx.info().shared_mem_per_block)) return {};
     const unsigned grid = grid_size(fixed);
     auto* cache = ctx.nvrtc_jit_cache();
     if (!cache) return {};

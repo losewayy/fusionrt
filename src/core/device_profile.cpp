@@ -176,7 +176,7 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     }
     auto integer = [&](const char* name, int64_t fallback, int64_t min, int64_t max) {
         auto it = fields.find(name);
-        if (it == fields.end()) return fallback;
+        if (it == fields.end() || it->second.is_null()) return fallback;
         const auto& value = it->second;
         if (!value.is_int() || value.as_int() < min || value.as_int() > max) {
             throw std::runtime_error(std::string("Invalid device profile field: ") + name);
@@ -185,13 +185,24 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     };
     auto measurement = [&](const char* name) {
         auto it = fields.find(name);
-        if (it == fields.end()) return 0.0;
+        if (it == fields.end() || it->second.is_null()) return 0.0;
         const auto& value = it->second;
+        if (!value.is_number()) {
+            throw std::runtime_error(std::string("Invalid device profile field: ") + name);
+        }
         const double number = value.as_double();
-        if (!value.is_number() || !std::isfinite(number) || number < 0) {
+        if (!std::isfinite(number) || number < 0) {
             throw std::runtime_error(std::string("Invalid device profile field: ") + name);
         }
         return number;
+    };
+    auto optional_string = [&](const char* name) -> std::string {
+        auto it = fields.find(name);
+        if (it == fields.end() || it->second.is_null()) return {};
+        if (!it->second.is_string()) {
+            throw std::runtime_error(std::string("Invalid device profile field: ") + name);
+        }
+        return it->second.as_string();
     };
     auto boolean = [&](const char* name) {
         auto it = fields.find(name);
@@ -218,6 +229,16 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     out.graph_replay_us = measurement("graph_replay_us");
     out.empirical_l1_kb = static_cast<int>(integer("empirical_l1_kb", 0, 0, INT_MAX));
     out.reported_l2_bytes = static_cast<uint64_t>(integer("reported_l2_bytes", 0, 0, INT64_MAX));
+    out.heuristic_l2_bytes = static_cast<uint64_t>(integer("heuristic_l2_bytes", 0, 0, INT64_MAX));
+    if (out.reported_l2_bytes == 0 && out.heuristic_l2_bytes == 0) {
+        const auto fallback_l2 = static_cast<uint64_t>(integer("l2_size_bytes", 0, 0, INT64_MAX));
+        const auto h = fields.find("l2_size_heuristic");
+        const bool is_heuristic = h != fields.end() && !h->second.is_null() &&
+            (h->second.is_bool() ? std::get<bool>(h->second.val)
+                                 : throw std::runtime_error("Invalid device profile field: l2_size_heuristic"));
+        if (is_heuristic) out.heuristic_l2_bytes = fallback_l2;
+        else out.reported_l2_bytes = fallback_l2;
+    }
     out.host_ram_mb = measurement("host_ram_mb");
     out.cpu_ddr_bw_gbps = measurement("cpu_ddr_bw_gbps");
     out.cpu_q4_gemv_gbps = measurement("cpu_q4_gemv_gbps");
@@ -225,6 +246,8 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     out.pcie_d2h_gbps = measurement("pcie_d2h_gbps");
     out.pcie_latency_us = measurement("pcie_latency_us");
     out.pcie_h2d_latency_us = measurement("pcie_h2d_latency_us");
+    out.pcie_d2h_latency_us = measurement("pcie_d2h_latency_us");
+    out.pcie_latency_source = optional_string("pcie_latency_source");
     const bool has_graph_measurement = out.launch_floor_us > 0.0 || out.graph_replay_us > 0.0;
     const bool json_recommends_graph = boolean("recommend_cuda_graph");
     out.recommend_cuda_graph = has_graph_measurement ? json_recommends_graph : true;

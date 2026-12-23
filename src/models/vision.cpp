@@ -430,7 +430,15 @@ size_t require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_r
     const auto memory = sample_cuda_memory(ctx, true);
     const size_t headroom = memory.headroom();
     const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
-    const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb);
+    const auto& profile = ctx.device_profile();
+    const double profile_bytes = profile.vram_total_mb * (1024.0 * 1024.0);
+    // Normal saved profiles can differ slightly from live total VRAM due to
+    // driver/NVML rounding; only apply vram_total_mb as a cap (and disable
+    // tight_eager_headroom) when it is clearly below physical VRAM.
+    const bool synthetic_profile_cap = profile_bytes > 0.0 &&
+        profile_bytes < static_cast<double>(memory.total) * 0.90;
+    const auto profile_headroom = synthetic_profile_cap
+        ? memory.profile_headroom(profile.vram_total_mb) : std::nullopt;
     // Planned vision weights and transient per-request image embeddings use live
     // physical headroom minus the runtime cushion rather than permanent WDDM
     // placement margin, while still honoring profile caps and generation reserve.

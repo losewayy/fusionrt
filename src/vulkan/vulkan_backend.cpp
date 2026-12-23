@@ -603,7 +603,11 @@ VkDeviceSize VkContext::available_device_bytes(uint32_t memory_type) const {
     auto limit = memory.memoryProperties.memoryHeaps[heap].size;
     if (profile_.vram_total_mb > 0) {
         const double profile_bytes = profile_.vram_total_mb * (1024 * 1024);
-        if (profile_bytes < static_cast<double>(limit)) limit = static_cast<VkDeviceSize>(profile_bytes);
+        // Only treat vram_total_mb as an explicit synthetic cap when it is
+        // clearly below the physical heap; normal saved profiles rely on live
+        // VK_EXT_memory_budget headroom.
+        if (profile_bytes < static_cast<double>(limit) * 0.90)
+            limit = static_cast<VkDeviceSize>(profile_bytes);
     }
     if (budget.heapBudget[heap]) limit = std::min(limit, budget.heapBudget[heap]);
     return wddm_model_available(limit, std::max(known_usage, budget.heapUsage[heap]), 0);
@@ -1066,7 +1070,9 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
 
 void VkContext::flush_l2() {
     if (!l2_flush_buf_.buffer) {
-        l2_flush_bytes_ = std::max<size_t>(64ULL << 20, static_cast<size_t>(device_profile().reported_l2_bytes) * 2);
+        const auto& p = device_profile();
+        const uint64_t l2_bytes = std::max({p.empirical_l2_bytes, p.reported_l2_bytes, p.heuristic_l2_bytes});
+        l2_flush_bytes_ = std::max<size_t>(64ULL << 20, static_cast<size_t>(l2_bytes) * 2);
         l2_flush_buf_ = create_vk_buffer(device_, phys_, l2_flush_bytes_,
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);

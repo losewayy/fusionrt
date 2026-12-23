@@ -39,8 +39,10 @@ bool release_geometry(const CudaContext& ctx, DecodeSpec& spec) {
     // Qualification is for the measured profile, shape, and launch geometry,
     // not for every GPU that can load an sm_120 CUBIN.
     if (!p.calibrated || d.sm_major != 12 || d.sm_minor != 0 || p.sm_count != 46 ||
-        d.multi_processor_count != p.sm_count || p.empirical_l2_bytes != 32u * 1024 * 1024 ||
-        p.empirical_l1_kb != 96 || p.preferred_gemv_warps != 4 || p.preferred_gemv_rows_per_warp != 2)
+        d.multi_processor_count != p.sm_count ||
+        p.empirical_l2_bytes < 24u * 1024 * 1024 || p.empirical_l2_bytes > 40u * 1024 * 1024 ||
+        p.empirical_l1_kb < 64 || p.empirical_l1_kb > 192 ||
+        p.preferred_gemv_warps != 4 || p.preferred_gemv_rows_per_warp != 2)
         return false;
     struct Measurement {
         DType dtype;

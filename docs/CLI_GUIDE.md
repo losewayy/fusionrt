@@ -65,7 +65,7 @@ fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --k
 | `--vk-device N` | `0` | 选择 Vulkan 设备编号 | 仅 `--backend vulkan` |
 | `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
 | `--dashboard-port` | 不额外监听 | 让 `serve` 在单独的本机端口提供只读仪表盘 | 需安装 `dashboard/`，选择与 API 不同的空闲端口 |
-| `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
+| `--max-seq N` | `4096` | 单条上下文最大长度上限 | 低于模型元数据 `context_length` 时启动日志会提示；跑 32K/256K 长上下文时按需调大并搭配压缩 KV |
 | `--slots N` | `1` | 请求的槽位数 | CUDA 可同时调度多个请求，Vulkan 用于多槽前缀缓存。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
 Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示加载时确定的格式。无论自动选择还是显式指定，显存压力和会话重置都不会改变已分配的 KV 布局。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 均为固定 KV 池的字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
@@ -88,7 +88,7 @@ CUDA 多槽共用一个 KV 池。`--max-seq` 限制每条会话的长度，`--kv
 
 即使提示完全命中，切换会话时也可能需要把页搬回显存。`host_kv_pages` 和 `nvme_kv_pages` 是当前页数。要判断期间是否发生换页，可比较同一池两次 `/health` 中的 `kv_page_ins` 和 `kv_page_outs`。两者累计成功换入和换出显存的物理页数，共享页换出一次只计一页，双向交换各计一次。计数在池释放时归零，不统计持久化前缀导入。
 
-在含递归状态的 CUDA 模型上，回退一段再修改提示时，能复用多长取决于还保留着哪些检查点。引擎会在近期和较早的历史之间分配空间。自动预算下，必要的检查点可使用剩余普通内存，再借用空闲的主机 KV 容量。其他请求确实需要这些页时，引擎可以释放独占的旧检查点。可用空间越少，回退时需要重算的部分可能越多。
+在含递归状态的 CUDA 模型上，回退一段再修改提示时，能复用多长取决于还保留着哪些检查点。引擎会在近期和较早的历史之间分配空间；QSA 稀疏索引的 `pooled_k` 留在实时缓冲区而不写入前沿检查点，并共享归档备份以减少重复占用。自动预算下，必要的检查点可使用剩余普通内存，再借用空闲的主机 KV 容量。其他请求确实需要这些页时，引擎可以释放独占的旧检查点。可用空间越少，回退时需要重算的部分可能越多。
 
 Vulkan 的所有槽共享一条上下文大小的 KV 页池，每页 128 个词元。增加 `--slots` 只增加可记录的会话数。若轮流重试时持续未命中，先看 `/health` 的 `kv_pages`。对没有共同前缀的会话，把每条已缓存历史（含生成部分）的词元数分别除以 128，向上取整后相加。共享的完整前缀页只需计一次。
 
@@ -224,7 +224,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
-| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在） |
+| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在）；`device_profile.v1` 支持 `heuristic_l2_bytes`、`l2_size_bytes` 回退、`pcie_d2h_latency_us`、`pcie_latency_source` 及可空的可选上限字段 |
 | `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
 | `--elastic-vram` / `--no-elastic-vram` | 开启 | CUDA 按实际映射页在多个专家池间分配可借显存。WDDM 下在请求边界、首次解码、跨入新 KV 页及图捕获前检查余量。出现本地显存降级时，优先归还有主机副本的专家占用，避免立即借回刚释放的空间。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
@@ -258,7 +258,7 @@ fusionrt serve --model ./model.gguf --lazy --idle-sleep 60 --idle-unload 300
 | HTTP 200，`ready` | 可提交请求。即使 `warmup_state=warming`，服务也可以在后台预热锁页缓存期间推理。 |
 | HTTP 503，`fatal_gpu_error` | 停止向该进程发送推理请求，记录 `fatal_error` 并重启服务。触发故障的请求保留原始错误。新请求、排队请求和其他正在生成的非流式请求返回 503。其他已开始的流通过 SSE 报错。 |
 
-推理请求也可能因队列已满收到 503。此时先查 `/health` 确认原因。若 `stalled=true`，可用 `stall_phase`、`stall_detail` 和 `stall_seconds` 定位停滞阶段。停滞告警本身不会终止生成，也不会单独使健康检查返回 503。
+推理请求也可能因队列已满收到 503。此时先查 `/health` 确认原因。若 `stalled=true`，`GET /health` 会返回 HTTP 503（`status="stalled"`、`service_ready=false`），可用 `stall_phase`、`stall_detail` 和 `stall_seconds` 定位停滞阶段。停滞告警本身不会终止正在执行的生成。
 
 SSE 已经开始后，HTTP 状态码无法反映后续推理失败。`/v1/completions` 和 `/v1/chat/completions` 的客户端应检查每个 JSON 数据帧的顶层 `error` 字段，收到错误后即使看到 `[DONE]` 也应将本次请求记为失败。`/v1/responses` 和 `/v1/messages` 的客户端应处理 `event: error`。
 
@@ -409,7 +409,24 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
   - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
-  - `FUSIONRT_SPEC_PROFILE=1`：默认关闭。解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池和验证宽度统计。正式计速前请移除。
+  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：显式设为 `1` 时，配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph（默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
+
+#### 常用运行与调试环境变量
+
+| 环境变量 | 默认值 | 作用说明 |
+|---|---|---|
+| `FUSIONRT_WATCHDOG_S` | `60` | 推理停滞看门狗阈值（秒）；`0` 关闭。超过阈值后 `GET /health` 返回 HTTP 503 与 `status="stalled"` |
+| `FUSIONRT_SHADER_DIR` | 自动查找 | 覆盖 Vulkan SPIR-V 着色器（`.spv`）搜索目录 |
+| `FUSIONRT_HOST_PIN_LIMIT_MIB` | 自动（按物理内存估算） | 限制 Windows CUDA 主机锁页内存上限（MiB） |
+| `FUSIONRT_DISABLE_NVME_KV` | `0`（启用） | 设为 `1` 禁用默认 8 GiB 临时 KV NVMe 溢出层 |
+| `FUSIONRT_DISABLE_VMM_MOE` | `0`（启用） | 设为 `1` 禁用 CUDA MoE VMM 弹性显存池 |
+| `FUSIONRT_VK_DISABLE_COOPMAT` | `0`（启用） | 设为 `1` 禁用 Vulkan `VK_KHR_cooperative_matrix` |
+| `FUSIONRT_VK_DISABLE_NV_COOPMAT` | `0`（启用） | 设为 `1` 禁用 Vulkan `VK_NV_cooperative_matrix_2` 路径 |
+| `FUSIONRT_SPEC_PROFILE` | 关闭 | 设为 `1` 时在解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池与验证宽度统计（详情见下方说明） |
+| `FUSIONRT_NVRTC_JIT_EXPERIMENTAL` | `0`（仅白名单） | 实验性开关：设为 `1` 允许 CUDA NVRTC 解码 JIT 对未列入发布白名单的形状进行预热 |
+| `FUSIONRT_MEGAKERNEL` | `0`（关闭） | 实验性开关：设为 `1` 启用单槽 CUDA 持久化 megakernel 解码（仅限标准 `qwen3` 稠密模型，无流式/MTP/PLE/MLA/滑动窗口） |
+
+  - `FUSIONRT_SPEC_PROFILE=1` 明细：解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池和验证宽度统计。正式计速前请移除。
     - DFlash 2 的 `draft_phases` 跳过首次提议，时间单位为毫秒，按请求累计。锚点上传的主机耗时除以 `anchors`，图回放的主机耗时和设备流跨度分别除以 `graphs`，与草稿并行的目标状态更新跨度除以 `folds`。各项仅在对应计数为正时有意义。
     - `graph_host_ms` 已包含等待主流完成的 `sync_host_ms`。设备端的 `graph_stream_ms` 和 `fold_stream_ms` 可以重叠，包含流上的排队与调度影响。以上分项用于定位等待，不能相加或视作纯内核耗时。
     - 异步专家工作按发起阶段归属。最后一块预填可能在首次解码时才回收，仍排除在这里的池和宽度统计之外。核对等待时，比较各池 `wait_ms` 之和与各宽度 `wait_ms_per_step × (calls + cap)` 之和，留出打印舍入误差。
@@ -417,7 +434,6 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
     - `mean_ms` 是每次非新捕获验证耗时，`mean_tok` 是对应的平均交付量。`wait_ms_per_step` 按 `calls + cap` 平摊 GPU 等待冷专家的时间，这段等待发生在验证期间，不要再加到验证耗时上。完整解码速度还受草稿、采样和首次捕获影响。
     - Windows 若报告 `insufficient WDDM headroom`，先看后续回放次数。分层投机验证的常用宽度（M=2、4、6、8）因显存不足回退后，会在下次使用该宽度时重试一次。若仍被拒，同一请求进入新的 KV 页后可再检查余量，恢复时仍须通过包含待分配 KV 的完整预算检查。其他捕获错误不会触发此重试。
     - 如需对照，可把日志中的缺口字节数向上取整到 MiB，用 `--vram-reserve-mib N` 试跑。它会减少可供专家常驻的空间。对照时同时记录回放次数、常驻数、接受量、预填时间及请求总耗时。桌面负载会改变缺口，单次测量值不宜作为固定默认值。
-  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：显式设为 `1` 时，配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph（默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
 
 ---
 
