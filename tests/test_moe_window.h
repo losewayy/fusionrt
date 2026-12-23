@@ -1160,6 +1160,38 @@ void test_cuda_moe_window(CudaContext& ctx) {
                 throw std::runtime_error("Promoted expert contributed twice after eviction-only decode");
             layer.expert_to_slot.clear();
         }
+        // Full-layer resident fast path must bail out once a cached slot holds a
+        // promoted expert, so decode_layer evicts it and avoids double-counting.
+        {
+            ctx.set_moe_pcie_frac(0.0);
+            auto full_resident = make_cuda_moe_window(ctx, MoeWindowPlan{map_bytes + E * stride, 1, 1});
+            full_resident->register_layers(ctx, std::span<const CudaSparseMoELayer>(&layer, 1));
+            if (!full_resident->can_decode_full_layer(ctx, layer))
+                throw std::runtime_error("Fully resident layer did not qualify for decode_full_layer");
+            layer.expert_to_slot.assign(E, -1);
+            layer.expert_to_slot[0] = 0;
+            if (full_resident->can_decode_full_layer(ctx, layer))
+                throw std::runtime_error("can_decode_full_layer stayed true after promoting a cached expert");
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {1, H});
+            std::vector<int32_t> host_map(E, -2);
+            MoeTraceWork trace;
+            if (!full_resident->decode_layer(ctx, layer, {idx.data<int32_t>(), DK}, {w.data<float>(), DK},
+                    host_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(),
+                    false, &trace) || host_map[0] != -1 || trace.streamed_routes != DK - 1 ||
+                trace.pcie_h2d_bytes != E * sizeof(int32_t))
+                throw std::runtime_error("decode_layer did not evict and republish promoted expert from full-resident slice");
+            std::array<float, DK> remaining{};
+            std::copy_n(w.data<float>() + 1, DK - 1, remaining.begin() + 1);
+            const auto expected = codec_reference_moe(gate, up, down, input,
+                {idx.data<int32_t>(), DK}, remaining, 1, DK);
+            auto actual = ctx.download(out);
+            if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, expected) < 0.025))
+                throw std::runtime_error("Promoted expert double-counted after full-resident fallback");
+            if (!full_resident->can_decode_full_layer(ctx, layer))
+                throw std::runtime_error("can_decode_full_layer did not re-enable after evicting the promoted expert");
+            layer.expert_to_slot.clear();
+        }
         // Consecutive admissions of a wide then a narrow expert must use
         // disjoint bounce slots. Do not download or synchronize between layers.
         {

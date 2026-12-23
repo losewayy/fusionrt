@@ -927,8 +927,17 @@ bool CudaMoeWindow::can_decode_full_layer(CudaContext& ctx, const CudaSparseMoEL
     if (capture != cudaStreamCaptureStatusNone) return false;
     if (!ensure_allocated(ctx)) return false;
     auto& state = register_layer(ctx, layer);
-    return state.fully_resident && state.capacity > 0 && state.map.data != nullptr &&
-           (resident_prepopulated_ || mode_ == Mode::Stream);
+    if (!state.fully_resident || state.capacity <= 0 || !state.map.data ||
+        (!resident_prepopulated_ && mode_ != Mode::Stream)) return false;
+    // Reject the fast path if any cached slot holds a promoted expert so decode_layer
+    // evicts it and publishes the updated map via map_bounce_ instead of double-counting.
+    const int host_first = host_first_expert(layer);
+    const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
+    for (int s = 0; s < state.capacity; ++s) {
+        const int e = state.slot_to_expert[s];
+        if (e >= 0 && !is_cold_expert(layer, e, host_first, host_count)) return false;
+    }
+    return true;
 }
 
 bool CudaMoeWindow::decode_full_layer(CudaContext& ctx, const CudaSparseMoELayer& layer,

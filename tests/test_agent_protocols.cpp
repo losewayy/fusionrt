@@ -475,6 +475,58 @@ static void test_model_behavior_and_jinja_edge_cases() {
             apply_sampling_defaults(s_zero, {}, {}, explicit_zero_temp);
             check(s_zero.temperature == 0.0f && std::abs(s_zero.top_p - 0.9f) < 1e-4f,
                   "Explicit metadata temperature=0.0 is preserved without fallback overwrite");
+
+            // Model-metadata greedy (temperature<=0 or do_sample=false) suppresses default preset penalties
+            // while preserving explicit metadata or request overrides.
+            ModelSamplingDefaults qwen_zero;
+            qwen_zero.architecture = "qwen35";
+            qwen_zero.temperature = 0.0f;
+            SamplingParams s_qz;
+            apply_sampling_defaults(s_qz, {}, p_think, qwen_zero);
+            check(s_qz.temperature == 0.0f && s_qz.presence_penalty == 0.0f && s_qz.repeat_penalty == 1.0f,
+                  "Metadata temperature=0.0 suppresses Qwen3.5 thinking preset presence_penalty=1.5");
+
+            ModelSamplingDefaults qwen_zero_meta_pres = qwen_zero;
+            qwen_zero_meta_pres.presence_penalty = 0.4f;
+            SamplingParams s_qzm;
+            apply_sampling_defaults(s_qzm, {}, p_think, qwen_zero_meta_pres);
+            check(s_qzm.temperature == 0.0f && std::abs(s_qzm.presence_penalty - 0.4f) < 1e-4f &&
+                  s_qzm.repeat_penalty == 1.0f,
+                  "Metadata temperature=0.0 preserves explicit metadata presence_penalty");
+
+            const auto pres_req = JsonValue::parse(R"({"presence_penalty":0.6})").as_object();
+            auto s_qzr = parse_generation(pres_req, "max_tokens").sampling;
+            apply_sampling_defaults(s_qzr, pres_req, p_think, qwen_zero);
+            check(s_qzr.temperature == 0.0f && std::abs(s_qzr.presence_penalty - 0.6f) < 1e-4f &&
+                  s_qzr.repeat_penalty == 1.0f,
+                  "Metadata temperature=0.0 preserves explicit request presence_penalty override");
+
+            ModelSamplingDefaults qwen_no_sample;
+            qwen_no_sample.architecture = "qwen35";
+            qwen_no_sample.do_sample = false;
+            SamplingParams s_qns;
+            s_qns.presence_penalty = 0.8f;
+            s_qns.repeat_penalty = 1.2f;
+            apply_sampling_defaults(s_qns, {}, p_think, qwen_no_sample);
+            check(s_qns.temperature == 0.0f && s_qns.presence_penalty == 0.0f && s_qns.repeat_penalty == 1.0f,
+                  "Metadata do_sample=false suppresses default penalties");
+
+            ModelSamplingDefaults qwen_no_sample_meta = qwen_no_sample;
+            qwen_no_sample_meta.presence_penalty = 0.3f;
+            qwen_no_sample_meta.repeat_penalty = 1.1f;
+            SamplingParams s_qnsm;
+            apply_sampling_defaults(s_qnsm, {}, p_think, qwen_no_sample_meta);
+            check(s_qnsm.temperature == 0.0f && std::abs(s_qnsm.presence_penalty - 0.3f) < 1e-4f &&
+                  std::abs(s_qnsm.repeat_penalty - 1.1f) < 1e-4f,
+                  "Metadata do_sample=false preserves explicit metadata penalties");
+
+            ModelSamplingDefaults qwen2_zero;
+            qwen2_zero.architecture = "qwen2";
+            qwen2_zero.temperature = 0.0f;
+            SamplingParams s_q2z;
+            apply_sampling_defaults(s_q2z, {}, {}, qwen2_zero);
+            check(s_q2z.temperature == 0.0f && s_q2z.repeat_penalty == 1.0f,
+                  "Metadata temperature=0.0 suppresses Qwen2 preset repeat_penalty=1.05");
         }
 
         // Partial HTTP request (top_p without temperature) across all 6 target families.

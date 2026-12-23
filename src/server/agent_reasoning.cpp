@@ -304,6 +304,13 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         source = "fallback";
     }
 
+    // Greedy safety: when model metadata requests greedy decoding (do_sample=false or
+    // temperature<=0), suppress default family-preset penalties unless metadata itself sets them.
+    if (resolved.temperature && *resolved.temperature <= 0.0f) {
+        if (!model.presence_penalty) resolved.presence_penalty = 0.0f;
+        if (!model.repeat_penalty) resolved.repeat_penalty = 1.0f;
+    }
+
     bool server_applied = false;
     bool server_asks_greedy = false;
     if (server_overrides) {
