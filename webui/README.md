@@ -1,42 +1,27 @@
-# FusionRT WebUI
+# FusionRT dashboard
 
-Precision Instrument desktop console, local model launcher, and streaming workbench for [fusionrt](https://github.com/losewayy/fusionrt).
+The dashboard shows live requests from any client connected to `fusionrt serve`, including clients that do not stream responses. Switch between active requests, inspect recent requests, or view engine status and memory placement.
 
-```mermaid
-flowchart LR
-    UI["Browser Console (:5190)<br/>Telemetry Dashboard · Streaming Playground"] <--> L["fusionrt-launcher.exe (Go)<br/>Single binary · Embedded assets · Auto-restart worker"]
-    L <--> W["fusionrt serve<br/>OpenAI-compatible /v1 + live telemetry"]
-```
+## Build and install
 
-## Key Views
-
-- **Dashboard**: Tracks requests from any client, including non-streaming clients. It shows prefill and decode as they run, queue time, time to first token, cached input and the effective reasoning setting. Switch between active requests or expand one of the last 50 results. Each chart retains up to 120 samples received in this tab. Reloading restores summaries only.
-- **Launcher**: Adds model controls, logs and a Playground with images, sampling controls and the reasoning choices advertised by the loaded model. The Playground follows its own request ID when multiple clients are connected.
-- **Calibrated Dual Themes**: Switch cleanly between **Warm Paper Light** (`#F3F2EC` / `#E84A27`) and **Warm Charcoal Dark** (`#121210` / `#FF5D38`).
-
-## Quick Start
-
-Requires Node.js and Go 1.23+.
+Use Node.js 22.18+ with npm. From the repository root:
 
 ```sh
 cd webui
 npm ci
 npm run check
-npm run bundle
+npm test
+npm run dashboard
 ```
 
-`npm run bundle` compiles the Svelte app into `dist/` and builds the single-file launcher at `build/fusionrt-launcher.exe`. Place it alongside `fusionrt.exe` (or pass `--engine <path>` / `FUSIONRT_BIN`) and launch to open `http://127.0.0.1:5190/`.
+`npm run build` produces the same files. Copy the entire `build/dashboard/` directory next to the FusionRT executable, including the licenses. For ongoing development, run `npm ci` in `webui/` once and configure CMake with `-DFUSIONRT_BUILD_DASHBOARD=ON`. Building the CLI will also refresh the dashboard, even when the binary is already up to date. The server loads the files at startup. Start or restart `fusionrt serve` and open `/dashboard` on the API port.
 
-## Dashboard without the launcher
+For a separate read-only loopback port, add `--dashboard-port 5190` to the serve command and open `http://127.0.0.1:5190/`. Choose a free port distinct from the API port. See the [CLI guide](../docs/CLI_GUIDE.md) for server options.
 
-Run `npm run dashboard` (also included in `npm run bundle`). Copy the resulting `build/dashboard/` directory next to the engine executable. Start `fusionrt serve` as usual, then open `/dashboard` on its HTTP port. To use a second read-only loopback port, add `--dashboard-port 5190` and open `http://127.0.0.1:5190/`. Pick a free port distinct from the API and launcher. The page runs in the engine process and requires no separate web server.
+## Live telemetry
 
-The page reads `/health`, plus `/v1/telemetry/stream` (server-sent events). Use `/v1/telemetry` for a snapshot. The stream sends active counters about every 100 ms and summaries when requests finish. It contains no prompts, attachments, generated text or reasoning text. Prefill excludes cached tokens; **≈** marks progress estimated from completed layers within a batch. Decode counts confirmed tokens, including reasoning, over a recent window. Finished requests show backend averages. Draft guesses and network packet counts do not contribute to the live rate.
+The page reads `/health` and subscribes to `/v1/telemetry/stream` (server-sent events). The stream reports timing and token counts without prompts, attachments, generated text or reasoning text. A snapshot is available at `/v1/telemetry`.
 
-For headless or automated setups, configure model directories and `inferpeak` profiles in **Settings** or via `--models-dir`, `--profile`, `--data-dir`, `--port`, and `--no-browser`.
+Expand a request to compare matched prefix tokens with the number of matched tokens that still required recomputation. These counts appear only when the server reports them.
 
-## CUDA draft and expert placement
-
-In the model panel, use one slot, leave native MTP on Auto or Off, and paste the absolute path to a matching DFlash 2 checkpoint directory (containing `config.json` and the draft weights). Clear this field to use the MTP setting. The launcher passes `--dflash2` and `--adaptive-draft`; the engine decides when adaptive verification is available. Check the live speculative mode and proposal/acceptance counters on a multi-token request. A draft directory is not a vision projector.
-
-Advanced settings accept an optional per-model MoE heat file (`.fprof`). This is separate from the inferpeak device profile in Settings. Use a profile calibrated for the active GPU and backend. Switching to Vulkan clears CUDA-only paths. An empty draft field keeps existing presets compatible.
+Prefill excludes cached tokens. The ≈ symbol marks progress estimated from completed layers within a batch. Live decode rates count confirmed tokens, including reasoning, over a recent window. Finished requests show backend averages. The dashboard keeps up to 600 samples per phase in this tab. Reloading restores recent summaries, without the live curves.

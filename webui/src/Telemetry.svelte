@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, type Snippet } from 'svelte'
+  import { tick } from 'svelte'
   import Overview from './Overview.svelte'
   import Oscilloscope from './Oscilloscope.svelte'
   import EngineMetrics from './EngineMetrics.svelte'
@@ -11,16 +11,13 @@
     ratio, speed, type Feed, type Point,
   } from './telemetry'
 
-  type Panel = 'requests' | 'engine' | 'logs'
+  let panel = $state<'requests' | 'engine'>('requests')
   let {
-    t, health, feed, panel = $bindable('requests'), logPanel, openPlayground, copy,
+    t, health, feed, copy,
   }: {
     t: Copy
     health?: Health
     feed: Feed
-    panel?: Panel
-    logPanel?: Snippet
-    openPlayground?: () => void
     copy: (value: string) => void
   } = $props()
 
@@ -51,8 +48,7 @@
   const routeHit = $derived(ratio(row?.vram_hit_routes, row?.total_expert_routes))
   const accepted = $derived(ratio(row?.spec_accepted, row?.spec_proposed))
   const notice = $derived({
-    connecting: t.connecting, reconnecting: t.reconnecting, offline: t.notLoaded,
-    paused: t.paused, online: t.waiting,
+    connecting: t.connecting, reconnecting: t.reconnecting, online: t.waiting,
   }[feed.status])
 
   function points(samples?: Point[], ms?: number, rate?: number, partial?: boolean): Point[] {
@@ -68,7 +64,6 @@
   if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return
   if (event.key === '1') panel = 'requests'
   else if (event.key === '2') panel = 'engine'
-  else if (event.key === '3' && logPanel) panel = 'logs'
 }} />
 
 <section class="monitor space-y-4" aria-label={t.telemetry}>
@@ -198,10 +193,6 @@
           onclick={() => (panel = 'requests')}>{t.traceLedger}</button>
         <button type="button" aria-pressed={panel === 'engine'} class="seg-btn px-3 py-1 font-medium" class:active={panel === 'engine'}
           onclick={() => (panel = 'engine')}>{t.engineStatus}</button>
-        {#if logPanel}
-          <button type="button" aria-pressed={panel === 'logs'} class="seg-btn px-3 py-1 font-medium" class:active={panel === 'logs'}
-            onclick={() => (panel = 'logs')}>{t.runtimeLogs}</button>
-        {/if}
       </div>
       {#if panel === 'requests'}
         <span class="muted">{t.recentWindow.replace('{n}', String(feed.recent.length))}</span>
@@ -209,12 +200,10 @@
     </div>
     {#if panel === 'requests'}
       {#key feed.instance}
-        <RequestHistory bind:this={ledger} {t} rows={feed.recent} curves={feed.curves} {openPlayground} {copy} />
+        <RequestHistory bind:this={ledger} {t} rows={feed.recent} curves={feed.curves} {copy} />
       {/key}
-    {:else if panel === 'engine'}
+    {:else}
       <EngineMetrics {t} {health} {row} />
-    {:else if logPanel}
-      {@render logPanel()}
     {/if}
   </div>
 </section>

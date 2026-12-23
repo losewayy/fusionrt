@@ -41,6 +41,7 @@ endif()
 
 option(FUSIONRT_BUILD_TESTS "Build C++ test suite" ON)
 option(FUSIONRT_BUILD_CLI "Build command-line executable" ON)
+option(FUSIONRT_BUILD_DASHBOARD "Build and stage the live dashboard alongside the CLI (requires npm ci in webui)" OFF)
 option(FUSIONRT_BUILD_OPS_ONLY "Build only the standalone operator library" OFF)
 option(FUSIONRT_ENABLE_CUDA "Enable CUDA backend" ON)
 option(FUSIONRT_REQUIRE_NVRTC "Fail configuration if CUDA NVRTC JIT is unavailable" OFF)
@@ -660,6 +661,17 @@ endif()
 if(FUSIONRT_BUILD_CLI)
     add_executable(fusionrt src/cli/main.cpp)
     target_link_libraries(fusionrt PRIVATE fusionrt_core)
+    if(FUSIONRT_BUILD_DASHBOARD)
+        find_program(FUSIONRT_NPM NAMES npm.cmd npm REQUIRED)
+        # Stage independently of the link step: UI-only changes must reach serve too.
+        add_custom_target(fusionrt_dashboard
+            COMMAND "${FUSIONRT_NPM}" run dashboard
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/webui/build/dashboard" "$<TARGET_FILE_DIR:fusionrt>/dashboard"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/webui"
+            VERBATIM)
+        add_dependencies(fusionrt fusionrt_dashboard)
+    endif()
     if(FUSIONRT_ENABLE_VULKAN)
         add_custom_command(TARGET fusionrt POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_BIN_DIR}" "$<TARGET_FILE_DIR:fusionrt>/shaders"

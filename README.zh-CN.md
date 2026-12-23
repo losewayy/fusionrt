@@ -42,7 +42,7 @@ CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBIL
 
 投机解码（`--dflash2`、`--spec-mtp`、`--mtp-model`）、视觉输入（`--mmproj`）与显存调度选项见 [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)。在支持的 CUDA 模型上，多模态图片输入后同样可以使用原生 MTP 或 DFlash 2。
 
-把 [webui 资源](webui/README.md#dashboard-without-the-launcher) 放在可执行文件同目录后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
+安装[仪表盘资源](webui/README.md#build-and-install)后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
 
 CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，首问需等待加载。空闲时可用 `--idle-sleep SEC` 休眠并保留权重，或用 `--idle-unload SEC` 卸载权重。两项默认关闭，都从队列进入空闲时开始计时。查看 `GET /health` 的 `lifecycle` 可区分未加载（`unloaded`）、就绪（`ready`）和休眠（`sleeping`）。
 
@@ -146,7 +146,7 @@ Vulkan 测试通过 `nv-vk64.json` 固定选用 RTX 5070 Ti 独显，空缺项�
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — 硬件带宽与算力画像工具，生成 `device_profile.<backend>.json`。
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — 基于 `fusionrt_ops` 的 ComfyUI GGUF 与 `NVFP4` 扩散扩展。
-- [webui](webui/README.md) — 仓库内的桌面界面和 Go 启动器。独立的 `fusionrt-ui` 工作区可能与此版本不同，联调时记录实际使用的启动器和前端资源版本。
+- [webui](webui/README.md) — `fusionrt serve` 自带的实时仪表盘，无需另启服务。
 - [kernprobe](https://github.com/losewayy/kernprobe) — 差分 logits 校验与算子 Roofline 工具。
 
 ## License

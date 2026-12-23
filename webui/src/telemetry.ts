@@ -1,4 +1,3 @@
-import type { TurnUsage } from './history'
 import type { Copy } from './i18n'
 import type { Health, Placement } from './runtime'
 
@@ -7,6 +6,8 @@ export type RequestRow = {
   phase: 'queued' | 'preparing' | 'vision' | 'prefill' | 'decode' | 'completed' | 'cancelled' | 'failed'
   prompt_tokens?: number
   cached_tokens?: number
+  prefix_common_tokens?: number
+  prefix_restore_gap_tokens?: number
   prefilled_tokens?: number
   prefill_partial?: boolean
   prefill_progress?: number
@@ -26,6 +27,8 @@ export type RequestRow = {
   spec_proposed?: number
   spec_accepted?: number
   cuda_graph?: boolean
+  cuda_graph_partial_fallback?: boolean
+  cuda_graph_eager_fallback_steps?: number
   gpu_resident_experts?: number
   total_expert_routes?: number
   vram_hit_routes?: number
@@ -37,12 +40,12 @@ export type Point = { ms: number; rate: number; partial?: boolean }
 export type Curves = { prefill: Point[]; decode: Point[] }
 export type Feed = Frame & {
   recent: RequestRow[]
-  status: 'connecting' | 'online' | 'reconnecting' | 'offline' | 'paused'
+  status: 'connecting' | 'online' | 'reconnecting'
   curves: Map<number, Curves>
 }
 
-export function emptyFeed(status: Feed['status'] = 'connecting'): Feed {
-  return { status, instance: '', active: [], recent: [], curves: new Map() }
+export function emptyFeed(): Feed {
+  return { status: 'connecting', instance: '', active: [], recent: [], curves: new Map() }
 }
 
 // Keep separate time axes: prefill can be over before a single decode sample arrives.
@@ -162,30 +165,30 @@ export function prefillProgress(row?: RequestRow) {
   return fresh && row.prefilled_tokens != null ? Math.min(1, row.prefilled_tokens / fresh) : undefined
 }
 
+// Includes tool output and delimiters; this is not a count of visible words.
+export function nonReasoningRate(row: RequestRow) {
+  const { phase, elapsed_ms, generated_tokens, reasoning_tokens } = row
+  if (phase !== 'completed' || !(elapsed_ms > 0) || !Number.isFinite(elapsed_ms) ||
+      reasoning_tokens == null || reasoning_tokens < 0 || reasoning_tokens > generated_tokens) return undefined
+  return (generated_tokens - reasoning_tokens) * 1000 / elapsed_ms
+}
+
 // Limit exported JSON to timing and counters, even if a future server adds
 // client metadata or text to the event.
 export function requestReport(row: RequestRow) {
   return JSON.stringify(row, [
     'id', 'phase', 'prompt_tokens', 'cached_tokens', 'prefilled_tokens', 'prefill_progress', 'prefill_partial',
+    'prefix_common_tokens', 'prefix_restore_gap_tokens',
     'generated_tokens', 'reasoning_tokens', 'queue_ms', 'prepare_ms', 'prefill_ms', 'first_token_ms', 'decode_ms',
     'elapsed_ms', 'prefill_tok_s', 'decode_tok_s', 'reasoning', 'requested_effort', 'effective_effort', 'budget_tokens',
     'speculative_mode', 'speculative_active', 'spec_proposed', 'spec_accepted', 'cuda_graph',
+    'cuda_graph_partial_fallback', 'cuda_graph_eager_fallback_steps',
     'gpu_resident_experts', 'total_expert_routes', 'vram_hit_routes', 'pcie_hit_routes', 'cpu_fallback_routes',
   ], 2)
 }
 
-export function cacheHit(usage: TurnUsage) {
-  return ratio(usage.cachedTokens, usage.inputTokens)
-}
-
 export function ratio(count?: number, total?: number) {
   return count != null && total && total > 0 ? count / total : undefined
-}
-
-export function logLevel(line: string): 'error' | 'warn' | 'info' {
-  if (/\b(error|fatal|failed|failure)\b/i.test(line)) return 'error'
-  if (/\b(warn|warning)\b/i.test(line)) return 'warn'
-  return 'info'
 }
 
 export function devicePlan(placement: Placement) {

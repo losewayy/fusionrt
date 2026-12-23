@@ -4,14 +4,13 @@
   import Oscilloscope from './Oscilloscope.svelte'
   import type { Copy } from './i18n'
   import {
-    duration, effortLabel, grouped, percent, phaseLabel, ratio, requestReport, speed, type Curves, type RequestRow,
+    duration, effortLabel, grouped, nonReasoningRate, percent, phaseLabel, ratio, requestReport, speed, type Curves, type RequestRow,
   } from './telemetry'
 
-  let { t, rows, curves, openPlayground, copy }: {
+  let { t, rows, curves, copy }: {
     t: Copy
     rows: RequestRow[]
     curves: Map<number, Curves>
-    openPlayground?: () => void
     copy: (value: string) => void
   } = $props()
 
@@ -66,6 +65,7 @@
       {#each visible as row (row.id)}
         {@const open = expanded === row.id}
         {@const accepted = ratio(row.spec_accepted, row.spec_proposed)}
+        {@const netRate = nonReasoningRate(row)}
         {@const routeHit = ratio(row.vram_hit_routes, row.total_expert_routes)}
         {@const trace = curves.get(row.id)}
         <tr class="trace-row" class:selected={open} data-phase={row.phase}>
@@ -90,6 +90,12 @@
               <dl>
                 <div><dt>{t.promptGen}</dt><dd>{grouped(row.prompt_tokens)} / {grouped(row.generated_tokens)}</dd></div>
                 <div><dt>{t.cached}</dt><dd>{grouped(row.cached_tokens)}</dd></div>
+                {#if row.prefix_common_tokens != null}
+                  <div><dt>{t.prefixCommon}</dt><dd>{grouped(row.prefix_common_tokens)}</dd></div>
+                {/if}
+                {#if row.prefix_restore_gap_tokens != null}
+                  <div><dt>{t.prefixRestoreGap}</dt><dd>{grouped(row.prefix_restore_gap_tokens)}</dd></div>
+                {/if}
                 <div><dt>{t.queueTime}</dt><dd>{duration(row.queue_ms)}</dd></div>
                 <div><dt>{t.prepareTime}</dt><dd>{duration(row.prepare_ms)}</dd></div>
                 <div><dt>{t.prefillTime}</dt><dd>{duration(row.prefill_ms)}</dd></div>
@@ -109,8 +115,14 @@
                 {#if row.reasoning_tokens != null}
                   <div><dt>{t.reasoningTokens}</dt><dd>{grouped(row.reasoning_tokens)}</dd></div>
                 {/if}
+                {#if netRate !== undefined}
+                  <div title={t.nonReasoningHint}><dt>{t.nonReasoningRate}</dt><dd>{speed(netRate)} tok/s</dd></div>
+                {/if}
                 {#if row.cuda_graph !== undefined}
-                  <div><dt>{t.graph}</dt><dd>{row.cuda_graph ? t.on : t.off}</dd></div>
+                  <div><dt>{t.graph}</dt><dd>{row.cuda_graph_partial_fallback ? t.partialGraph : row.cuda_graph ? t.on : t.off}</dd></div>
+                {/if}
+                {#if row.cuda_graph_eager_fallback_steps}
+                  <div><dt>{t.fallbackSteps}</dt><dd>{grouped(row.cuda_graph_eager_fallback_steps)}</dd></div>
                 {/if}
                 {#if row.speculative_active !== undefined}
                   <div><dt>{t.speculative}</dt><dd>{row.speculative_active ? row.speculative_mode?.toUpperCase() || t.on : t.off}</dd></div>
@@ -146,9 +158,6 @@
           <td colspan="8">
             <div class="flex flex-col items-center gap-3 py-6">
               <span>{t.noRequests}</span>
-              {#if openPlayground && !rows.length}
-                <button type="button" class="btn-instrument px-3 py-1.5 rounded-md" onclick={openPlayground}>{t.goPlayground}</button>
-              {/if}
             </div>
           </td>
         </tr>

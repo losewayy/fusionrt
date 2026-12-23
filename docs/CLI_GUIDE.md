@@ -298,6 +298,8 @@ CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_pr
 
 #### 请求级前缀复用
 
+CUDA 服务完成一次前缀比较后，`fusionrt_diagnostics` 和 `/v1/telemetry` 的历史请求会报告 `prefix_common_tokens`（比较过的候选中最长的相同前缀）和 `prefix_restore_gap_tokens`（其中未能复用的部分）。例如，输入 1000、相同 990、缓存命中 800 时，有 10 个词元在匹配范围之外，另有 190 个相同词元需要重算。差额可以来自状态检查点、恢复代价或重算末行等因素，单凭它无法确定原因。未测量时省略字段。诊断无需保存提示词。
+
 排查重试延迟时，分别核对主模型和草稿。例如，主模型日志显示 `prompt_tokens=411 cached_tokens=384`，表示仍需预填 27 个词元。若同时看到 `draft_prefilled_tokens=411`，草稿重算了整个提示。若 `spec_proposed=0` 且草稿预填和命中均为零，不能据此认定草稿完整命中。
 
 `/v1/completions` 的 `usage.prompt_tokens_details.cached_tokens` 表示本次请求的复用量，已包含在 `prompt_tokens` 中。流式请求同时设置 `"stream":true` 和 `"stream_options":{"include_usage":true}`，在结束原因之后、`[DONE]` 之前读取 `choices: []` 的用量事件。默认流不发送该事件。
@@ -447,9 +449,10 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
 
 ### 6. 服务监控与思考档位
 
-在 `webui/` 运行 `npm ci` 和 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 单独查看面板。
+在 `webui/` 运行 `npm ci`。日常开发可在 CMake 配置时加 `-DFUSIONRT_BUILD_DASHBOARD=ON`，构建 CLI 时会同步仪表盘资源。也可运行 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。页面在服务启动时载入。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 查看同一面板。
 
 - `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
+- 历史详情的“非思考 token / 总耗时”用生成量减去报告的思考量，再除以服务端总秒数（含排队、预填和生成）。仍含工具调用和分隔符，不能当成可见文字速度或任务正确率。缺少思考统计时不显示。生成速度只衡量解码阶段，包含思考。CUDA Graph 部分回退时可在同一处核对回退步数。
 - 核对跨重启恢复时，先确认 `/health` 中 `disk_prefix.hits` 增加，再检查请求的 `cached_tokens` 和 `prefilled_tokens`。DFlash 2 的草稿窗口需单独核对。例如，21,542 个输入词元中若从磁盘恢复了 21,504 个，主模型只需预填 38 个。此时草稿的 `draft_window_tokens` 可能只有 38，即使 `draft_window_expected_tokens` 为 2,048。
 - 核对一次 Chat 请求时，先用响应头里的请求 ID 找到 `recent` 中同一条记录。将 `usage.prompt_tokens`、`usage.completion_tokens`、`usage.completion_tokens_details.reasoning_tokens` 分别与 `prompt_tokens`、`generated_tokens`、`reasoning_tokens` 对照。流式请求需设置 `stream_options.include_usage=true` 才会收到末尾的用量事件。投机接受数和 CUDA Graph 使用情况见带 `finish_reason` 的事件。
 - 如果模型在思考中提前输出 EOS，服务可能自动补上思考结束符并续写一次。完成记录保留原始输入和缓存命中数，合并两段的输出用量与投机统计。补入的结束符占用输出预算，计算解码速度时只统计两段实际执行的解码步。

@@ -44,7 +44,7 @@ The [mixed NVFP4/FP8 Swift-Qwen4 checkpoint](docs/MODEL_COMPATIBILITY.md#swift-q
 
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for speculative decoding (`--dflash2`, `--spec-mtp`, `--mtp-model`), vision (`--mmproj`), placement, and server options. On supported CUDA models, native MTP and DFlash 2 also work after image inputs.
 
-If the [webui assets](webui/README.md#dashboard-without-the-launcher) are placed alongside the binary, `/dashboard` serves a live request view on the same port. `GET /health` reports warmup progress, memory placement, and reasoning controls; `GET /v1/telemetry/stream` streams active request metrics.
+With the [dashboard assets](webui/README.md#build-and-install) installed alongside the binary, open `/dashboard` on the API port to view live requests. `GET /health` reports warmup progress, memory placement, and reasoning controls; `GET /v1/telemetry/stream` streams active request metrics.
 
 CUDA `serve --lazy` defers loading weights until the first inference request passes input validation. That request pays the load cost. To release resources between requests, set `--idle-sleep SEC` to keep weights loaded or `--idle-unload SEC` to unload them. Both timers start when the queue becomes idle and default to off. Check `lifecycle` in `GET /health` for `unloaded`, `ready`, or `sleeping`.
 
@@ -148,7 +148,7 @@ Vulkan runs pin `nv-vk64.json` to select the discrete RTX 5070 Ti over the iGPU.
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — Hardware memory-bandwidth and compute profiler generating `device_profile.<backend>.json`.
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — ComfyUI extension backed by `fusionrt_ops` for GGUF and `NVFP4` diffusion models.
-- [webui](webui/README.md) — In-tree desktop UI and Go launcher. The standalone `fusionrt-ui` checkout can differ; record which launcher and assets you tested.
+- [webui](webui/README.md) — Live dashboard served by `fusionrt serve`. No separate server is needed.
 - [kernprobe](https://github.com/losewayy/kernprobe) — Differential logits parity and operator roofline tool.
 
 ## License
