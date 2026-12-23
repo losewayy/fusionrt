@@ -30,7 +30,7 @@ public:
         std::optional<size_t> compact_pending = std::nullopt);
     ~CudaSharedExpertPrefill();
 
-    void start(int tokens = 0, bool allow_hybrid_share = true);
+    void start(int tokens = 0, bool allow_hybrid_share = true, int expected_sweeps = 1);
     void begin_chunk(bool has_next);
     int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     int prepare_selected(const CudaSparseMoELayer&, cudaStream_t, std::span<const uint8_t> selected);
@@ -135,6 +135,7 @@ private:
     std::thread issuer_;
     std::thread prefetcher_;
     std::atomic<size_t> upload_job_{0};
+    std::atomic<bool> multi_chunk_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
     size_t consumed_ = 0;
@@ -164,7 +165,7 @@ public:
     bool enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
                size_t grouped_workspace, bool require_shared = false, size_t extra_scratch_bytes = 0,
                size_t extra_aux_scratch_bytes = 0, bool allow_hybrid_share = true,
-               std::optional<size_t> compact_pending = std::nullopt);
+               std::optional<size_t> compact_pending = std::nullopt, int expected_sweeps = 1);
     void begin_chunk(bool has_next);
     void finish();
     void* borrowed_scratch() const { return shared_ ? shared_->borrowed_scratch() : nullptr; }

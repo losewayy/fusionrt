@@ -32,6 +32,91 @@ void append_draft_window(JsonObject& out, const GenerationStats& stats) {
     out["draft_window_expected_tokens"] = stats.draft_window_expected_tokens;
 }
 
+namespace {
+double ns_to_ms(uint64_t ns) {
+    return static_cast<double>(ns) / 1e6;
+}
+
+void append_graph_and_transition(JsonObject& out, const GenerationStats& stats) {
+    out["cuda_graph_partial_fallback"] = stats.cuda_graph_partial_fallback;
+    out["cuda_graph_eager_fallback_steps"] = stats.cuda_graph_eager_fallback_steps;
+    if (!stats.cuda_graph_fallback_reason.empty()) {
+        out["cuda_graph_fallback_reason"] = stats.cuda_graph_fallback_reason;
+    }
+    JsonObject widths;
+    for (int w = 1; w <= 8; ++w) {
+        const auto& gw = stats.graph_by_width[static_cast<size_t>(w)];
+        if (gw.graph_steps + gw.eager_steps + gw.headroom_denied + gw.capture_failed <= 0) continue;
+        widths[std::to_string(w)] = JsonObject{
+            {"graph_steps", gw.graph_steps},
+            {"eager_steps", gw.eager_steps},
+            {"capture_ok", gw.capture_ok},
+            {"headroom_denied", gw.headroom_denied},
+            {"capture_failed", gw.capture_failed},
+            {"recovered", gw.recovered},
+            {"last_shortfall_bytes", gw.last_shortfall_bytes},
+        };
+    }
+    if (!widths.empty()) {
+        out["cuda_graph_widths"] = std::move(widths);
+    }
+    const auto& tp = stats.transition_profile;
+    if (tp.has_activity()) {
+        out["transition_profile"] = JsonObject{
+            {"qsa_d2h_ms", ns_to_ms(tp.qsa_d2h_ns)},
+            {"qsa_d2h_bytes", static_cast<int64_t>(tp.qsa_d2h_bytes)},
+            {"qsa_nvme_write_ms", ns_to_ms(tp.qsa_nvme_write_ns)},
+            {"qsa_nvme_write_bytes", static_cast<int64_t>(tp.qsa_nvme_write_bytes)},
+            {"qsa_trim_ms", ns_to_ms(tp.qsa_trim_ns)},
+            {"kv_ram_alloc_ms", ns_to_ms(tp.kv_ram_alloc_ns)},
+            {"kv_ram_d2h_ms", ns_to_ms(tp.kv_ram_d2h_ns)},
+            {"kv_ram_bytes", static_cast<int64_t>(tp.kv_ram_bytes)},
+            {"kv_nvme_d2h_wait_ms", ns_to_ms(tp.kv_nvme_d2h_wait_ns)},
+            {"kv_nvme_write_ms", ns_to_ms(tp.kv_nvme_write_ns)},
+            {"kv_nvme_write_bytes", static_cast<int64_t>(tp.kv_nvme_write_bytes)},
+            {"kv_nvme_write_batches", static_cast<int64_t>(tp.kv_nvme_write_batches)},
+            {"kv_host_demote_ms", ns_to_ms(tp.kv_host_demote_ns)},
+            {"kv_host_demote_bytes", static_cast<int64_t>(tp.kv_host_demote_bytes)},
+            {"kv_nvme_read_ms", ns_to_ms(tp.kv_nvme_read_ns)},
+            {"kv_nvme_read_bytes", static_cast<int64_t>(tp.kv_nvme_read_bytes)},
+            {"vmm_regrow_ms", ns_to_ms(tp.vmm_regrow_ns)},
+            {"vmm_regrow_added_bytes", static_cast<int64_t>(tp.vmm_regrow_added_bytes)},
+            {"prefill_sweep_ms", ns_to_ms(tp.prefill_sweep_ns)},
+            {"l2_pinned_experts", static_cast<int64_t>(tp.l2_pinned_experts)},
+            {"l2_pinned_bytes", static_cast<int64_t>(tp.l2_pinned_bytes)},
+            {"l2_pinned_calls", static_cast<int64_t>(tp.l2_pinned_calls)},
+            {"l2_pageable_experts", static_cast<int64_t>(tp.l2_pageable_experts)},
+            {"l2_pageable_bytes", static_cast<int64_t>(tp.l2_pageable_bytes)},
+            {"nvme_prefill_experts", static_cast<int64_t>(tp.nvme_prefill_experts)},
+            {"nvme_prefill_bytes", static_cast<int64_t>(tp.nvme_prefill_bytes)},
+            {"prefill_pack_wall_ms", ns_to_ms(tp.prefill_pack_wall_ns)},
+            {"prefill_direct_io_worker_ms", ns_to_ms(tp.prefill_direct_io_worker_ns)},
+            {"prefill_encode_worker_ms", ns_to_ms(tp.prefill_encode_worker_ns)},
+            {"prefill_direct_io_bytes", static_cast<int64_t>(tp.prefill_direct_io_bytes)},
+            {"prefill_h2d_submit_ms", ns_to_ms(tp.prefill_h2d_submit_ns)},
+            {"prefill_h2d_bytes", static_cast<int64_t>(tp.prefill_h2d_bytes)},
+            {"prefill_slot_wait_ms", ns_to_ms(tp.prefill_slot_wait_ns)},
+            {"restore_pack_wall_ms", ns_to_ms(tp.restore_pack_wall_ns)},
+            {"restore_direct_io_worker_ms", ns_to_ms(tp.restore_direct_io_worker_ns)},
+            {"restore_encode_worker_ms", ns_to_ms(tp.restore_encode_worker_ns)},
+            {"restore_direct_io_bytes", static_cast<int64_t>(tp.restore_direct_io_bytes)},
+            {"restore_h2d_submit_ms", ns_to_ms(tp.restore_h2d_submit_ns)},
+            {"restore_h2d_bytes", static_cast<int64_t>(tp.restore_h2d_bytes)},
+            {"restore_slot_wait_ms", ns_to_ms(tp.restore_slot_wait_ns)},
+            {"d2d_capture_submit_ms", ns_to_ms(tp.d2d_capture_submit_ns)},
+            {"d2d_capture_calls", static_cast<int64_t>(tp.d2d_capture_calls)},
+            {"d2d_capture_bytes", static_cast<int64_t>(tp.d2d_capture_bytes)},
+            {"issuer_wait_ms", ns_to_ms(tp.issuer_wait_ns)},
+            {"window_ready_wait_ms", ns_to_ms(tp.window_ready_wait_ns)},
+            {"deferred_commit_ms", ns_to_ms(tp.deferred_commit_ns)},
+            {"deferred_captured_d2d", static_cast<int64_t>(tp.deferred_captured_d2d)},
+            {"deferred_uploaded_experts", static_cast<int64_t>(tp.deferred_uploaded_experts)},
+            {"deferred_uploaded_bytes", static_cast<int64_t>(tp.deferred_uploaded_bytes)},
+        };
+    }
+}
+} // namespace
+
 void Telemetry::set_lifecycle(std::string_view state) {
     std::lock_guard lock(mutex_);
     if (lifecycle_ == state) return;
@@ -258,6 +343,7 @@ JsonObject Telemetry::Row::json(Time now) const {
         if (s.prefix_prepare_ms > 0.0) out["prefix_prepare_ms"] = s.prefix_prepare_ms;
         append_draft_window(out, s);
         out["cuda_graph"] = graph;
+        append_graph_and_transition(out, s);
         out["fused_decode_steps"] = s.fused_decode_steps;
         if (s.total_expert_routes) {
             out["total_expert_routes"] = s.total_expert_routes;

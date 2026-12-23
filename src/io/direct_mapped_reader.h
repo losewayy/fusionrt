@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -376,11 +377,20 @@ public:
                      uint8_t* dst,
                      size_t offset,
                      size_t length,
-                     ThreadScratch& scratch) {
+                     ThreadScratch& scratch,
+                     uint64_t* read_ns = nullptr,
+                     uint64_t* encode_ns = nullptr) {
         if (!dst || length == 0 || !src.file_backed || !src.values ||
             offset > src.bytes || length > src.bytes - offset) {
             return false;
         }
+        auto add_ns = [](uint64_t* acc, std::chrono::steady_clock::time_point t0) {
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            if (dt.count() > 0) {
+                *acc += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
+            }
+        };
         if (src.planar_concat) {
             if (offset != 0 || length != src.bytes || src.values_bytes == 0 ||
                 src.values_bytes > src.bytes || src.scales_bytes > src.bytes - src.values_bytes) {
@@ -389,16 +399,21 @@ public:
             const uint8_t* vals = nullptr;
             const uint8_t* scales = nullptr;
             if (src.scales && src.scales_bytes > 0) {
-                if (!read_two_views({src.values, src.values_bytes}, scratch.values_buf,
-                                    {src.scales, src.scales_bytes}, scratch.scales_buf,
-                                    scratch, vals, scales)) {
-                    return false;
-                }
+                const auto t_read = read_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool ok = read_two_views({src.values, src.values_bytes}, scratch.values_buf,
+                                               {src.scales, src.scales_bytes}, scratch.scales_buf,
+                                               scratch, vals, scales);
+                if (read_ns) add_ns(read_ns, t_read);
+                if (!ok) return false;
             } else {
+                const auto t_read = read_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 vals = read_view({src.values, src.values_bytes}, scratch.values_buf, scratch);
+                if (read_ns) add_ns(read_ns, t_read);
                 if (!vals) return false;
             }
+            const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             src.pack_from(vals, scales, dst, 0, src.bytes);
+            if (encode_ns) add_ns(encode_ns, t_enc);
             return true;
         }
         if (src.encode) {
@@ -420,21 +435,30 @@ public:
                 if ((src.scales_bytes % total_blocks) != 0) return false;
                 const size_t scale_stride = src.scales_bytes / total_blocks;
                 const std::span<const uint8_t> scale_view{src.scales + first_block * scale_stride, blocks * scale_stride};
-                if (!read_two_views(val_view, scratch.values_buf,
-                                    scale_view, scratch.scales_buf,
-                                    scratch, vals, scales)) {
-                    return false;
-                }
+                const auto t_read = read_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool ok = read_two_views(val_view, scratch.values_buf,
+                                               scale_view, scratch.scales_buf,
+                                               scratch, vals, scales);
+                if (read_ns) add_ns(read_ns, t_read);
+                if (!ok) return false;
             } else {
+                const auto t_read = read_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 vals = read_view(val_view, scratch.values_buf, scratch);
+                if (read_ns) add_ns(read_ns, t_read);
                 if (!vals) return false;
             }
+            const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             src.encode(vals, scales, src.global, dst, 0, blocks, src.block_bytes);
+            if (encode_ns) add_ns(encode_ns, t_enc);
             return true;
         }
+        const auto t_read = read_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint8_t* vals = read_view({src.values + offset, length}, scratch.values_buf, scratch);
+        if (read_ns) add_ns(read_ns, t_read);
         if (!vals) return false;
+        const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::memcpy(dst, vals, length);
+        if (encode_ns) add_ns(encode_ns, t_enc);
         return true;
     }
 
@@ -442,17 +466,31 @@ public:
                                  uint8_t* dst,
                                  size_t offset,
                                  size_t length,
-                                 ThreadScratch& scratch, bool reuse_resident = false) {
+                                 ThreadScratch& scratch,
+                                 bool reuse_resident = false,
+                                 uint64_t* read_ns = nullptr,
+                                 uint64_t* encode_ns = nullptr) {
+        auto add_ns = [](uint64_t* acc, std::chrono::steady_clock::time_point t0) {
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            if (dt.count() > 0) {
+                *acc += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
+            }
+        };
         // A shared prefill sweep may have just read these immutable bytes.
         // Encoded sources have separate value/scale spans, so keep direct I/O.
         if (reuse_resident && src.file_backed && !src.encode && !src.planar_concat && src.values &&
             offset <= src.bytes && length <= src.bytes - offset &&
             resident_pages({src.values + offset, length}, scratch.values_buf)) {
+            const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             src.pack(dst, offset, length);
+            if (encode_ns) add_ns(encode_ns, t_enc);
             return false;
         }
-        if (pack_source(src, dst, offset, length, scratch)) return true;
+        if (pack_source(src, dst, offset, length, scratch, read_ns, encode_ns)) return true;
+        const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         src.pack(dst, offset, length);
+        if (encode_ns) add_ns(encode_ns, t_enc);
         return false;
     }
 

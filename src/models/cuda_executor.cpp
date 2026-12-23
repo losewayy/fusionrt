@@ -20,6 +20,7 @@
 #include "../core/moe_route_trace.h"
 #include "fusionrt/cost_model.h"
 #include "fusionrt/sampler.h"
+#include "fusionrt/transition_profile.h"
 #include "fusionrt/vision.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -821,10 +822,12 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                 next_checkpoint = full_page_offsets.size();
             }
             const bool rows_ok = grouped_rows_fit(target_rows, 0);
+            const int sweeps = std::max(1, (count + std::max(1, target_rows) - 1) / std::max(1, target_rows));
             if (rows_ok && prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
                                                     need_scratch, res_hc_bytes,
                                                     allow_adaptive_share && target_rows <= kMoePrefillUntiledRows,
-                                                    compact ? std::optional{draft_bytes} : std::nullopt) &&
+                                                    compact ? std::optional{draft_bytes} : std::nullopt,
+                                                    sweeps) &&
                 prefill_pool_guard.borrowed_scratch() != nullptr) {
                 // Only the final unreserved tile after an explicit checkpoint
                 // can share this sweep. Leave the live logits row untouched.
@@ -902,9 +905,10 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                         checkpoint = single_sweep_checkpoint(start_pos, end, prefix_anchor_tokens, save_prefix_checkpoints);
                         next_checkpoint = full_page_offsets.size();
                     }
+                    const int sweeps = std::max(1, (count + std::max(1, target_rows) - 1) / std::max(1, target_rows));
                     if (grouped_rows_fit(target_rows, target_tile) &&
                         prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
-                                                 need_scratch, 0, false) &&
+                                                 need_scratch, 0, false, std::nullopt, sweeps) &&
                         prefill_pool_guard.borrowed_scratch() != nullptr) {
                         borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
                                                       prefill_pool_guard.borrowed_scratch_bytes());
@@ -937,8 +941,10 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                 // are budgeted for a physical tile and reused across the whole graph.
                 const size_t frame_bytes = static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 512;
                 const auto tiled = prefill_workspace(ctx, false, target_tile, frame_bytes);
+                const int sweeps = std::max(1, (count + std::max(1, logical_rows) - 1) / std::max(1, logical_rows));
                 if (grouped_rows_fit(logical_rows, tiled.rows) &&
-                    prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true, 0, 0, false)) {
+                    prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true, 0, 0, false,
+                                             std::nullopt, sweeps)) {
                     capacity = logical_rows;
                     layer_tile = tiled.rows;
                     pool_entered = true;
@@ -954,9 +960,11 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
         // A borrowed tail cannot use the original resident map for a short
         // GEMV tile; preserve the ordinary per-pool path for such requests.
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
+        const int sweeps = std::max(1, (count + std::max(1, capacity) - 1) / std::max(1, capacity));
         prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes,
                                  /*require_shared=*/count < kWindowPrefillRows, 0, 0,
-                                 allow_adaptive_share && !(layered && capacity > kMoePrefillUntiledRows));
+                                 allow_adaptive_share && !(layered && capacity > kMoePrefillUntiledRows),
+                                 std::nullopt, sweeps);
     }
     bool route_tail = false;
     for (int begin = 0; begin < count;) {
@@ -1334,6 +1342,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                                std::span<const CudaPrefixImage> images, DraftProvider* draft,
                                                CudaPrefillProgress* progress, bool internal_continuation) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+    TransitionProfiler::instance().reset();
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
     sessions_.set_last_prefix_prepare_ms(0.0);
@@ -1513,7 +1522,8 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     const int page = pos / kKvPageTokens;
     if (graph && !r.trace && layered && layered_verification_deferred(sessions_, 1) &&
         r.layered_capture.prepare(page, [&] {
-            return sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram);
+            const auto pending_kv = sessions_.pending_graph_kv_bytes(pos, std::max(pos + 1, r.kv_end));
+            return sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv);
         })) {
         prepare_layered_verification(ctx, sessions_, 1, pos, std::max(pos + 1, r.kv_end));
     }

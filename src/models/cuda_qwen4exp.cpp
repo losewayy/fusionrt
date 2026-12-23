@@ -34,11 +34,31 @@
 #include <future>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 namespace fusionrt {
 namespace {
+
+std::mutex g_graph_slots_mutex;
+std::array<LayeredGraphSlotSummary, 10> g_graph_slots_snapshot{};
+
+void update_layered_graph_slots_snapshot(const CudaQwen4ExpState& state) {
+    std::array<LayeredGraphSlotSummary, 10> next{};
+    for (int m = 1; m <= 9; ++m) {
+        const auto& gc = state.graph_caches[static_cast<size_t>(m)];
+        if (!gc) continue;
+        next[static_cast<size_t>(m)] = {
+            m,
+            gc->initialized && !gc->capture_failed,
+            gc->headroom_denied,
+            gc->capture_failed && !gc->headroom_denied,
+        };
+    }
+    std::lock_guard lock(g_graph_slots_mutex);
+    g_graph_slots_snapshot = next;
+}
 
 void update_ple_prev_tokens(std::vector<int32_t>& prev, std::span<const int32_t> tokens, int keep) {
     if (keep <= 0 || tokens.empty()) return;
@@ -1032,7 +1052,7 @@ void execute_qwen4exp_trunk_cuda(
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
     LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch,
     const int* pos_dev, const int* kv_len_dev,
-    const CudaSessionManager* verify_sessions, int verify_kv_end,
+    CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
     const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix, CudaPrefillProgress* progress,
     bool bf16_res_hc) {
@@ -1250,17 +1270,6 @@ void execute_qwen4exp_trunk_cuda(
         }
         return true;
     }();
-    if (async_moe_ready) {
-        if (weights.moe_prefetch() && std::ranges::any_of(weights.moe_pools(), [](const auto& pool) {
-                return pool && pool->async_step_in_flight;
-            })) {
-            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
-            weights.finish_moe_async_step(ctx, false);
-        }
-        for (const auto& p : weights.moe_pools()) {
-            if (p) p->begin_async_step(ctx, stream);
-        }
-    }
 
     const bool m8_qsa_sparse_all = [&]() {
         if (!(M > 1 && verify && q4_replay != nullptr && pos_dev != nullptr && kv_len_dev != nullptr &&
@@ -1340,10 +1349,22 @@ void execute_qwen4exp_trunk_cuda(
     }
     Qwen4ExpGraphCache* gc = nullptr;
     const bool defer_lookup = ple_src && can_graph && qsa_in_graph && async_moe_ready && cfg.num_layers > 0;
+    struct GraphSnapshotGuard {
+        const CudaQwen4ExpState& state;
+        bool active = false;
+        ~GraphSnapshotGuard() {
+            if (active) update_layered_graph_slots_snapshot(state);
+        }
+    } snapshot_guard{q4_state, can_graph};
     if (can_graph) {
         auto& slot = q4_state.graph_caches[static_cast<size_t>(M)];
         if (!slot) slot = std::make_shared<Qwen4ExpGraphCache>();
         gc = slot.get();
+        gc->last_step_captured = false;
+        gc->last_step_headroom_denied = false;
+        gc->last_step_capture_failed = false;
+        gc->last_step_recovered = false;
+        gc->last_step_used_graph = false;
         if (!gc->capture_failed) {
             Qwen4ExpGraphCache::Key key;
             key.tok_embd = tok_embd_in.ptr();
@@ -1378,7 +1399,22 @@ void execute_qwen4exp_trunk_cuda(
             key.M = M;
             key.num_layers = cfg.num_layers;
             if (!gc->initialized || !(gc->key == key)) {
+                const bool prev_had_failure = gc->had_failure;
+                const int64_t prev_shortfall = gc->last_shortfall_bytes;
                 gc->reset();
+                if (verify_sessions) {
+                    // Prepare memory before capturing or binding any segment.
+                    // Resizing elastic pools may call invalidate_qwen4exp_graphs(),
+                    // so re-fetch the cache slot afterwards to avoid dangling gc.
+                    verify_sessions->prepare_cuda_graph_memory(ctx, start_pos, verify_kv_end);
+                    auto& refreshed = q4_state.graph_caches[static_cast<size_t>(M)];
+                    if (!refreshed) {
+                        refreshed = std::make_shared<Qwen4ExpGraphCache>();
+                        refreshed->had_failure = prev_had_failure;
+                        refreshed->last_shortfall_bytes = prev_shortfall;
+                    }
+                    gc = refreshed.get();
+                }
                 gc->key = key;
                 gc->pre_attn.resize(static_cast<size_t>(cfg.num_layers));
                 gc->qsa_post_attn.resize(static_cast<size_t>(cfg.num_layers));
@@ -1398,9 +1434,31 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
 
+    // Start async MoE step AFTER any graph-memory preparation (which may shrink
+    // elastic VMM pools and call finish_async_step()). Starting it earlier would
+    // leave async_moe_ready=true while async_step_in_flight was cleared, causing
+    // the GPU to stall waiting on a closed host worker signal.
+    if (async_moe_ready) {
+        if (weights.moe_prefetch() && std::ranges::any_of(weights.moe_pools(), [](const auto& pool) {
+                return pool && pool->async_step_in_flight;
+            })) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            weights.finish_moe_async_step(ctx, false);
+        }
+        for (const auto& p : weights.moe_pools()) {
+            if (p) p->begin_async_step(ctx, stream);
+        }
+    }
+
     const bool defer_post_moe = (gc != nullptr && !gc->capture_failed && cfg.num_layers > 0);
     if (step_prof) dp.graph_mode = defer_post_moe;
     bool reported_capture = false;
+    auto reset_gc_segments = [&]() {
+        for (auto& graph : gc->pre_attn) graph.reset();
+        for (auto& graph : gc->qsa_post_attn) graph.reset();
+        for (auto& graph : gc->fused_segments) graph.reset();
+        gc->tail.reset();
+    };
     auto run_segment = [&](std::unique_ptr<CudaGraphExec>& slot, auto&& fn) {
         if (!gc || gc->capture_failed) {
             fn();
@@ -1410,33 +1468,49 @@ void execute_qwen4exp_trunk_cuda(
         if (!slot->valid()) {
             try {
                 if (verify_sessions) {
-                    try {
-                        verify_sessions->require_cuda_graph_headroom(ctx, *slot, start_pos, verify_kv_end);
-                    } catch (const CudaGraphHeadroomError&) {
-                        gc->headroom_denied = true;
-                        throw;
-                    }
+                    verify_sessions->require_cuda_graph_headroom(ctx, *slot, start_pos, verify_kv_end);
                 }
                 slot->capture(stream, fn);
+                gc->last_step_captured = true;
+                if (gc->had_failure) {
+                    gc->last_step_recovered = true;
+                    gc->had_failure = false;
+                    std::clog << "qwen4exp: CUDA Graph recovered (M=" << M << ")\n";
+                }
                 if (prefill_prof_env && M > 1 && !reported_capture) {
                     std::clog << "[PREFILL_GRAPH M=" << M << "] segment captured, synchronous timing skipped\n";
                     reported_capture = true;
                 }
+            } catch (const CudaGraphHeadroomError& e) {
+                gc->headroom_denied = true;
+                gc->capture_failed = true;
+                gc->had_failure = true;
+                gc->last_step_headroom_denied = true;
+                gc->last_step_used_graph = false;
+                if (verify_sessions) {
+                    gc->last_shortfall_bytes = static_cast<int64_t>(verify_sessions->last_headroom_shortfall_bytes());
+                }
+                std::clog << "qwen4exp: CUDA Graph capture failed (M=" << M << "), falling back to eager: "
+                          << e.what() << '\n';
+                reset_gc_segments();
+                fn();
+                return;
             } catch (const std::exception& e) {
                 gc->capture_failed = true;
+                gc->had_failure = true;
+                gc->last_step_capture_failed = true;
+                gc->last_step_used_graph = false;
                 std::clog << "qwen4exp: CUDA Graph capture failed (M=" << M << "), falling back to eager: "
                           << e.what() << '\n';
                 // Continue this traversal eagerly with the same segment boundaries.
                 // Later layers still index the slot vectors for this invocation.
-                for (auto& graph : gc->pre_attn) graph.reset();
-                for (auto& graph : gc->qsa_post_attn) graph.reset();
-                for (auto& graph : gc->fused_segments) graph.reset();
-                gc->tail.reset();
+                reset_gc_segments();
                 fn();
                 return;
             }
         }
         slot->launch(stream);
+        gc->last_step_used_graph = true;
     };
 
     auto run_tail = [&]() {
@@ -2425,8 +2499,61 @@ void prepare_layered_verification(CudaContext& ctx, CudaSessionManager& sessions
     auto& cache = sessions.qwen4exp_state().graph_caches[static_cast<size_t>(rows)];
     // Retry only a memory refusal on a later request. Never recapture
     // inside a traversal that still references this cache's segment arrays.
-    if (cache && cache->headroom_denied) cache.reset();
-    if (!cache) sessions.prepare_cuda_graph_memory(ctx, first, end);
+    // Preserve had_failure/last_shortfall_bytes so a subsequent successful capture
+    // reports recovery cleanly.
+    if (cache && cache->headroom_denied) {
+        cache->reset();
+        cache->headroom_denied = false;
+        cache->capture_failed = false;
+        sessions.prepare_cuda_graph_memory(ctx, first, end);
+    } else if (!cache || !cache->initialized) {
+        sessions.prepare_cuda_graph_memory(ctx, first, end);
+    }
+    update_layered_graph_slots_snapshot(sessions.qwen4exp_state());
+}
+
+LayeredGraphStepOutcome layered_trunk_last_step_outcome(CudaSessionManager& sessions, int rows) {
+    if (rows < 0 || static_cast<size_t>(rows) >= sessions.qwen4exp_state().graph_caches.size()) return {};
+    const auto& gc = sessions.qwen4exp_state().graph_caches[static_cast<size_t>(rows)];
+    if (!gc) return {};
+    return {
+        gc->last_step_used_graph,
+        gc->last_step_captured,
+        gc->last_step_headroom_denied,
+        gc->last_step_capture_failed,
+        gc->last_step_recovered,
+        gc->last_shortfall_bytes,
+    };
+}
+
+std::vector<LayeredGraphSlotSummary> layered_trunk_graph_slots_summary(const CudaSessionManager& sessions) {
+    std::vector<LayeredGraphSlotSummary> out;
+    const auto& caches = sessions.qwen4exp_state().graph_caches;
+    for (int m = 1; m < static_cast<int>(caches.size()); ++m) {
+        const auto& gc = caches[static_cast<size_t>(m)];
+        if (!gc) continue;
+        out.push_back({
+            m,
+            gc->initialized && !gc->capture_failed,
+            gc->headroom_denied,
+            gc->capture_failed && !gc->headroom_denied,
+        });
+    }
+    return out;
+}
+
+std::vector<LayeredGraphSlotSummary> layered_trunk_graph_slots_snapshot() {
+    std::lock_guard lock(g_graph_slots_mutex);
+    std::vector<LayeredGraphSlotSummary> out;
+    for (const auto& s : g_graph_slots_snapshot) {
+        if (s.width > 0) out.push_back(s);
+    }
+    return out;
+}
+
+void clear_layered_graph_slots_snapshot() {
+    std::lock_guard lock(g_graph_slots_mutex);
+    g_graph_slots_snapshot = {};
 }
 
 bool layered_trunk_graph_ready(CudaSessionManager& sessions, int rows) {

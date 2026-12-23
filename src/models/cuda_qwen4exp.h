@@ -72,6 +72,13 @@ struct Qwen4ExpGraphCache {
     bool initialized = false;
     bool capture_failed = false;
     bool headroom_denied = false;
+    bool had_failure = false;
+    int64_t last_shortfall_bytes = 0;
+    bool last_step_captured = false;
+    bool last_step_headroom_denied = false;
+    bool last_step_capture_failed = false;
+    bool last_step_recovered = false;
+    bool last_step_used_graph = false;
     std::vector<std::unique_ptr<CudaGraphExec>> pre_attn;
     std::vector<std::unique_ptr<CudaGraphExec>> qsa_post_attn;
     std::vector<std::unique_ptr<CudaGraphExec>> fused_segments;
@@ -128,6 +135,27 @@ struct Qwen4ExpMtpGraphCache {
     }
 };
 
+struct LayeredGraphStepOutcome {
+    bool used_graph = false;
+    bool captured = false;
+    bool headroom_denied = false;
+    bool capture_failed = false;
+    bool recovered = false;
+    int64_t last_shortfall_bytes = 0;
+};
+
+struct LayeredGraphSlotSummary {
+    int width = 0;
+    bool ready = false;
+    bool headroom_denied = false;
+    bool capture_failed = false;
+};
+
+LayeredGraphStepOutcome layered_trunk_last_step_outcome(CudaSessionManager& sessions, int rows);
+std::vector<LayeredGraphSlotSummary> layered_trunk_graph_slots_summary(const CudaSessionManager& sessions);
+std::vector<LayeredGraphSlotSummary> layered_trunk_graph_slots_snapshot();
+void clear_layered_graph_slots_snapshot();
+
 // Executes the full Qwen4Exp trunk (layers 0 .. num_layers - 1) and optionally
 // computes final logits via output_hc_{norm,down,up} + lm_head.
 // When nextn_out != nullptr, writes pre-mixer res_hc [M, hc * H] into nextn_out.
@@ -140,7 +168,7 @@ void execute_qwen4exp_trunk_cuda(
     GdnReplay* gdn_replay = nullptr, Qwen4ExpReplay* q4_replay = nullptr,
     LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false,
     const int* pos_dev = nullptr, const int* kv_len_dev = nullptr,
-    const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
+    CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
     const int32_t* mrope_positions = nullptr, int rope_offset = 0,
     const DraftObservation* draft_observation = nullptr, CudaPromptGroup* group = nullptr,
     CudaPromptSuffix* suffix = nullptr, CudaPrefillProgress* progress = nullptr,

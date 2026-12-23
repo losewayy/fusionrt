@@ -1,5 +1,7 @@
 #include "cuda_session.h"
+#include "cuda_qwen4exp.h"
 #include "cuda_moe_pool.h"
+#include "fusionrt/transition_profile.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "../core/elastic_working_set.h"
 #include "cuda_memory_budget.h"
@@ -29,6 +31,15 @@ static bool trace_cuda_prefix() {
 static void trace_checkpoint_eviction(int tokens, const char* reason) {
     if (trace_cuda_prefix())
         std::clog << "CUDA checkpoint: evicted=" << tokens << " reason=" << reason << '\n';
+}
+
+template <class Fn>
+static size_t timed_qsa_trim(Fn&& fn) {
+    const auto t0 = TransitionProfiler::Clock::now();
+    const size_t freed = fn();
+    TransitionProfiler::instance().qsa_trim_ns.fetch_add(
+        TransitionProfiler::elapsed_ns(t0), std::memory_order_relaxed);
+    return freed;
 }
 
 void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
@@ -338,6 +349,7 @@ std::shared_ptr<CudaSessionManager::QsaPooledBackup> CudaSessionManager::materia
             try {
                 backup->host_ticket = credit.reserve(bytes, limit);
                 if (backup->host_ticket) {
+                    const auto d2h_t0 = TransitionProfiler::Clock::now();
                     backup->pageable_host.resize(bytes);
                     for (size_t i = 0; i < max_layers; ++i) {
                         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
@@ -346,6 +358,10 @@ std::shared_ptr<CudaSessionManager::QsaPooledBackup> CudaSessionManager::materia
                             layer_bytes, cudaMemcpyDeviceToHost, ctx.stream()));
                     }
                     ctx.synchronize();
+                    TransitionProfiler::instance().qsa_d2h_ns.fetch_add(
+                        TransitionProfiler::elapsed_ns(d2h_t0), std::memory_order_relaxed);
+                    TransitionProfiler::instance().qsa_d2h_bytes.fetch_add(
+                        bytes, std::memory_order_relaxed);
                     return backup;
                 }
             } catch (const std::bad_alloc&) {
@@ -1236,7 +1252,7 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
             break;
         }
         cuda_kv_pool_.truncate(victim->pages, 0);
-        trim_qsa_backing(*victim, 0, &ctx);
+        timed_qsa_trim([&] { return trim_qsa_backing(*victim, 0, &ctx); });
         clear_slot_state(*victim);
     }
     ctx.synchronize();
@@ -1274,7 +1290,7 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
     if (target <= 0) {
         clear_cuda_history();
         truncate(0);
-        trim_qsa_backing(active(), 0);
+        timed_qsa_trim([&] { return trim_qsa_backing(active(), 0); });
         return false;
     }
     auto& slot = active();
@@ -1289,7 +1305,7 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
         if (!best) {
             clear_cuda_history();
             truncate(0);
-            trim_qsa_backing(slot, 0);
+            timed_qsa_trim([&] { return trim_qsa_backing(slot, 0); });
             return false;
         }
         const int keep_tokens = best->tokens;
@@ -1297,19 +1313,19 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
         if (best->snapshot->on_nvme() && !staged.read(*best->snapshot, *this)) {
             clear_cuda_history();
             truncate(0);
-            trim_qsa_backing(slot, 0);
+            timed_qsa_trim([&] { return trim_qsa_backing(slot, 0); });
             return false;
         }
         const bool pooled_on_gpu = qsa_live_pooled_valid(slot, keep_tokens, best->snapshot->qsa_tail_rope.size());
         if (!restore_checkpoint_state(ctx, slot, *best, staged.bytes(), pooled_on_gpu)) {
             clear_cuda_history();
             truncate(0);
-            trim_qsa_backing(slot, 0);
+            timed_qsa_trim([&] { return trim_qsa_backing(slot, 0); });
             return false;
         }
         ctx.synchronize();
         truncate(keep_tokens);
-        trim_qsa_backing(slot, keep_tokens);
+        timed_qsa_trim([&] { return trim_qsa_backing(slot, keep_tokens); });
         retain_tokens(tokens.first(keep_tokens), fused, images);
         return true;
     }
@@ -1520,7 +1536,7 @@ void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
     if (cuda_kv_pool_.lease_pages()) reserve_lease_backing(0, 0, false, cuda_kv_page_bytes());
     if (!keep_prefix) {
         cuda_kv_pool_.truncate(slot.pages, 0);
-        trim_qsa_backing(slot, 0);
+        timed_qsa_trim([&] { return trim_qsa_backing(slot, 0); });
         clear_slot_state(slot);
     }
 }
@@ -1568,6 +1584,7 @@ void CudaSessionManager::invalidate_qwen4exp_graphs() {
         for (auto& gc : slot->qwen4exp.graph_caches) gc.reset();
         slot->qwen4exp.mtp_graph_cache.reset();
     }
+    clear_layered_graph_slots_snapshot();
 }
 
 void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, int next_tokens) {
@@ -1579,7 +1596,7 @@ void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, int next_tokens) {
     const int keep_qsa_tokens = (has_elastic_vmm_pools() && next_tokens > 0)
         ? elastic_prefill_rows(0, next_tokens)
         : next_tokens;
-    trim_qsa_backing(active(), keep_qsa_tokens);
+    timed_qsa_trim([&] { return trim_qsa_backing(active(), keep_qsa_tokens); });
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         std::vector<CudaKvPool::Table*> owners;
         for (const auto& slot : cuda_slots_) if (slot) owners.push_back(&slot->pages);
@@ -1591,6 +1608,7 @@ void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, int next_tokens) {
 
 void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing,
                                                      int first_write, int end) const {
+    last_headroom_shortfall_bytes_ = 0;
 #ifdef _WIN32
     // A replacement need not coexist with the old executable. Check only on
     // capture/recapture, not on the per-token replay path.
@@ -1611,6 +1629,7 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
         if (!memory.has_graph_headroom(elastic, pending_kv)) {
             // The amount to release also covers any existing DXGI budget overrun.
             const auto room = memory.expert_room(elastic, true, pending_kv);
+            last_headroom_shortfall_bytes_ = room.yield_bytes;
             throw CudaGraphHeadroomError("insufficient WDDM headroom for CUDA Graph (free=" +
                 std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) +
                 " bytes, residency reserve=" + std::to_string(memory.static_reserve(elastic)) +
@@ -1773,7 +1792,7 @@ void CudaSessionManager::discard_deferred_regrow(CudaContext& ctx) {
 
 void CudaSessionManager::trim_active_qsa_backing(CudaContext& ctx, int keep_tokens) {
     if (!initialized()) return;
-    (void)trim_qsa_backing(active(), keep_tokens, &ctx);
+    (void)timed_qsa_trim([&] { return trim_qsa_backing(active(), keep_tokens, &ctx); });
 }
 
 // Prefill can reclaim only the planned band. At a decode boundary even a
@@ -1786,12 +1805,13 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
     auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
     const size_t raw_yield = room.yield_bytes;
     const auto previous = covered_demotion_;
+    size_t round_covered = previous;
     std::optional<size_t> displaced_sample;
     if (live) {
         displaced_sample = cuda_local_demotion(ctx);
         if (displaced_sample) {
-            room = room.account_demotion(*displaced_sample, covered_demotion_);
-            if (previous != covered_demotion_)
+            room = room.account_demotion(*displaced_sample, round_covered);
+            if (previous != round_covered)
                 std::clog << "MoE WDDM local demotion: bytes=" << *displaced_sample
                           << " yield_request_bytes=" << room.yield_bytes << '\n';
         }
@@ -1805,10 +1825,72 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
             return total;
         };
         const auto before = resident_bytes();
-        resized = CudaMoePool::yield_elastic_pools(ctx, pools, room.yield_bytes, pressure);
+        size_t yield_request = room.yield_bytes;
+        size_t extra_demotion_yield = room.yield_bytes > raw_yield ? (room.yield_bytes - raw_yield) : 0;
+        bool chunk_step_attempted = false;
+        constexpr int kMaxYieldRounds = 3;
+        for (int round = 0; round < kMaxYieldRounds; ++round) {
+            const size_t round_before = resident_bytes();
+            const bool round_resized = CudaMoePool::yield_elastic_pools(ctx, pools, yield_request, pressure);
+            resized |= round_resized;
+            const size_t round_after = resident_bytes();
+            const size_t round_released = round_before > round_after ? (round_before - round_after) : 0;
+            if (!live || round + 1 >= kMaxYieldRounds) break;
+
+            const auto next_mem = sample_cuda_memory(ctx);
+            auto next_room = next_mem.expert_room(ctx.device_profile().elastic_vram, graph, pending);
+            const size_t next_raw_yield = next_room.yield_bytes;
+            if (const auto next_demoted = cuda_local_demotion(ctx)) {
+                displaced_sample = next_demoted;
+                next_room = next_room.account_demotion(*next_demoted, round_covered);
+                if (next_room.yield_bytes > next_raw_yield) {
+                    extra_demotion_yield = fit_offload::add(
+                        extra_demotion_yield, next_room.yield_bytes - next_raw_yield);
+                }
+            }
+            if (!next_room.yield_bytes) break;
+
+            bool has_shrinkable = false;
+            size_t min_chunk_step = 0;
+            for (const auto* pool : pools) {
+                if (!pool || !pool->has_elastic_vmm() || !pool->readonly_cache ||
+                    pool->prefill_active || pool->prefetch_slots > 0) continue;
+                const size_t unit = pool->slot_weight_bytes();
+                const size_t floor_bytes = static_cast<size_t>(std::max(0, pool->min_l1_slots)) * unit;
+                if (pool->elastic_vram_bytes() <= floor_bytes) continue;
+                has_shrinkable = true;
+                size_t step = 0;
+                if (pool->vmm_gate && pool->vmm_gate->initialized()) {
+                    step = pool->vmm_gate->chunk_allocation_bytes();
+                }
+                if (pool->vmm_up && pool->vmm_up->initialized()) {
+                    const size_t up_step = pool->vmm_up->chunk_allocation_bytes();
+                    if (up_step > 0 && (step == 0 || up_step < step)) step = up_step;
+                }
+                if (pool->vmm_down && pool->vmm_down->initialized()) {
+                    const size_t down_step = pool->vmm_down->chunk_allocation_bytes();
+                    if (down_step > 0 && (step == 0 || down_step < step)) step = down_step;
+                }
+                const size_t pool_min_step = std::max(step, unit);
+                if (pool_min_step > 0 && (min_chunk_step == 0 || pool_min_step < min_chunk_step)) {
+                    min_chunk_step = pool_min_step;
+                }
+            }
+            if (!has_shrinkable) break;
+            if (round_released == 0) {
+                // Shrink may be blocked by VMM physical chunk granularity.
+                // Make at most one live-queried 1-chunk step retry.
+                if (chunk_step_attempted || min_chunk_step == 0) break;
+                chunk_step_attempted = true;
+                yield_request = std::max(next_room.yield_bytes, min_chunk_step);
+            } else {
+                yield_request = next_room.yield_bytes;
+            }
+        }
         // A displacement not covered by the prefill band must still be
         // visible to decode. Count only bytes actually released.
         const auto released = before - std::min(before, resident_bytes());
+        covered_demotion_ = round_covered;
         if (covered_demotion_ > previous)
             covered_demotion_ = previous + std::min(covered_demotion_ - previous, released);
         // Planned KV growth is a loan; once that KV is gone its backing
@@ -1816,7 +1898,6 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
         // non-demotion overrun (persisting demotion is already deducted by
         // account_demotion() on every call).
         const auto displaced = covered_demotion_ - std::min(covered_demotion_, previous);
-        const auto extra_demotion_yield = room.yield_bytes > raw_yield ? (room.yield_bytes - raw_yield) : 0;
         const auto released_for_external = released > extra_demotion_yield ? (released - extra_demotion_yield) : 0;
         const auto recoverable_backing = fit_offload::add(cuda_kv_pool_.reserved_bytes(), extra_qsa_bytes(0));
         const auto unplanned = ElasticRegrowPolicy::unplanned_pressure_margin(
@@ -1824,6 +1905,7 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
             /*demotion_tracked=*/displaced_sample.has_value());
         if (resized && live && unplanned > 0) regrow_margin_ = std::max(regrow_margin_, unplanned);
     } else {
+        covered_demotion_ = round_covered;
         if (live && displaced_sample.has_value() && *displaced_sample == 0 && regrow_margin_ > 0) {
             regrow_margin_ = 0;
         }
@@ -2105,7 +2187,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
             auto& victim = *paused[evicted++];
             if (victim.lease_state == LeaseState::parked) victim.lease_state = LeaseState::evicted;
             cuda_kv_pool_.truncate(victim.pages, 0);
-            trim_qsa_backing(victim, 0, &ctx);
+            timed_qsa_trim([&] { return trim_qsa_backing(victim, 0, &ctx); });
             clear_slot_state(victim);
         }
     }
@@ -2703,7 +2785,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     // reuse for [0, prefix) stays valid).
     const int phase_qsa_tokens = std::max(
         prefix, prefix + elastic_prefill_rows(prefix, std::max(0, length - prefix)));
-    const size_t freed_qsa = trim_qsa_backing(slot, phase_qsa_tokens, &ctx);
+    const size_t freed_qsa = timed_qsa_trim([&] { return trim_qsa_backing(slot, phase_qsa_tokens, &ctx); });
     if (has_elastic_vmm_pools()) {
         const size_t reclaimable_kv = cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()
             ? (cuda_kv_pool_.reserved_bytes() - cuda_kv_pool_.bytes())

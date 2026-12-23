@@ -6,6 +6,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/elastic_host_memory.h"
+#include "fusionrt/transition_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -50,6 +51,7 @@ bool CudaSessionManager::write_qsa_pooled_to_nvme(CudaContext& ctx, const CudaSe
                                                    QsaPooledBackup& backup) {
     if (!nvme_blobs_ || !cuda_kv_pool_.nvme_auxiliary_capacity() || !backup.bytes || !backup.layers ||
         backup.pooled_cells <= 0 || !backup.row_bytes) return false;
+    const auto qsa_nvme_t0 = TransitionProfiler::Clock::now();
     try {
         std::vector<uint8_t> staging(std::min(kQsaNvmeChunkBytes, backup.bytes));
         std::vector<QsaPooledBackup::NvmeChunk> chunks;
@@ -98,6 +100,10 @@ bool CudaSessionManager::write_qsa_pooled_to_nvme(CudaContext& ctx, const CudaSe
         std::vector<uint8_t>().swap(backup.pageable_host);
         backup.host_ticket.reset();
         refresh_nvme_footprint();
+        TransitionProfiler::instance().qsa_nvme_write_ns.fetch_add(
+            TransitionProfiler::elapsed_ns(qsa_nvme_t0), std::memory_order_relaxed);
+        TransitionProfiler::instance().qsa_nvme_write_bytes.fetch_add(
+            backup.bytes, std::memory_order_relaxed);
         return true;
     } catch (const std::bad_alloc&) {
         refresh_nvme_footprint();
@@ -108,6 +114,7 @@ bool CudaSessionManager::write_qsa_pooled_to_nvme(CudaContext& ctx, const CudaSe
 bool CudaSessionManager::demote_qsa_pooled_to_nvme(QsaPooledBackup& backup) {
     if (!nvme_blobs_ || !cuda_kv_pool_.nvme_auxiliary_capacity() || !backup.bytes || !backup.on_host() ||
         backup.pageable_host.empty()) return false;
+    const auto qsa_nvme_t0 = TransitionProfiler::Clock::now();
     try {
         std::vector<QsaPooledBackup::NvmeChunk> chunks;
         for (size_t offset = 0; offset < backup.bytes; offset += kQsaNvmeChunkBytes) {
@@ -126,6 +133,10 @@ bool CudaSessionManager::demote_qsa_pooled_to_nvme(QsaPooledBackup& backup) {
         std::vector<uint8_t>().swap(backup.pageable_host);
         backup.host_ticket.reset();
         refresh_nvme_footprint();
+        TransitionProfiler::instance().qsa_nvme_write_ns.fetch_add(
+            TransitionProfiler::elapsed_ns(qsa_nvme_t0), std::memory_order_relaxed);
+        TransitionProfiler::instance().qsa_nvme_write_bytes.fetch_add(
+            backup.bytes, std::memory_order_relaxed);
         return true;
     } catch (const std::bad_alloc&) {
         refresh_nvme_footprint();

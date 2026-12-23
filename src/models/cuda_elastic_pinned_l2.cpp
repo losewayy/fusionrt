@@ -750,10 +750,16 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
     if (!trim_due(avail, force_simulated)) return 0;
 
     if (!force_simulated) {
-        // A small local shortfall calls for shrinking our own cache. On
-        // Windows a forced process trim also evicts live weights and pages
-        // of the request currently being decoded. Use the same OS-pressure
-        // check as the inference path before touching the working set.
+        // Before destroying pinned/pageable L2 expert slabs, retire clean
+        // read-only file-backed mappings (e.g. PLE table / model mmaps faulted
+        // into the active working set during a 1M prefill) back to Standby so
+        // ullAvailPhys reflects real host pressure rather than stale mmap pages.
+#ifdef _WIN32
+        (void)elastic_host::retire_registered_readonly_views();
+        avail = budget_->available();
+        if (avail) maybe_clear_eviction_guard(avail);
+        if (!trim_due(avail, false)) return 0;
+#endif
         elastic_host::reclaim_after_inference_phase();
         avail = budget_->available();
         if (avail) maybe_clear_eviction_guard(avail);

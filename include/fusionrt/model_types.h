@@ -3,6 +3,7 @@
 #include "fusionrt/tensor.h"
 #include "fusionrt/graph_ir.h"
 #include "fusionrt/device_profile.h"
+#include "fusionrt/transition_profile.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_context.h"
 #endif
@@ -246,6 +247,16 @@ enum class DraftFallback { none, context_limit, kv_capacity, no_proposals, state
 // Existing small-M quantized decode kernels support up to eight rows.
 inline constexpr int kMaxFusedDecodeRows = 8;
 
+struct GraphWidthStats {
+    int graph_steps = 0;
+    int eager_steps = 0;
+    int capture_ok = 0;
+    int headroom_denied = 0;
+    int capture_failed = 0;
+    bool recovered = false;
+    int64_t last_shortfall_bytes = 0;
+};
+
 struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
@@ -294,6 +305,11 @@ struct GenerationStats {
     int speculative_verifications = 0;
     // Conditioning rows available at the end of prefill, before any proposals.
     int draft_window_tokens = 0, draft_window_expected_tokens = 0;
+    std::array<GraphWidthStats, 9> graph_by_width{};
+    int cuda_graph_eager_fallback_steps = 0;
+    bool cuda_graph_partial_fallback = false;
+    std::string cuda_graph_fallback_reason;
+    TransitionProfileSnapshot transition_profile{};
 };
 
 struct MoeTraceWork {

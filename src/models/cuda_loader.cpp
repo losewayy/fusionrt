@@ -726,7 +726,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      int vmm_elastic_min_slots = 0,
                                      size_t vmm_elastic_kv_floor_bytes = 0,
                                      std::span<const int> vmm_pool_min_slots = {},
-                                     size_t reserved_host_bytes = 0) {
+                                     size_t reserved_pinned_host_bytes = 0,
+                                     size_t reserved_active_host_bytes = 0) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     deepseek_v4 = {};
@@ -1365,6 +1366,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                     }
                     p->arena.set_heat(static_cast<int>(pl), layer_heat);
                 }
+                if (heat_prior->prior_episodes() > 0.0) {
+                    p->arena.set_prior_episodes(heat_prior->prior_episodes());
+                }
             }
             p->init_cuda_resources(ctx);
             // Chunk selection and archive keys consult this storage before the
@@ -1380,16 +1384,27 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // pools so concurrent buckets cannot double-count avail - floor.
             (void)elastic_host::reclaim_if_pressured(/*force=*/true);
             const size_t avail = query_host_available_memory_bytes();
-            const size_t avail_for_l2 = pin_l2_host_available_after_reservations(avail, reserved_host_bytes, 0, 0);
+            // Separate non-pageable WDDM pinned budget from total pageable+pinned L2 budget:
+            // - Pinned L2 (comfort_budget) reserves planned host KV/checkpoint/tier3 ceilings
+            //   so WDDM non-local commit never saturates during 1M prefill/checkpointing.
+            // - Pageable CPU-L2 (cold_extend_budget) deducts only permanently active host caches
+            //   (e.g. PLE RAM LRU) so all cold experts fit in RAM with zero SSD spill on normal
+            //   prompts, while still trimming dynamically under real host RAM pressure.
+            const size_t avail_for_pinned = pin_l2_host_available_after_reservations(
+                avail, reserved_pinned_host_bytes, 0, 0);
+            const size_t avail_for_cold = pin_l2_host_available_after_reservations(
+                avail, reserved_active_host_bytes, 0, 0);
             const size_t pinned_floor = compute_pin_l2_floor_bytes(cfg_out.moe.ram_reserve_mib);
             const size_t anon_floor = std::min(pinned_floor, compute_pageable_l2_floor_bytes(cfg_out.moe.ram_reserve_mib));
-            size_t comfort_budget = (avail_for_l2 > pinned_floor) ? (avail_for_l2 - pinned_floor) : 0;
-            size_t cold_extend_budget = (avail_for_l2 > anon_floor) ? (avail_for_l2 - anon_floor) : 0;
-            if (reserved_host_bytes > 0) {
-                std::clog << "MoE elastic pinned L2 host reservation deducted: reserved_mib="
-                          << (reserved_host_bytes >> 20)
+            size_t comfort_budget = (avail_for_pinned > pinned_floor) ? (avail_for_pinned - pinned_floor) : 0;
+            size_t cold_extend_budget = (avail_for_cold > anon_floor) ? (avail_for_cold - anon_floor) : 0;
+            if (reserved_pinned_host_bytes > 0 || reserved_active_host_bytes > 0) {
+                std::clog << "MoE elastic pinned L2 host reservation deducted: pinned_reserved_mib="
+                          << (reserved_pinned_host_bytes >> 20)
+                          << " active_reserved_mib=" << (reserved_active_host_bytes >> 20)
                           << " avail_mib=" << (avail >> 20)
-                          << " avail_for_l2_mib=" << (avail_for_l2 >> 20) << '\n';
+                          << " avail_for_pinned_mib=" << (avail_for_pinned >> 20)
+                          << " avail_for_cold_mib=" << (avail_for_cold >> 20) << '\n';
             }
             const size_t user_cap = pin_l2_user_limit(cfg_out.moe.pin_l2_gib);
             comfort_budget = std::min(comfort_budget, user_cap);
@@ -1401,7 +1416,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             host_budget->wddm = ctx.info().wddm || nl.has_value();
             const size_t shared_free = nl ? nl->budget - std::min(nl->budget, nl->usage)
                                           : host_budget->wddm ? 0 : std::numeric_limits<size_t>::max();
-            const size_t pin_cap = host_budget->net_pin_room(shared_free);
+            const size_t raw_pin_cap = host_budget->net_pin_room(shared_free);
+            // Deduct planned non-L2 pinned host reservations (e.g. CUDA prefix checkpoints)
+            // directly from WDDM pin_cap so L2 never saturates WDDM non-local commit.
+            const size_t extra_pin_reserve = reserved_pinned_host_bytes > reserved_active_host_bytes
+                ? (reserved_pinned_host_bytes - reserved_active_host_bytes) : 0;
+            const size_t pin_cap = raw_pin_cap > extra_pin_reserve ? (raw_pin_cap - extra_pin_reserve) : 0;
             const size_t n_pools = built_pools.size();
             std::vector<size_t> cold_demands(n_pools, 0);
             std::vector<size_t> tail_demands(n_pools, 0);
@@ -2019,10 +2039,16 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
 #else
     (void)win_mapped_reads;
 #endif
-    const size_t planned_host_reserved = fit_offload::add(
-        fit_offload::add(weight_placement.report.host_kv_budget_bytes,
-                         weight_placement.report.host_checkpoint_budget_bytes),
+    // Reserve actually pinned host budgets (prefix checkpoint pin ceiling) plus
+    // permanently active host caches (PLE RAM LRU) from pinned L2 / WDDM pin_cap.
+    // Pageable host_kv_budget_bytes is NOT WDDM-pinned and only allocates on demand
+    // (at which point ElasticPinnedL2 dynamically trims under real host pressure);
+    // deducting it up front forced ~2,000+ experts into pageable staging and slowed
+    // clean 16K prefill by ~1.2s without helping WDDM commit safety.
+    const size_t planned_pinned_reserved = fit_offload::add(
+        weight_placement.report.host_checkpoint_budget_bytes,
         weight_placement.report.tier3_ram_lru_bytes);
+    const size_t planned_active_reserved = weight_placement.report.tier3_ram_lru_bytes;
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, embedding_norm_w_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, deepseek_v4_, hooks,
@@ -2034,7 +2060,8 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
                                     use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
                                     use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0,
                                     weight_placement.elastic_pool_min_slots,
-                                    planned_host_reserved)) {
+                                    planned_pinned_reserved,
+                                    planned_active_reserved)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
         sync_warmup_pools();
     } else {

@@ -1,5 +1,6 @@
 #include "cuda_expert_cache.h"
 #include "expert_store.h"
+#include "fusionrt/transition_profile.h"
 #include "../io/direct_mapped_reader.h"
 #include "../core/cpu_moe.h"
 
@@ -60,18 +61,35 @@ void CudaExpertCache::retain_source(std::shared_ptr<const ExpertStore> source) {
 
 uint64_t CudaExpertCache::pack(std::span<const PackTask> tasks, bool use_direct, ExpertUploadPhase phase) noexcept {
     uint64_t direct_bytes = 0;
+    uint64_t local_read_ns = 0;
+    uint64_t local_encode_ns = 0;
+    const bool track = (phase == ExpertUploadPhase::Prefill || phase == ExpertUploadPhase::Restore);
     if (use_direct) {
         thread_local DirectMappedReader::ThreadScratch scratch;
         for (const auto& task : tasks) {
             if (direct_reader_->pack_source_or_fallback(
                     task.source, task.destination, task.offset, task.size, scratch,
-                    phase == ExpertUploadPhase::Restore)) {
+                    phase == ExpertUploadPhase::Restore,
+                    track ? &local_read_ns : nullptr,
+                    track ? &local_encode_ns : nullptr)) {
                 direct_bytes += task.size;
             }
         }
     } else {
         for (const auto& task : tasks) {
+            const auto t0 = track ? Clock::now() : Clock::time_point{};
             task.source.pack(task.destination, task.offset, task.size);
+            if (track) local_encode_ns += TransitionProfiler::elapsed_ns(t0);
+        }
+    }
+    if (track) {
+        auto& prof = TransitionProfiler::instance();
+        if (phase == ExpertUploadPhase::Prefill) {
+            if (local_read_ns) prof.prefill_direct_io_worker_ns.fetch_add(local_read_ns, std::memory_order_relaxed);
+            if (local_encode_ns) prof.prefill_encode_worker_ns.fetch_add(local_encode_ns, std::memory_order_relaxed);
+        } else {
+            if (local_read_ns) prof.restore_direct_io_worker_ns.fetch_add(local_read_ns, std::memory_order_relaxed);
+            if (local_encode_ns) prof.restore_encode_worker_ns.fetch_add(local_encode_ns, std::memory_order_relaxed);
         }
     }
     return direct_bytes;
@@ -121,7 +139,7 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
     // The pool's issuer runs decode packing while the CPU team computes misses.
     // Other phases have that team to themselves and can pack each slice in parallel.
     const bool parallel_pack = phase != ExpertUploadPhase::Decode;
-    constexpr size_t kPipelineChunkBytes = 16 * size_t{1024} * 1024;
+    constexpr size_t kPipelineChunkBytes = 32 * size_t{1024} * 1024;
     static_assert(kPipelineChunkBytes <= slot_bytes);
     size_t total_bytes = 0;
     for (const auto& copy : copies) {
@@ -144,7 +162,17 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
     while (entry < copies.size()) {
         std::lock_guard lock(mutex_);
         auto& transfer = stats_.at(static_cast<size_t>(phase));
+        const uint64_t wait_before = transfer.wait_ns;
         auto& slot = acquire(transfer);
+        const uint64_t slot_wait_ns = transfer.wait_ns - wait_before;
+        if (slot_wait_ns > 0) {
+            auto& prof = TransitionProfiler::instance();
+            if (phase == ExpertUploadPhase::Prefill) {
+                prof.prefill_slot_wait_ns.fetch_add(slot_wait_ns, std::memory_order_relaxed);
+            } else if (phase == ExpertUploadPhase::Restore) {
+                prof.restore_slot_wait_ns.fetch_add(slot_wait_ns, std::memory_order_relaxed);
+            }
+        }
         const size_t chunk_limit = pipeline_chunks
             ? std::min(slot_bytes, std::max(kPipelineChunkBytes, copies[entry].source.size() - offset))
             : slot_bytes;
@@ -186,24 +214,36 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             }
         }
         if (parallel_pack) {
-            // The CPU slices write disjoint spans of this reserved slot. Join
-            // them before submitting DMA.
-            const auto tasks = std::span<const PackTask>(slot.tasks).first(slot.task_count);
-            if (tasks.size() > 1) {
+            // The CPU slices write disjoint spans of this reserved slot.
+            // Schedule slow file-backed Direct I/O tasks before fast RAM copies
+            // (LPT order) and dispatch via completion-driven dynamic work-stealing
+            // so heterogeneous I/O vs RAM chunks never stall on static stragglers.
+            auto mutable_tasks = std::span<PackTask>(slot.tasks).first(slot.task_count);
+            if (mutable_tasks.size() > 1) {
+                std::stable_partition(mutable_tasks.begin(), mutable_tasks.end(),
+                                      [](const PackTask& t) { return t.source.file_backed; });
+                const auto tasks = std::span<const PackTask>(mutable_tasks);
+                std::atomic<size_t> next_task{0};
                 std::atomic<uint64_t> par_direct{0};
                 auto& team = packers ? *packers : ctx_.cpu_workers();
-                team.run(static_cast<int64_t>(tasks.size()), [&](int64_t begin, int64_t end) {
-                    const uint64_t got = pack(
-                        tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)), use_direct, phase);
-                    if (got) par_direct.fetch_add(got, std::memory_order_relaxed);
+                team.run_dynamic([&](int64_t, int64_t) {
+                    uint64_t local_got = 0;
+                    while (true) {
+                        const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= tasks.size()) break;
+                        local_got += pack(tasks.subspan(idx, 1), use_direct, phase);
+                    }
+                    if (local_got) par_direct.fetch_add(local_got, std::memory_order_relaxed);
                 });
                 direct_bytes += par_direct.load(std::memory_order_relaxed);
             } else {
+                const auto tasks = std::span<const PackTask>(mutable_tasks);
                 direct_bytes += pack(tasks, use_direct, phase);
             }
         }
+        const uint64_t chunk_pack_ns = elapsed_ns(pack_start);
         transfer.direct_io_bytes += direct_bytes;
-        transfer.pack_ns += elapsed_ns(pack_start);
+        transfer.pack_ns += chunk_pack_ns;
         const auto submit = Clock::now();
         try {
             // Coalesce adjacent host+device spans and transfer via pinned H2D DMA.
@@ -240,8 +280,22 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             (void)cudaStreamSynchronize(stream);
             throw;
         }
-        transfer.submit_ns += elapsed_ns(submit);
+        const uint64_t chunk_submit_ns = elapsed_ns(submit);
+        transfer.submit_ns += chunk_submit_ns;
         transfer.bytes += used;
+        if (phase == ExpertUploadPhase::Prefill) {
+            auto& prof = TransitionProfiler::instance();
+            prof.prefill_pack_wall_ns.fetch_add(chunk_pack_ns, std::memory_order_relaxed);
+            if (direct_bytes) prof.prefill_direct_io_bytes.fetch_add(direct_bytes, std::memory_order_relaxed);
+            prof.prefill_h2d_submit_ns.fetch_add(chunk_submit_ns, std::memory_order_relaxed);
+            prof.prefill_h2d_bytes.fetch_add(used, std::memory_order_relaxed);
+        } else if (phase == ExpertUploadPhase::Restore) {
+            auto& prof = TransitionProfiler::instance();
+            prof.restore_pack_wall_ns.fetch_add(chunk_pack_ns, std::memory_order_relaxed);
+            if (direct_bytes) prof.restore_direct_io_bytes.fetch_add(direct_bytes, std::memory_order_relaxed);
+            prof.restore_h2d_submit_ns.fetch_add(chunk_submit_ns, std::memory_order_relaxed);
+            prof.restore_h2d_bytes.fetch_add(used, std::memory_order_relaxed);
+        }
     }
 }
 

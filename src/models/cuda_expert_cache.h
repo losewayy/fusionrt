@@ -37,6 +37,9 @@ public:
     void set_direct_io_overflow(bool enabled) noexcept {
         direct_io_overflow_.store(enabled, std::memory_order_release);
     }
+    bool direct_io_overflow() const noexcept {
+        return direct_io_overflow_.load(std::memory_order_acquire);
+    }
     void upload(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase);
     void upload_prefetched(std::span<const ExpertUpload>, cudaStream_t);
     void upload_resident(std::span<const ExpertUpload>, cudaStream_t, CpuWorkers&);

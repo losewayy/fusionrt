@@ -1017,6 +1017,14 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
         if (async_dispatcher) async_dispatcher->set_pool_active(this, false);
     }
     drain_swaps(ctx.stream());
+    if (pinned_l2.enabled() && !swap_in_flight) {
+        if (prefetch) prefetch->drain_l2_source(*this);
+        pinned_l2.reclaim_quarantined_spares();
+        (void)pinned_l2.trim_if_pressured(0, false);
+    }
+    if (has_decoded_ && arena.has_active_episode()) {
+        arena.finish_episode();
+    }
     if (shared && has_deferred_regrow()) {
         // Shared prefill borrows directly from unpopulated deferred VMM backing
         // [l1_slots, deferred_l1_slots) with zero clobber of live L1 experts.

@@ -164,6 +164,32 @@ inline bool host_memory_healthy() noexcept {
     CloseHandle(signal);
     return ok;
 }
+
+// Retire clean file-backed pages from registered read-only mappings (e.g.
+// 20 GB PLE table or Safetensors mmap views touched during a 1M prefill) back
+// to the Windows Standby/Available pool before evicting pinned L2 expert slabs.
+// Touches only registered read-only file views; never evicts anonymous heap,
+// stack, active KV, or pinned L2 memory.
+inline size_t retire_registered_readonly_views() noexcept {
+    std::vector<std::pair<std::shared_ptr<const uint8_t>, size_t>> views;
+    {
+        auto& st = registry();
+        std::lock_guard lock(st.mu);
+        views.reserve(st.mappings.size());
+        for (const auto& entry : st.mappings)
+            if (auto owner = entry.owner.lock()) views.emplace_back(std::move(owner), entry.size);
+    }
+    if (views.empty()) return 0;
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    if (!page) return 0;
+    size_t retired = 0;
+    for (const auto& [owner, size] : views) {
+        retired += retire_mapped_pages(owner.get(), size, page);
+    }
+    return retired;
+}
 #endif
 
 // A low free-memory watermark includes clean, readily reclaimable mappings.

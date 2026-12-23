@@ -1,5 +1,6 @@
 #include "cuda_shared_expert_prefill.h"
 #include "fusionrt/cost_model.h"
+#include "fusionrt/transition_profile.h"
 
 #include "../core/moe_window_layout.h"
 #include "../core/elastic_working_set.h"
@@ -16,10 +17,22 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace fusionrt {
 namespace {
+
+std::mutex& sweep_times_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<const CudaSharedExpertPrefill*, TransitionProfiler::Clock::time_point>& sweep_start_times() {
+    static std::unordered_map<const CudaSharedExpertPrefill*, TransitionProfiler::Clock::time_point> map;
+    return map;
+}
 
 #ifdef _WIN32
 // During a sweep the pool cannot shrink or admit other experts. Advise
@@ -78,6 +91,22 @@ bool has_matching_source(const CudaSparseMoELayer& layer, const CudaMoePool& poo
             host.desc.shape[0] != pool.E || layer.expert_store->expert_bytes(p) != stride[p]) return false;
     }
     return true;
+}
+
+bool layer_uses_mmap_read(const CudaSparseMoELayer* weights, MappedWeightLayout streamed_layout,
+                          size_t layer_index, size_t window_bytes) {
+    if (!weights || !weights->expert_store || !weights->global_pool) return false;
+    const auto& pool = *weights->global_pool;
+    if (!pool.readonly_cache) return false;
+    // Matches upload_layer(): when Direct I/O is disabled, prefill reads via mmap.
+    if (!pool.readonly_cache->direct_io_overflow()) return true;
+    // ModelOptNvfp4 streams raw mapped codes+scales without src.encode, so
+    // DirectMappedReader checks OS working-set residency (reuse_resident=true).
+    if (streamed_layout == MappedWeightLayout::ModelOptNvfp4) return true;
+    // When Direct I/O is active for BlockNvfp4, only non-zero raw-plane layers
+    // staged into pinned L2 windows call upload_prefetched() (mmap read).
+    return layer_index != 0 && !weights->expert_store->has_encoded_planes() &&
+           pool.pinned_l2.can_stage_prefetched_window(window_bytes);
 }
 
 }  // namespace
@@ -295,7 +324,11 @@ void CudaSharedExpertPrefill::open_stream() {
     }
 }
 
-void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
+void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share, int expected_sweeps) {
+    {
+        std::lock_guard lock(sweep_times_mutex());
+        sweep_start_times()[this] = TransitionProfiler::Clock::now();
+    }
     open_stream();
     size_t entries = 0;
     for (const auto& entry : layers_) entries += entry.weights->expert_to_slot.size();
@@ -324,16 +357,16 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
             if (static_cast<size_t>(cold) * stride[p] > plane_bytes_[p])
                 throw std::logic_error("Expert residency changed after sizing shared windows");
         }
-        // When the cold complement is already in host L2 (pinned DMA or anonymous
-        // CPU-L2 RAM, both canonical BlockNvfp4), keep streamed_layout = Other so
-        // upload_layer serves pinned hits via direct DMA and anonymous hits via
-        // RAM memcpy with zero SSD re-read, zero CPU encode, and zero page-cache
-        // bloat. Only use split ModelOptNvfp4 streaming when cold experts must
-        // be read directly from file mmap.
+        // Keep BlockNvfp4 + L2 whenever L2 covers cold experts or deferred D2D
+        // capture is active. Switching multi-sweep 1M prefill to ModelOptNvfp4
+        // mmap discards ~5,800 L2 slots and turns a ~4-5 GB miss working set
+        // into a ~15-17 GB mmap loop that thrashes OS page cache and evicts
+        // ~1,900 L2 slots (measured in Full1M_r317_v4: 550s, -1,944 L2 slots).
+        (void)expected_sweeps;
         const int deferred_gain = pool.has_deferred_regrow()
             ? std::max(0, (pool.deferred_l1_slots - pool.l1_slots) / std::max<int>(1, static_cast<int>(pool.layers.size())))
             : 0;
-        const bool prefer_pinned_l2 = (cold > 0 && (l2_cold + deferred_gain) * 2 >= cold);
+        const bool prefer_pinned_l2 = cold > 0 && (l2_cold > 0 || deferred_gain > 0);
         if (!prefer_pinned_l2 &&
             layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
             layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
@@ -428,12 +461,22 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         }
     }
     upload_job_.store(0, std::memory_order_release);
+    multi_chunk_.store(false, std::memory_order_release);
+    const size_t window_bytes = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
+    bool need_prefetch = false;
+    for (size_t i = 1; i < layers_.size(); ++i) {
+        if (layer_uses_mmap_read(layers_[i].weights, layers_[i].streamed_layout, i, window_bytes)) {
+            need_prefetch = true;
+            break;
+        }
+    }
     if (hybrid_cpu_share()) {
         reserved_ = 0;
-        prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
     } else {
         reserved_ = layers_.size();
         issuer_ = std::thread([this] { issue_uploads(); });
+    }
+    if (need_prefetch) {
         prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
     }
     started_ = true;
@@ -474,6 +517,7 @@ void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& lay
 void CudaSharedExpertPrefill::begin_chunk(bool has_next) {
     // Upload ownership is fixed at start(). The hybrid trial can disable
     // every CPU share mid-chunk without starting a background issuer.
+    if (has_next) multi_chunk_.store(true, std::memory_order_release);
     if (!issuer_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
@@ -598,7 +642,10 @@ int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream
         // still be packing the retired window, even after publishing the last job.
         {
             std::unique_lock lock(mutex_);
+            const auto t_wait = TransitionProfiler::Clock::now();
             cv_.wait(lock, [this] { return !restoring_ || failure_; });
+            TransitionProfiler::instance().issuer_wait_ns.fetch_add(
+                TransitionProfiler::elapsed_ns(t_wait), std::memory_order_relaxed);
             if (failure_) std::rethrow_exception(failure_);
         }
         std::vector<uint8_t> selected;
@@ -613,7 +660,10 @@ int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream
         return prepare_selected(layer, stream, selected);
     } else {
         std::unique_lock lock(mutex_);
+        const auto t_wait = TransitionProfiler::Clock::now();
         cv_.wait(lock, [this] { return failure_ || submitted_ > consumed_; });
+        TransitionProfiler::instance().issuer_wait_ns.fetch_add(
+            TransitionProfiler::elapsed_ns(t_wait), std::memory_order_relaxed);
         if (failure_) std::rethrow_exception(failure_);
     }
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, windows_[i].ready.get(), 0));
@@ -654,7 +704,6 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
     if (resident.host_copy_begin >= 0 && resident.host_copy_begin < stop &&
         !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
         resident.layers.size() == layers_.size()) GetSystemInfo(&info);
-    const size_t window = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
     // As mapped layers enter the working set, the OS may start trimming
     // pages needed by the packer. Offer it redundant pages from the stable
     // GPU prefix first. Only replace observed growth, at most one transfer
@@ -665,6 +714,7 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
 #else
     constexpr size_t kMmapLookaheadLayers = 8;
 #endif
+    const size_t window = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
     size_t prefetched = layers_.size() > 1 ? 1 : layers_.size();
     while (prefetched < layers_.size()) {
         size_t job = upload_job_.load(std::memory_order_acquire);
@@ -679,6 +729,9 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
             continue;
         }
         if (prefetched + 1 == layers_.size() && state_only_tail_.load(std::memory_order_acquire)) return;
+        const size_t layer_idx = prefetched++;
+        const auto& entry = layers_[layer_idx];
+        if (!layer_uses_mmap_read(entry.weights, entry.streamed_layout, layer_idx, window)) continue;
 #ifdef _WIN32
         if (info.dwPageSize && resident.host_copy_begin < stop) {
             const size_t available = query_host_available_memory_bytes();
@@ -692,7 +745,6 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
             previous = recycle && need ? elastic_host::process_working_set_bytes() : current;
         }
 #endif
-        const auto& entry = layers_[prefetched++];
         if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
             const auto& pool = *entry.weights->global_pool;
             const int pl = entry.weights->pool_layer_index;
@@ -883,7 +935,10 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
         // rebuilding the windows, defer the handoff until a later tile.
         if (!final_release && state_only_tail_.load(std::memory_order_relaxed) &&
             !failure_ && (submitted_ != reserved_ || restoring_)) return;
+        const auto t_wait = TransitionProfiler::Clock::now();
         cv_.wait(lock, [&] { return stopping_ || failure_ || (submitted_ == reserved_ && !restoring_); });
+        TransitionProfiler::instance().issuer_wait_ns.fetch_add(
+            TransitionProfiler::elapsed_ns(t_wait), std::memory_order_relaxed);
         if (failure_) std::rethrow_exception(failure_);
         if (stopping_ || donor->restored.size() != tail) return;
     }
@@ -1015,6 +1070,10 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     size_t l2_ram_experts = 0;
     size_t l2_calls = 0;
     size_t l2_bytes = 0;
+    uint64_t l2_pageable_bytes = 0;
+    uint64_t nvme_bytes = 0;
+    // Per-expert tier bitmask: 0x1 = pinned L2, 0x2 = pageable L2, 0x4 = NVMe/store.
+    std::vector<uint8_t> expert_tier(static_cast<size_t>(pool.E), 0);
     bool hit_nvme_store = false;
     std::vector<ExpertUpload> uploads;
     const bool native = entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4;
@@ -1041,6 +1100,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                         size_t slab_tail = 0;
                         if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, &slab_tail, /*require_pinned=*/true)) {
                             ++l2_experts;
+                            expert_tier[static_cast<size_t>(e)] |= 0x1u;
                             if (run.can_extend(dst, src)) {
                                 run.bytes += stride[p];
                                 --run.remaining_slots;
@@ -1052,6 +1112,8 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                         }
                     } else if (const uint8_t* src = pool.pinned_l2.ptr(pl, e, p, nullptr, /*require_pinned=*/false)) {
                         ++l2_ram_experts;
+                        l2_pageable_bytes += stride[p];
+                        expert_tier[static_cast<size_t>(e)] |= 0x2u;
                         uploads.push_back({dst, PackedWeightSource{
                             std::span<const uint8_t>{src, stride[p]}, /*file_backed=*/false}});
                         continue;
@@ -1066,13 +1128,35 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                     throw std::logic_error("Invalid mapped expert plane size");
                 uploads.push_back({dst, PackedWeightSource{codes}});
                 uploads.push_back({dst + codes.size(), PackedWeightSource{scales}});
+                nvme_bytes += stride[p];
+                expert_tier[static_cast<size_t>(e)] |= 0x4u;
                 hit_nvme_store = true;
             } else {
                 uploads.push_back({dst, layer.expert_store->expert(p, e)});
+                nvme_bytes += stride[p];
+                expert_tier[static_cast<size_t>(e)] |= 0x4u;
                 hit_nvme_store = true;
             }
         }
         flush_l2();
+    }
+    {
+        uint64_t pinned_exp = 0;
+        uint64_t pageable_exp = 0;
+        uint64_t nvme_exp = 0;
+        for (uint8_t flags : expert_tier) {
+            if (flags & 0x4u) ++nvme_exp;
+            else if (flags & 0x2u) ++pageable_exp;
+            else if (flags & 0x1u) ++pinned_exp;
+        }
+        auto& prof = TransitionProfiler::instance();
+        if (pinned_exp) prof.l2_pinned_experts.fetch_add(pinned_exp, std::memory_order_relaxed);
+        if (l2_bytes) prof.l2_pinned_bytes.fetch_add(l2_bytes, std::memory_order_relaxed);
+        if (l2_calls) prof.l2_pinned_calls.fetch_add(l2_calls, std::memory_order_relaxed);
+        if (pageable_exp) prof.l2_pageable_experts.fetch_add(pageable_exp, std::memory_order_relaxed);
+        if (l2_pageable_bytes) prof.l2_pageable_bytes.fetch_add(l2_pageable_bytes, std::memory_order_relaxed);
+        if (nvme_exp) prof.nvme_prefill_experts.fetch_add(nvme_exp, std::memory_order_relaxed);
+        if (nvme_bytes) prof.nvme_prefill_bytes.fetch_add(nvme_bytes, std::memory_order_relaxed);
     }
     if (!uploads.empty()) {
         if (hit_nvme_store) {
@@ -1085,17 +1169,24 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             if (q_status == cudaErrorNotReady) (void)cudaGetLastError();
             else FUSIONRT_CUDA_CHECK(q_status);
         }
-        // prefetch_mmap_loop skips the first layer. For subsequent raw planes
-        // reuse the file mapping instead of reading the same ranges with direct I/O.
-        // Encoded source sizes need not fit the destination window.
+        // Single-chunk prefill (reuse=1) uses Direct I/O to avoid polluting OS
+        // page cache and evicting host L2. Multi-chunk prefill sweeps the same
+        // L2-missing cold experts K >= 2 times: allow OS page cache reuse for
+        // only those missing experts while host memory is not under pressure.
         const size_t bytes = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
-        if (job % layers_.size() != 0 && !layer.expert_store->has_encoded_planes() &&
-            pool.pinned_l2.can_stage_prefetched_window(bytes))
+        const bool allow_multichunk_pagecache =
+            multi_chunk_.load(std::memory_order_acquire) && !elastic_host::under_pressure();
+        if (allow_multichunk_pagecache ||
+            (job % layers_.size() != 0 && !layer.expert_store->has_encoded_planes() &&
+             pool.pinned_l2.can_stage_prefetched_window(bytes)))
             pool.readonly_cache->upload_prefetched(uploads, stream);
         else
             pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
     }
     if (!native && pool.deferred_capture_limit_ > pool.l1_slots && pl >= 0) {
+        const auto d2d_t0 = TransitionProfiler::Clock::now();
+        uint64_t d2d_calls = 0;
+        uint64_t d2d_bytes = 0;
         const auto resident = banks(pool);
         for (int e = 0; e < pool.E; ++e) {
             if (!selected.empty() && !selected[e]) continue;
@@ -1111,8 +1202,16 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                 const uint8_t* src = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
                 uint8_t* dst = resident[p]->ptr<uint8_t>() + static_cast<size_t>(dst_slot) * stride[p];
                 FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyDeviceToDevice, stream));
+                ++d2d_calls;
+                d2d_bytes += stride[p];
             }
             pool.deferred_captured_[static_cast<size_t>(dst_slot)] = 1;
+        }
+        if (d2d_calls > 0) {
+            auto& prof = TransitionProfiler::instance();
+            prof.d2d_capture_submit_ns.fetch_add(TransitionProfiler::elapsed_ns(d2d_t0), std::memory_order_relaxed);
+            prof.d2d_capture_calls.fetch_add(d2d_calls, std::memory_order_relaxed);
+            prof.d2d_capture_bytes.fetch_add(d2d_bytes, std::memory_order_relaxed);
         }
     }
     FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), stream));
@@ -1184,9 +1283,22 @@ void CudaSharedExpertPrefill::stop_issuer() {
 void CudaSharedExpertPrefill::finish() {
     if (drained_) return;
     stop_issuer();
+    const auto t_sync = TransitionProfiler::Clock::now();
     const auto upload = copy_ ? cudaStreamSynchronize(copy_.get()) : cudaSuccess;
     const auto compute = started_ ? cudaStreamSynchronize(ctx_.stream()) : cudaSuccess;
+    TransitionProfiler::instance().window_ready_wait_ns.fetch_add(
+        TransitionProfiler::elapsed_ns(t_sync), std::memory_order_relaxed);
     drained_ = true;
+    {
+        std::lock_guard lock(sweep_times_mutex());
+        auto& map = sweep_start_times();
+        auto it = map.find(this);
+        if (it != map.end()) {
+            TransitionProfiler::instance().prefill_sweep_ns.fetch_add(
+                TransitionProfiler::elapsed_ns(it->second), std::memory_order_relaxed);
+            map.erase(it);
+        }
+    }
     if (upload != cudaSuccess || compute != cudaSuccess || failure_) clear_restored();
     FUSIONRT_CUDA_CHECK(upload);
     FUSIONRT_CUDA_CHECK(compute);
@@ -1197,6 +1309,10 @@ void CudaSharedExpertPrefill::finish() {
 }
 
 CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {
+    {
+        std::lock_guard lock(sweep_times_mutex());
+        sweep_start_times().erase(this);
+    }
     if (!drained_) {
         stop_issuer();
         if (copy_) (void)cudaStreamSynchronize(copy_.get());
@@ -1207,7 +1323,7 @@ CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {
 bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
                                   size_t grouped_workspace, bool require_shared, size_t extra_scratch_bytes,
                                   size_t extra_aux_scratch_bytes, bool allow_hybrid_share,
-                                  std::optional<size_t> compact_pending) {
+                                  std::optional<size_t> compact_pending, int expected_sweeps) {
     if (!enable || pools_.empty()) return false;
     for (const auto& pool : pools_) {
         if (pool->prefill_restore_failed)
@@ -1224,7 +1340,7 @@ bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const Cuda
         ++opened_;  // Setup itself may throw after changing a pool's state.
         pool->begin_prefill(ctx_, tokens, shared_.get());
     }
-    if (shared_) shared_->start(tokens, allow_hybrid_share);
+    if (shared_) shared_->start(tokens, allow_hybrid_share, expected_sweeps);
     if (measure) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "[PP_GUARD begin M=" << tokens << "] " << ms << "ms\n";
@@ -1258,6 +1374,7 @@ void CudaExpertPrefillPhase::finish() {
         }
     }
     const auto t_restore = measure ? Clock::now() : Clock::time_point{};
+    const auto t_end_sync = TransitionProfiler::Clock::now();
     for (size_t i = 0; i < opened_; ++i) {
         try {
             pools_[i]->finish_prefill_sync(ctx_);
@@ -1265,6 +1382,8 @@ void CudaExpertPrefillPhase::finish() {
             if (!failure) failure = std::current_exception();
         }
     }
+    TransitionProfiler::instance().window_ready_wait_ns.fetch_add(
+        TransitionProfiler::elapsed_ns(t_end_sync), std::memory_order_relaxed);
     const auto t_sync = measure ? Clock::now() : Clock::time_point{};
     for (size_t i = 0; i < opened_; ++i) {
         try {

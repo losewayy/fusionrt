@@ -7,7 +7,9 @@
 #include "cuda_presence_mask.h"
 #include "cuda_prefill_progress.h"
 #include "cuda_moe_pool.h"
+#include "cuda_qwen4exp.h"
 #include "cuda_trunk_policy.h"
+#include "fusionrt/transition_profile.h"
 #include "multimodal_positions.h"
 #include "cuda_profile.h"
 #include "fusionrt/cuda_kernels.h"
@@ -333,6 +335,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     double draft_prefill_ms = 0.0;
     CudaPrefillProgress progress(options);
     try {
+        if (!reuse) TransitionProfiler::instance().reset();
         if (progress.enabled() && !reuse) progress.start(0);
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace,
                                                    options.cancel, options.prefix_anchor_tokens, embeds, images,
@@ -418,10 +421,42 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (options.op_trace && max_new_tokens > 1) options.op_trace->mode = "decode";
     bool used_cuda_graph = false;
     bool wrote_history = false;
+    std::array<GraphWidthStats, 9> graph_by_width{};
+    std::string cuda_graph_fallback_reason;
+    const bool is_layered_trunk = CudaTrunkPolicy::from(cfg_).is_layered();
+    auto record_graph_step = [&](int width, bool step_used_graph, bool expected_graph = true) {
+        if (width < 1 || width > 8) return;
+        if (!expected_graph && !step_used_graph) return;
+        auto& ws = graph_by_width[static_cast<size_t>(width)];
+        if (is_layered_trunk && use_graph) {
+            const auto out = layered_trunk_last_step_outcome(*sessions_, width);
+            const bool graphed = out.used_graph || step_used_graph;
+            if (graphed) ++ws.graph_steps;
+            else if (expected_graph) ++ws.eager_steps;
+            if (out.captured) ++ws.capture_ok;
+            if (out.headroom_denied) ++ws.headroom_denied;
+            if (out.capture_failed) ++ws.capture_failed;
+            if (out.recovered) ws.recovered = true;
+            if (out.last_shortfall_bytes > 0) ws.last_shortfall_bytes = out.last_shortfall_bytes;
+            if (!graphed && expected_graph) {
+                if (out.headroom_denied || layered_verification_deferred(*sessions_, width)) {
+                    cuda_graph_fallback_reason = "headroom_denied";
+                } else if (out.capture_failed && cuda_graph_fallback_reason != "headroom_denied") {
+                    cuda_graph_fallback_reason = "capture_error";
+                } else if (rope_offset != 0 && cuda_graph_fallback_reason.empty()) {
+                    cuda_graph_fallback_reason = "eager_positions";
+                }
+            }
+        } else if (use_graph) {
+            if (step_used_graph) ++ws.graph_steps;
+            else if (expected_graph) ++ws.eager_steps;
+        }
+    };
     auto decode = [&](bool first_step) {
         const bool replayed = executor_->decode(ctx, *request, pos++, use_graph, greedy, first_step,
                                                 nullptr, true, &wrote_history);
         used_cuda_graph |= replayed;
+        record_graph_step(1, replayed);
         return replayed;
     };
     auto emit = [&](int32_t token) {
@@ -1009,8 +1044,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // most once per new page and only while this width is still denied.
             // Actual capture still checks the full margin including pending KV.
             if (layered_verify && admission[width].prepare(page, [&] {
+                    const auto pending_kv = sessions_->pending_graph_kv_bytes(start, kv_end);
                     return layered_verification_deferred(*sessions_, width) &&
-                           sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram);
+                           sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv);
                 })) {
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
             }
@@ -1052,13 +1088,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
-            if (!verify_used_graph && !eager_positions && AdaptiveDraft::bucket(width)) {
-                if (layered_verify && layered_verification_deferred(*sessions_, width)) {
+            if (!verify_used_graph && !eager_positions) {
+                if (layered_verify && width >= 1 && width <= 8 &&
+                    layered_verification_deferred(*sessions_, width)) {
                     admission[width].denied(page);
-                } else if (window.enabled()) {
+                } else if (window.enabled() && AdaptiveDraft::bucket(width)) {
                     window.fallback();
                 }
             }
+            record_graph_step(width, verify_used_graph, layered_verify || (use_graph && width >= 2));
             if (verify_used_graph) {
                 used_cuda_graph = true;
                 if (native_mtp || provider) ++mtp_stats.mtp_verify_graph_steps;
@@ -1449,6 +1487,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->draft_cutoff_position = draft_cutoff;
         stats->draft_fallback = draft_fallback;
         stats->used_cuda_graph = used_cuda_graph;
+        stats->graph_by_width = graph_by_width;
+        int eager_fallback_steps = 0;
+        for (int w = 1; w <= 8; ++w) {
+            eager_fallback_steps += graph_by_width[static_cast<size_t>(w)].eager_steps;
+        }
+        stats->cuda_graph_eager_fallback_steps = eager_fallback_steps;
+        stats->cuda_graph_partial_fallback = use_graph && eager_fallback_steps > 0;
+        if (stats->cuda_graph_partial_fallback) {
+            if (!cuda_graph_fallback_reason.empty()) {
+                stats->cuda_graph_fallback_reason = cuda_graph_fallback_reason;
+            } else if (rope_offset != 0) {
+                stats->cuda_graph_fallback_reason = "eager_positions";
+            }
+        }
+        stats->transition_profile = TransitionProfiler::instance().snapshot();
         stats->cancelled = cancelled();
         stats->json_complete = json && grammar.complete();
         stats->finish_speculation(speculative, sam_enabled);

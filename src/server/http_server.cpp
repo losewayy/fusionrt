@@ -9,6 +9,7 @@
 #include "dashboard.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../models/cuda_placement.h"
+#include "../models/cuda_qwen4exp.h"
 #include "../models/vision_cache.h"
 #endif
 
@@ -257,6 +258,22 @@ struct Completion {
         stats.decode_ms += next.decode_ms;
         stats.decode_tok_per_s = stats.decode_ms > 0 ? steps * 1000.0 / stats.decode_ms : 0;
         stats.used_cuda_graph |= next.used_cuda_graph;
+        for (int w = 1; w <= 8; ++w) {
+            auto& dst = stats.graph_by_width[static_cast<size_t>(w)];
+            const auto& src = next.graph_by_width[static_cast<size_t>(w)];
+            dst.graph_steps += src.graph_steps;
+            dst.eager_steps += src.eager_steps;
+            dst.capture_ok += src.capture_ok;
+            dst.headroom_denied += src.headroom_denied;
+            dst.capture_failed += src.capture_failed;
+            dst.recovered |= src.recovered;
+            if (src.last_shortfall_bytes > 0) dst.last_shortfall_bytes = src.last_shortfall_bytes;
+        }
+        stats.cuda_graph_eager_fallback_steps += next.cuda_graph_eager_fallback_steps;
+        stats.cuda_graph_partial_fallback |= next.cuda_graph_partial_fallback;
+        if (!next.cuda_graph_fallback_reason.empty() && stats.cuda_graph_fallback_reason.empty()) {
+            stats.cuda_graph_fallback_reason = next.cuda_graph_fallback_reason;
+        }
         stats.spec_proposed += next.spec_proposed;
         stats.spec_accepted += next.spec_accepted;
         stats.fused_decode_steps += next.fused_decode_steps;
@@ -327,6 +344,83 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
         data["aborted_reason"] = result.aborted_reason;
     }
     data["cuda_graph"] = stats.used_cuda_graph;
+    data["cuda_graph_partial_fallback"] = stats.cuda_graph_partial_fallback;
+    data["cuda_graph_eager_fallback_steps"] = stats.cuda_graph_eager_fallback_steps;
+    if (!stats.cuda_graph_fallback_reason.empty()) {
+        data["cuda_graph_fallback_reason"] = stats.cuda_graph_fallback_reason;
+    }
+    JsonObject widths;
+    for (int w = 1; w <= 8; ++w) {
+        const auto& gw = stats.graph_by_width[static_cast<size_t>(w)];
+        if (gw.graph_steps + gw.eager_steps + gw.headroom_denied + gw.capture_failed <= 0) continue;
+        widths[std::to_string(w)] = JsonObject{
+            {"graph_steps", gw.graph_steps},
+            {"eager_steps", gw.eager_steps},
+            {"capture_ok", gw.capture_ok},
+            {"headroom_denied", gw.headroom_denied},
+            {"capture_failed", gw.capture_failed},
+            {"recovered", gw.recovered},
+            {"last_shortfall_bytes", gw.last_shortfall_bytes},
+        };
+    }
+    if (!widths.empty()) {
+        data["cuda_graph_widths"] = std::move(widths);
+    }
+    const auto& tp = stats.transition_profile;
+    if (tp.has_activity()) {
+        const auto ns_to_ms = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+        data["transition_profile"] = JsonObject{
+            {"qsa_d2h_ms", ns_to_ms(tp.qsa_d2h_ns)},
+            {"qsa_d2h_bytes", static_cast<int64_t>(tp.qsa_d2h_bytes)},
+            {"qsa_nvme_write_ms", ns_to_ms(tp.qsa_nvme_write_ns)},
+            {"qsa_nvme_write_bytes", static_cast<int64_t>(tp.qsa_nvme_write_bytes)},
+            {"qsa_trim_ms", ns_to_ms(tp.qsa_trim_ns)},
+            {"kv_ram_alloc_ms", ns_to_ms(tp.kv_ram_alloc_ns)},
+            {"kv_ram_d2h_ms", ns_to_ms(tp.kv_ram_d2h_ns)},
+            {"kv_ram_bytes", static_cast<int64_t>(tp.kv_ram_bytes)},
+            {"kv_nvme_d2h_wait_ms", ns_to_ms(tp.kv_nvme_d2h_wait_ns)},
+            {"kv_nvme_write_ms", ns_to_ms(tp.kv_nvme_write_ns)},
+            {"kv_nvme_write_bytes", static_cast<int64_t>(tp.kv_nvme_write_bytes)},
+            {"kv_nvme_write_batches", static_cast<int64_t>(tp.kv_nvme_write_batches)},
+            {"kv_host_demote_ms", ns_to_ms(tp.kv_host_demote_ns)},
+            {"kv_host_demote_bytes", static_cast<int64_t>(tp.kv_host_demote_bytes)},
+            {"kv_nvme_read_ms", ns_to_ms(tp.kv_nvme_read_ns)},
+            {"kv_nvme_read_bytes", static_cast<int64_t>(tp.kv_nvme_read_bytes)},
+            {"vmm_regrow_ms", ns_to_ms(tp.vmm_regrow_ns)},
+            {"vmm_regrow_added_bytes", static_cast<int64_t>(tp.vmm_regrow_added_bytes)},
+            {"prefill_sweep_ms", ns_to_ms(tp.prefill_sweep_ns)},
+            {"l2_pinned_experts", static_cast<int64_t>(tp.l2_pinned_experts)},
+            {"l2_pinned_bytes", static_cast<int64_t>(tp.l2_pinned_bytes)},
+            {"l2_pinned_calls", static_cast<int64_t>(tp.l2_pinned_calls)},
+            {"l2_pageable_experts", static_cast<int64_t>(tp.l2_pageable_experts)},
+            {"l2_pageable_bytes", static_cast<int64_t>(tp.l2_pageable_bytes)},
+            {"nvme_prefill_experts", static_cast<int64_t>(tp.nvme_prefill_experts)},
+            {"nvme_prefill_bytes", static_cast<int64_t>(tp.nvme_prefill_bytes)},
+            {"prefill_pack_wall_ms", ns_to_ms(tp.prefill_pack_wall_ns)},
+            {"prefill_direct_io_worker_ms", ns_to_ms(tp.prefill_direct_io_worker_ns)},
+            {"prefill_encode_worker_ms", ns_to_ms(tp.prefill_encode_worker_ns)},
+            {"prefill_direct_io_bytes", static_cast<int64_t>(tp.prefill_direct_io_bytes)},
+            {"prefill_h2d_submit_ms", ns_to_ms(tp.prefill_h2d_submit_ns)},
+            {"prefill_h2d_bytes", static_cast<int64_t>(tp.prefill_h2d_bytes)},
+            {"prefill_slot_wait_ms", ns_to_ms(tp.prefill_slot_wait_ns)},
+            {"restore_pack_wall_ms", ns_to_ms(tp.restore_pack_wall_ns)},
+            {"restore_direct_io_worker_ms", ns_to_ms(tp.restore_direct_io_worker_ns)},
+            {"restore_encode_worker_ms", ns_to_ms(tp.restore_encode_worker_ns)},
+            {"restore_direct_io_bytes", static_cast<int64_t>(tp.restore_direct_io_bytes)},
+            {"restore_h2d_submit_ms", ns_to_ms(tp.restore_h2d_submit_ns)},
+            {"restore_h2d_bytes", static_cast<int64_t>(tp.restore_h2d_bytes)},
+            {"restore_slot_wait_ms", ns_to_ms(tp.restore_slot_wait_ns)},
+            {"d2d_capture_submit_ms", ns_to_ms(tp.d2d_capture_submit_ns)},
+            {"d2d_capture_calls", static_cast<int64_t>(tp.d2d_capture_calls)},
+            {"d2d_capture_bytes", static_cast<int64_t>(tp.d2d_capture_bytes)},
+            {"issuer_wait_ms", ns_to_ms(tp.issuer_wait_ns)},
+            {"window_ready_wait_ms", ns_to_ms(tp.window_ready_wait_ns)},
+            {"deferred_commit_ms", ns_to_ms(tp.deferred_commit_ns)},
+            {"deferred_captured_d2d", static_cast<int64_t>(tp.deferred_captured_d2d)},
+            {"deferred_uploaded_experts", static_cast<int64_t>(tp.deferred_uploaded_experts)},
+            {"deferred_uploaded_bytes", static_cast<int64_t>(tp.deferred_uploaded_bytes)},
+        };
+    }
     data["fused_decode_steps"] = stats.fused_decode_steps;
     if (stats.diffusion_blocks > 0) data["diffusion_rounds"] = stats.diffusion_rounds;
     if (speculation.draft && !image) {
@@ -476,6 +570,22 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
               << " decode_tok/s=" << stats.decode_tok_per_s << " spec_proposed=" << stats.spec_proposed
               << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens;
     if (backend.slots > 1) std::clog << " fused_decode_steps=" << stats.fused_decode_steps;
+    {
+        int total_graph_steps = 0;
+        int total_eager_steps = 0;
+        int total_graph_denied = 0;
+        for (int w = 1; w <= 8; ++w) {
+            const auto& gw = stats.graph_by_width[static_cast<size_t>(w)];
+            total_graph_steps += gw.graph_steps;
+            total_eager_steps += gw.eager_steps;
+            total_graph_denied += gw.headroom_denied;
+        }
+        if (stats.used_cuda_graph || total_graph_steps > 0 || total_eager_steps > 0 || total_graph_denied > 0) {
+            std::clog << " graph_steps=" << total_graph_steps
+                      << " eager_steps=" << total_eager_steps
+                      << " graph_denied=" << total_graph_denied;
+        }
+    }
     if (speculation.mtp) std::clog << " mtp_prefill_kv_rows=" << stats.mtp_prefill_kv_rows;
     if (speculation.draft && embeds.empty()) {
         std::clog << " draft_cached_tokens=" << stats.draft_cached_tokens
@@ -1402,6 +1512,20 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         health["warmup_state"] = warmup_state;
         health["warmup"] = warmup_json(w);
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
+        {
+            const auto slots_summary = layered_trunk_graph_slots_snapshot();
+            if (!slots_summary.empty()) {
+                JsonObject graph_slots;
+                for (const auto& s : slots_summary) {
+                    graph_slots[std::to_string(s.width)] = JsonObject{
+                        {"ready", s.ready},
+                        {"headroom_denied", s.headroom_denied},
+                        {"capture_failed", s.capture_failed},
+                    };
+                }
+                health["graph_slots"] = std::move(graph_slots);
+            }
+        }
         if (auto it = health.find("placement"); it != health.end() && it->second.is_object()) {
             auto& placement = std::get<JsonObject>(it->second.val);
             if (placement.count("moe_global_arena")) {

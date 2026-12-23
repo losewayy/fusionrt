@@ -167,6 +167,11 @@ public:
     void adjust_elasticity(CudaContext&);
     void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing,
                                      int first_write = 0, int end = 0) const;
+    size_t last_headroom_shortfall_bytes() const noexcept { return last_headroom_shortfall_bytes_; }
+    size_t pending_graph_kv_bytes(int first_write, int end) const {
+        const int horizon = elastic_kv_lookahead_tokens(first_write, std::max(first_write, end));
+        return cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, horizon);
+    }
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens);
     void validate_cuda_kv_capacity(int tokens) const;
     size_t generation_reserve_bytes() const;
@@ -388,6 +393,7 @@ private:
     bool adaptive_host_budget_ = false;
     DType gdn_state_dtype_ = DType::F32;
     size_t graph_reserve_bytes_ = 0;
+    mutable size_t last_headroom_shortfall_bytes_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;
     // Paged KV and checkpoints do not include auxiliary sparse-attention keys.

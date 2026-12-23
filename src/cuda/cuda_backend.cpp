@@ -2,6 +2,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "fusionrt/nvfp4_ops.h"
+#include "fusionrt/transition_profile.h"
 #include "fusionrt/weight_codec.h"
 #include "../core/cpu_moe.h"
 #ifdef _WIN32
@@ -309,6 +310,7 @@ size_t CudaKvPool::demote_host_pages_to_nvme(size_t max_pages) {
     max_pages = std::min(max_pages, resident - std::min(resident, lease_pages_));
     if (!max_pages || !host_pages_ || !nvme_free_pages() || !ensure_nvme_tier()) return 0;
     size_t moved = 0;
+    const auto t_demote = TransitionProfiler::Clock::now();
     for (auto& page : host_) {
         if (moved >= max_pages) break;
         if (page.refs == 0 || !page.data || page.nvme_slot >= 0) continue;
@@ -320,6 +322,11 @@ size_t CudaKvPool::demote_host_pages_to_nvme(size_t max_pages) {
         ++nvme_pages_;
         update_host_pins();
         ++moved;
+    }
+    if (moved > 0) {
+        auto& prof = TransitionProfiler::instance();
+        prof.kv_host_demote_ns.fetch_add(TransitionProfiler::elapsed_ns(t_demote), std::memory_order_relaxed);
+        prof.kv_host_demote_bytes.fetch_add(static_cast<uint64_t>(moved) * page_bytes_, std::memory_order_relaxed);
     }
     return moved;
 }
@@ -467,6 +474,8 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
     ram_batch.reserve(victims.size());
     ram_indices.reserve(victims.size());
 
+    bool tried_ram_alloc = false;
+    const auto ram_alloc_t0 = TransitionProfiler::Clock::now();
     for (size_t i = 0; i < victims.size(); ++i) {
         if (i < prepaid) {
             ram_indices.push_back(i);
@@ -474,6 +483,7 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
             continue;
         }
         if (ram_free > 0) {
+            tried_ram_alloc = true;
             uint8_t* data = nullptr;
             const auto status = cuda_host_alloc(&data, page_bytes_);
             if (status == cudaSuccess) {
@@ -494,6 +504,10 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
         }
         nvme_indices.push_back(i);
     }
+    if (tried_ram_alloc) {
+        TransitionProfiler::instance().kv_ram_alloc_ns.fetch_add(
+            TransitionProfiler::elapsed_ns(ram_alloc_t0), std::memory_order_relaxed);
+    }
 
     if (!nvme_indices.empty() && (!ensure_nvme_tier() || !nvme_store_->has_capacity_for(nvme_indices.size()))) {
         throw KvVramExhausted("Unable to allocate pinned host or NVMe KV storage");
@@ -512,6 +526,7 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
 
     if (!ram_indices.empty()) {
         try {
+            const auto ram_d2h_t0 = TransitionProfiler::Clock::now();
             for (size_t k = 0; k < ram_indices.size(); ++k) {
                 const auto& page = physical_[victims[ram_indices[k]].device_id];
                 // Keep preallocated pages in the pool until all IO succeeds.
@@ -521,6 +536,11 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
                                                     cudaMemcpyDeviceToHost, ctx.stream()));
             }
             ctx.synchronize();
+            auto& prof = TransitionProfiler::instance();
+            prof.kv_ram_d2h_ns.fetch_add(
+                TransitionProfiler::elapsed_ns(ram_d2h_t0), std::memory_order_relaxed);
+            prof.kv_ram_bytes.fetch_add(
+                static_cast<uint64_t>(ram_indices.size()) * page_bytes_, std::memory_order_relaxed);
         } catch (...) {
             (void)cudaStreamSynchronize(ctx.stream());
             throw;
@@ -544,16 +564,27 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
                 }
                 ready[buffer].record(ctx.stream());
             };
+            auto t_d2h_wait = TransitionProfiler::Clock::now();
             stage(0, 0);
             for (size_t begin = 0, buffer = 0; begin < nvme_indices.size(); begin += nvme_batch_pages_, buffer ^= 1) {
                 const size_t next = begin + nvme_batch_pages_;
                 if (next < nvme_indices.size()) stage(next, buffer ^ 1);
                 ready[buffer].synchronize();
+                auto& prof = TransitionProfiler::instance();
+                prof.kv_nvme_d2h_wait_ns.fetch_add(
+                    TransitionProfiler::elapsed_ns(t_d2h_wait), std::memory_order_relaxed);
                 std::vector<int64_t> slots;
-                if (!nvme_store_->write_pages_aligned(aligned_nvme_staging(buffer),
-                        std::min(nvme_batch_pages_, nvme_indices.size() - begin), slots))
+                const size_t batch_pages = std::min(nvme_batch_pages_, nvme_indices.size() - begin);
+                const auto t_write = TransitionProfiler::Clock::now();
+                const bool ok = nvme_store_->write_pages_aligned(aligned_nvme_staging(buffer), batch_pages, slots);
+                const uint64_t write_ns = TransitionProfiler::elapsed_ns(t_write);
+                if (!ok)
                     throw KvVramExhausted("Failed to write KV pages to NVMe tier");
+                prof.kv_nvme_write_ns.fetch_add(write_ns, std::memory_order_relaxed);
+                prof.kv_nvme_write_bytes.fetch_add(static_cast<uint64_t>(batch_pages) * stride, std::memory_order_relaxed);
+                prof.kv_nvme_write_batches.fetch_add(1, std::memory_order_relaxed);
                 nvme_slots.insert(nvme_slots.end(), slots.begin(), slots.end());
+                t_d2h_wait = TransitionProfiler::Clock::now();
             }
         } catch (...) {
             (void)cudaStreamSynchronize(ctx.stream());
@@ -806,8 +837,14 @@ void CudaKvPool::restore_page_batch(CudaContext& ctx, Table& table, std::vector<
                 slots.clear();
                 for (size_t k = 0; k < count; ++k) slots.push_back(disk[begin + k].first);
                 auto* src = aligned_nvme_staging(buffer);
-                if (!nvme_store_->read_pages_aligned(slots, src))
+                const auto t_read = TransitionProfiler::Clock::now();
+                const bool ok = nvme_store_->read_pages_aligned(slots, src);
+                const uint64_t read_ns = TransitionProfiler::elapsed_ns(t_read);
+                if (!ok)
                     throw KvVramExhausted("Failed to restore KV pages from NVMe tier");
+                auto& prof = TransitionProfiler::instance();
+                prof.kv_nvme_read_ns.fetch_add(read_ns, std::memory_order_relaxed);
+                prof.kv_nvme_read_bytes.fetch_add(static_cast<uint64_t>(count) * stride, std::memory_order_relaxed);
                 for (size_t k = 0; k < count; ++k) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[disk[begin + k].second].data,
                         src + k * stride, page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
