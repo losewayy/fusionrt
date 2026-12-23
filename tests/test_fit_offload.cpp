@@ -152,7 +152,8 @@ void live_residency_headroom() {
     auto pressure = room.account_demotion(3 * MiB, covered);
     require(pressure.yield_bytes == 3 * MiB && !pressure.grow_bytes, "Local demotion despite free budget");
     pressure = room.account_demotion(3 * MiB, covered);
-    require(!pressure.yield_bytes && !pressure.grow_bytes, "Repeated sample must not drain expert slots");
+    require(!pressure.yield_bytes && pressure.grow_bytes == 4 * MiB,
+            "Repeated sample must not drain expert slots and keeps demoted bytes as reserve");
     require(room.account_demotion(MiB, covered).yield_bytes == 0 &&
             room.account_demotion(5 * MiB, covered).yield_bytes == 2 * MiB, "Count only uncovered displacement");
     require(transient.account_demotion(6 * MiB, covered).yield_bytes == transient.yield_bytes,
@@ -1256,6 +1257,24 @@ void pin_l2_host_budget_and_eviction_recovery() {
             "Recovery well above post-trim + guard must clear eviction_slack");
     require(fusionrt::pin_l2_eviction_guard_recovered(floor + guard + hysteresis, floor, floor + guard, guard, hysteresis),
             "Recovery to floor + guard + hysteresis must clear eviction_slack");
+
+    // WDDM persisting demotion: once covered, retain demoted bytes as reserve
+    // instead of blocking regrowth forever when gigabytes of KV/QSA are freed.
+    {
+        size_t covered = 0;
+        const size_t demoted = 200 * MiB;
+        const fusionrt::CudaMemoryBudget::ExpertRoom tight{0, 150 * MiB};
+        const auto first = tight.account_demotion(demoted, covered);
+        require(first.yield_bytes == demoted && first.grow_bytes == 0 && covered == demoted,
+                "Initial WDDM demotion must request yield and block regrowth");
+        const auto still_tight = tight.account_demotion(demoted, covered);
+        require(still_tight.yield_bytes == 0 && still_tight.grow_bytes == 0,
+                "Covered demotion must not oscillate when grow headroom <= demoted");
+        const fusionrt::CudaMemoryBudget::ExpertRoom freed{0, 6 * GiB};
+        const auto recovered = freed.account_demotion(demoted, covered);
+        require(recovered.yield_bytes == 0 && recovered.grow_bytes == 6 * GiB - demoted,
+                "Covered demotion must allow regrowth above demoted reserve once KV/QSA frees");
+    }
 }
 
 }  // namespace

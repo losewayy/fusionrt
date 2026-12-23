@@ -116,6 +116,8 @@ struct CudaMemoryBudget {
 
         // A WDDM demotion can persist when the process is below budget.
         // Make space once per increase, never once per token or per turn.
+        // Once covered, keep the persisting demoted footprint as a headroom
+        // reserve rather than blocking regrowth forever after large KV frees.
         ExpertRoom account_demotion(size_t demoted, size_t& covered) const {
             if (!demoted) {
                 covered = 0;
@@ -123,7 +125,9 @@ struct CudaMemoryBudget {
             }
             const size_t extra = demoted - std::min(demoted, covered);
             covered = std::max(covered, demoted);
-            return {std::max(yield_bytes, extra), 0};
+            const size_t yield = std::max(yield_bytes, extra);
+            const size_t grow = (!yield && grow_bytes > demoted) ? (grow_bytes - demoted) : 0;
+            return {yield, grow};
         }
     };
 
