@@ -336,6 +336,7 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | Windows 为线程指定首选物理核，繁忙时允许系统调度到其他核；Linux 分散绑定物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
+| `--moe-pcie-frac auto\|0..1` | `auto` | CUDA 分层专家窗口按本次未命中的专家数、可替换槽位、CPU 计算和上传成本决定搬几个专家。自动模式优先使用 inferpeak 的主机到显卡延迟；缺少方向数据时使用双向档案中的通用延迟 | 显式比例也受可替换槽位限制，0 关闭这一路上传；不控制全局专家池 |
 | `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
 | `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的主机专家缓存。支持 Direct I/O；普通内存可以供 CPU 读取，锁页后可直接传给 GPU | `0` 或 `--no-pin-l2` 关闭。正数是各池共享的容量上限。两层都遵守 `--ram-reserve-mib`；在 WDDM 上，锁页还需为 KV、检查点及换页暂存区留出尚未兑现的额度 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
@@ -370,6 +371,8 @@ Clover 预览版默认使用自回归解码。CUDA `run` 或 `serve` 加 `--bloc
 Responses 的 `function_call_output.output` 可以是字符串，也可以是按顺序排列的 `input_text` 和 `input_image` 数组。图片用 `{"type":"input_image","image_url":"data:image/png;base64,..."}`，Chat 的工具消息则用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。需要已配置的视觉编码器，不下载远程图片，也不解析托管文件 ID。Gemma 4、DeepSeek 和 Mistral 的专用工具结果格式暂不支持图片，遇到带图结果会返回 400。
 
 在 `serve` 中，自定义 Jinja 模板通过字符串 `message.content` 接收图文内容。模板须按原顺序保留每张图片的位置，漏掉、重复或重排图片会返回 400。正文中的字面量 `<image>` 仍按文本处理。预置的 `--image` 放在第一条用户消息开头，带预置图的聊天请求必须包含用户消息。
+
+同一张图在不同模型上可能占用不同数量的词元。Qwen 系列按处理器的像素预算和模型的空间合并尺寸确定网格。排查高清截图的首字延迟时，先对齐网格和图片顺序，再分开看 `prepare_ms`（含读图）和 `prefill_ms`（提示预填充）。CUDA 在显存允许时按查询行分批计算注意力，每行仍能看到完整的键范围。
 
 Windows 的 WIC 解码路径会按 JPEG 和 TIFF 的 EXIF 方向标记旋转或镜像图像。CUDA 服务在主机内存允许时保留最近一次带图请求的视觉特征。调整附件顺序或删掉一张图片后，同一编码器下尺寸和 RGB 完全相同的图片仍可复用特征。文本 KV 则要求前缀顺序一致，`cached_tokens` 不反映视觉编码是否省略。
 
