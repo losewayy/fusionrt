@@ -633,7 +633,7 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
         release_prefill_observed();
     }
     frontier_ += rows;
-    ring_start_ = std::max({ring_start_, position + skipped_rows_, frontier_ - g().window});
+    ring_start_ = advance_dflash2_ring_start(ring_start_, position, skipped_rows_, frontier_, g().window);
     note_shortlist_tokens(tokens);
     if (!tokens.empty() && static_cast<int>(tokens.size()) == rows &&
         static_cast<int>(committed_tokens_.size()) == position) {
@@ -642,6 +642,7 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
         committed_tokens_.clear();
     }
     observed_rows_ = 0;
+    skipped_rows_ = 0;
 }
 
 void CudaDFlash2::prepare_proposal_conv(CudaContext& ctx, const DraftProjection& p, Tensor& x, Tensor& normalized,
