@@ -892,7 +892,7 @@ static void test_safetensors_vision_manifest() {
         ~Fixture() {
             std::error_code ignored;
             for (const auto* file : {"model.safetensors.index.json", "model.safetensors", "invalid.safetensors",
-                                     "text_only.safetensors", "config.json"})
+                                     "text_only.safetensors", "config.json", "preprocessor_config.json"})
                 std::filesystem::remove(directory / file, ignored);
             std::filesystem::remove(directory, ignored);
         }
@@ -956,6 +956,20 @@ static void test_safetensors_vision_manifest() {
     // Two 384-byte patch matrices, F32 norms, BF16 linears, and 256-byte alignment.
     if (VisionEncoder::planned_weight_bytes(model) != 2880)
         throw std::runtime_error("Safetensors vision budget must match the device upload set and dtype");
+    const auto config = dir / "preprocessor_config.json";
+    std::ofstream(config) << R"({"size":{"shortest_edge":512,"longest_edge":131072},"patch_size":4,"merge_size":2})";
+    const Image large{320, 320, std::vector<uint8_t>(320 * 320 * 3)};
+    const auto plan = VisionEncoder::plan_weights(model);
+    if (plan.info().max_pixels != 131072 || plan.info().patch_grid(large) != std::pair{80, 80})
+        throw std::runtime_error("Safetensors processor metadata was clipped at the old patch cap");
+    std::ofstream(config) << R"({"min_pixels":64,"max_pixels":16384,"size":{"longest_edge":131072}})";
+    if (VisionEncoder::plan_weights(model).info().patch_grid(large) != std::pair{32, 32})
+        throw std::runtime_error("Explicit processor area did not override nested defaults");
+    std::ofstream(config) << R"({"min_pixels":4096,"max_pixels":1024})";
+    bool bad_limits = false;
+    try { (void)VisionEncoder::plan_weights(model); }
+    catch (const std::invalid_argument&) { bad_limits = true; }
+    if (!bad_limits) throw std::runtime_error("Contradictory image limits silently fell back to defaults");
 #endif
 
     const auto write_index = [&](const std::string& filename) {

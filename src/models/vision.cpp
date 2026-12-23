@@ -34,6 +34,21 @@ const GgufTensorInfo* projection(const GgufFile& g) {
 }
 
 bool qwen_projector(std::string_view type) { return type.starts_with("qwen"); }
+
+// Both Qwen processor formats describe an area in pixels, before spatial
+// merging. Older Qwen3-VL exports may omit the limits: retain the historical
+// eight-cell minimum and preserve input resolution within decoder bounds.
+void configure_qwen_pixels(VisionInfo& info, std::optional<int64_t> minimum,
+                           std::optional<int64_t> maximum) {
+    const int64_t cell = int64_t(info.patch_size) * info.spatial_merge;
+    const int64_t area = cell * cell;
+    info.max_pixels = maximum.value_or(max_image_pixels);
+    info.min_pixels = minimum.value_or(std::min(8 * area, info.max_pixels / area * area));
+    if (info.min_pixels <= 0 || info.min_pixels > max_image_pixels ||
+        info.max_pixels < info.min_pixels ||
+        (info.min_pixels + area - 1) / area > info.max_pixels / area)
+        throw std::invalid_argument("Invalid Qwen image pixel budget: no supported whole merge cell grid");
+}
 bool gemma4_projector(std::string_view type) { return type == "gemma4" || type == "gemma4v"; }
 bool gemma3_projection(const VisionInfo& g, const GgufTensorInfo& t) {
     return (g.projector == "gemma3" || g.projector == "gemma") &&
@@ -129,7 +144,7 @@ VisionInfo VisionInfo::from_gguf(const GgufFile& g) {
         return static_cast<int>(val);
     };
     v.patch_size = get("patch_size", patch->shape.size() == 4 ? patch->shape[3] : 0, 1, 64);
-    v.image_size = get("image_size", 448, v.patch_size, 8192);
+    v.image_size = get("image_size", 448, v.patch_size, max_image_side);
     v.hidden_size = get("embedding_length", patch->shape[0], 1, 8192);
     v.heads = get("attention.head_count", 1, 1, 128);
     v.layers = get("block_count", 0, 0, 128);
@@ -140,14 +155,14 @@ VisionInfo VisionInfo::from_gguf(const GgufFile& g) {
     if (output <= 0 || output > 32768 || v.hidden_size % v.heads || v.hidden_size / v.heads > 1024)
         throw std::invalid_argument("Invalid vision head or projector dimensions");
     v.output_size = static_cast<int>(output);
-    if (v.projector == "qwen3vl_merger") {
-        const int align = v.patch_size * v.spatial_merge;
-        const int64_t unit = static_cast<int64_t>(align) * align;
-        v.min_pixels = g.get_int("clip.vision.image_min_pixels", 8 * unit);
-        v.max_pixels = std::min(g.get_int("clip.vision.image_max_pixels", 4096 * unit),
-                                4096 * unit / (v.spatial_merge * v.spatial_merge));
-        if (v.min_pixels < unit || v.max_pixels < v.min_pixels)
-            throw std::invalid_argument("Invalid Qwen3-VL image pixel budget");
+    if (qwen_projector(v.projector)) {
+        auto area = [&](const std::string& key) -> std::optional<int64_t> {
+            if (!g.metadata().contains(prefix + key)) return std::nullopt;
+            return g.get_int(prefix + key, -1);
+        };
+        auto lo = area("image_min_pixels"), hi = area("image_max_pixels");
+        // Older fixed-size projectors without area metadata use image_size.
+        if (v.projector == "qwen3vl_merger" || lo || hi) configure_qwen_pixels(v, lo, hi);
     }
     return v;
 }
@@ -156,20 +171,31 @@ static constexpr int gemma4_max_image_tokens = 1120;
 
 // Resize on whole merge cells. Qwen3-VL uses nearest-even rounding for the initial grid.
 std::pair<int, int> VisionInfo::patch_grid(const Image& image) const {
-    if (image.width <= 0 || image.height <= 0 || image.width > 8192 || image.height > 8192 ||
+    if (!valid_image_dimensions(image.width, image.height) ||
         image.rgb.size() != static_cast<size_t>(image.width) * image.height * 3)
         throw std::invalid_argument("Invalid RGB image");
-    if (patch_size <= 0 || spatial_merge <= 0) throw std::invalid_argument("Invalid vision grid");
+    if (patch_size <= 0 || patch_size > 64 || spatial_merge <= 0 || spatial_merge > 8)
+        throw std::invalid_argument("Invalid vision grid");
     const bool gemma4 = gemma4_projector(projector);
     const int merge = spatial_merge, cell = patch_size * merge;
     const auto checked_grid = [&](int nx, int ny) {
-        const int patch_limit = gemma4 ? gemma4_max_image_tokens * merge * merge : 4096;
-        if (int64_t(nx) * ny * merge * merge > patch_limit)
-            throw std::invalid_argument("Image patches exceed the vision or text context");
+        const int64_t width = int64_t(nx) * cell, height = int64_t(ny) * cell;
+        if (!valid_image_dimensions(width, height) ||
+            ((gemma4 || max_pixels) && width * image.height > max_image_pixels))
+            throw std::invalid_argument("Vision resize exceeds the decoded raster safety limits");
+        const int64_t patches = int64_t(nx) * ny * merge * merge;
+        // Both backends use signed element offsets for packed QKV and
+        // residual kernels (including a possible class row and CTA rounding).
+        constexpr int64_t last = std::numeric_limits<int>::max() - 255;
+        if ((patches + 1) * 3 * std::max(0, hidden_size) > last ||
+            int64_t(nx) * ny * std::max(0, output_size) > last)
+            throw std::invalid_argument("Vision image tensors exceed the backend's 32-bit element range");
         return std::pair{nx * merge, ny * merge};
     };
     int64_t minimum = min_pixels, maximum = max_pixels;
     if (!gemma4 && !maximum) {
+        if (image_size < 0 || image_size > max_image_side)
+            throw std::invalid_argument("Invalid fixed vision image size");
         const int limit = std::max(1, image_size / cell), side = std::max(image.width, image.height);
         if (!qwen_projector(projector)) return checked_grid(limit, limit);
         return checked_grid(std::max(1, (image.width * limit + side / 2) / side),
@@ -186,6 +212,8 @@ std::pair<int, int> VisionInfo::patch_grid(const Image& image) const {
         minimum = 70 * cell_area;
         maximum = gemma4_max_image_tokens * cell_area;
     }
+    if (minimum < 0 || minimum > max_image_pixels || maximum < std::max(cell_area, minimum))
+        throw std::invalid_argument("Invalid vision pixel limits");
     if (aligned < minimum || aligned > maximum) {
         const bool shrink = aligned > maximum;
         const auto target = shrink ? maximum : minimum;
@@ -199,15 +227,32 @@ std::pair<int, int> VisionInfo::patch_grid(const Image& image) const {
         nx = adjust(image.width);
         ny = adjust(image.height);
     }
+    // A very thin panorama can round up to one full cell on its short
+    // side. Apply the pixel limits to the actual aligned grid as well.
+    const auto min_cells = std::max<int64_t>(1, (minimum + cell_area - 1) / cell_area);
+    const auto max_cells = maximum / cell_area;
+    int& longer = nx >= ny ? nx : ny;
+    const int shorter = std::min(nx, ny);
+    const auto lo = (min_cells + shorter - 1) / shorter, hi = max_cells / shorter;
+    if (lo > hi) throw std::invalid_argument("Image aspect ratio cannot satisfy the model's merge cell limits");
+    longer = static_cast<int>(std::clamp<int64_t>(longer, lo, hi));
     return checked_grid(nx, ny);
 }
 
-std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeTokenizer& tokenizer,
+static size_t plan_vision_prompt(const VisionInfo& info, const BpeTokenizer& tokenizer,
     std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets,
-    int context, const std::function<size_t(size_t, int, int)>& embed) {
+    int context, const std::function<size_t(size_t, int, int)>& embed, std::vector<int32_t>* tokens) {
     if (offsets.size() != images.size()) throw std::invalid_argument("Image placeholder count does not match images");
     if (embed && context <= 0) throw std::invalid_argument("Invalid vision prompt context");
-    std::vector<int32_t> tokens;
+    size_t total = 0;
+    struct ImageRange { size_t first, count; };
+    std::vector<ImageRange> pending;
+    auto advance = [&](size_t amount) {
+        if (amount > std::numeric_limits<size_t>::max() - total)
+            throw std::invalid_argument("Vision prompt size overflow");
+        total += amount;
+        if (context > 0 && total >= static_cast<size_t>(context)) throw prompt_context_error(total, context);
+    };
     const bool qwen = qwen_projector(info.projector);
     const bool gemma = info.projector.starts_with("gemma");
     const bool gemma4 = gemma4_projector(info.projector);
@@ -219,8 +264,8 @@ std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeToken
     const int32_t pad = std::max(0, tokenizer.token_id(qwen ? "<|image_pad|>" : "<pad>"));
     auto append = [&](std::string_view chunk, bool bos) {
         const auto ids = tokenizer.encode(std::string(chunk), bos);
-        tokens.insert(tokens.end(), ids.begin(), ids.end());
-        if (embed && tokens.size() >= static_cast<size_t>(context)) throw prompt_context_error(tokens.size(), context);
+        advance(ids.size());
+        if (tokens) tokens->insert(tokens->end(), ids.begin(), ids.end());
     };
     size_t consumed = 0;
     for (size_t i = 0; i < images.size(); ++i) {
@@ -228,20 +273,39 @@ std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeToken
         if (place < consumed || place >= text.size() || !text.substr(place).starts_with(image_placeholder) || !images[i])
             throw std::invalid_argument("Invalid image placeholder position");
         append(text.substr(consumed, place - consumed), i == 0);
-        if (start >= 0) tokens.push_back(start);
-        size_t count;
-        if (embed) {
-            const int pos = static_cast<int>(tokens.size());
-            count = embed(i, pos, context - pos - (end >= 0));
-        } else {
-            const auto [gx, gy] = info.patch_grid(*images[i]);
-            count = static_cast<size_t>(gx / info.spatial_merge) * (gy / info.spatial_merge);
+        const auto [gx, gy] = info.patch_grid(*images[i]);
+        const size_t count = static_cast<size_t>(gx / info.spatial_merge) * (gy / info.spatial_merge);
+        advance(start >= 0);
+        if (embed) pending.push_back({total, count});
+        advance(count + (end >= 0));
+        if (tokens) {
+            if (start >= 0) tokens->push_back(start);
+            tokens->insert(tokens->end(), count, pad);
+            if (end >= 0) tokens->push_back(end);
         }
-        tokens.insert(tokens.end(), count, pad);
-        if (end >= 0) tokens.push_back(end);
         consumed = place + image_placeholder.size();
     }
     append(text.substr(consumed), images.empty());
+    // Validate every image, delimiter and text suffix before launching even
+    // the first encoder. The counting endpoint never allocates padding.
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const int pos = static_cast<int>(pending[i].first);
+        if (embed(i, pos, context - pos - (end >= 0)) != pending[i].count)
+            throw std::logic_error("Vision encoder row count differs from the planned image grid");
+    }
+    return total;
+}
+
+size_t vision_prompt_token_count(const VisionInfo& info, const BpeTokenizer& tokenizer,
+    std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets) {
+    return plan_vision_prompt(info, tokenizer, text, images, offsets, 0, {}, nullptr);
+}
+
+std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeTokenizer& tokenizer,
+    std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets,
+    int context, const std::function<size_t(size_t, int, int)>& embed) {
+    std::vector<int32_t> tokens;
+    plan_vision_prompt(info, tokenizer, text, images, offsets, context, embed, &tokens);
     return tokens;
 }
 
@@ -347,45 +411,57 @@ GgufFile load_mmproj_header(const std::string& path) {
     return file;
 }
 
-void load_safetensors_vision_preprocessor(const std::string& path, const VisionInfo& info,
-                                          std::array<float, 3>& mean, std::array<float, 3>& stddev,
-                                          int64_t& min_pixels, int64_t& max_pixels) {
+void load_safetensors_vision_preprocessor(const std::string& path, VisionInfo& info,
+                                          std::array<float, 3>& mean, std::array<float, 3>& stddev) {
     const auto dir = vision_source_dir(path);
     mean = {0.5f, 0.5f, 0.5f};
     stddev = {0.5f, 0.5f, 0.5f};
-    const int align = info.patch_size * info.spatial_merge;
-    const int64_t unit = static_cast<int64_t>(align) * align;
-    const int64_t cap = 4096 * unit / (info.spatial_merge * info.spatial_merge);
-    min_pixels = 8 * unit;
-    max_pixels = cap;
-
-    std::ifstream pf(dir / "preprocessor_config.json");
-    if (pf) {
-        std::ostringstream ps;
-        ps << pf.rdbuf();
-        try {
-            const JsonValue pr = JsonValue::parse(ps.str());
-            if (pr.is_object()) {
-                const auto& po = pr.as_object();
-                auto load_rgb = [&](const char* key, std::array<float, 3>& dst) {
-                    if (!po.contains(key) || !po.at(key).is_array()) return;
-                    const auto& arr = po.at(key).as_array();
-                    if (arr.size() != 3) return;
-                    for (size_t i = 0; i < 3; ++i) dst[i] = static_cast<float>(arr[i].as_double(dst[i]));
-                };
-                load_rgb("image_mean", mean);
-                load_rgb("image_std", stddev);
-                if (po.contains("size") && po.at("size").is_object()) {
-                    const auto& sz = po.at("size").as_object();
-                    if (sz.contains("shortest_edge") && sz.at("shortest_edge").is_int())
-                        min_pixels = std::clamp(sz.at("shortest_edge").as_int(), unit, cap);
-                    if (sz.contains("longest_edge") && sz.at("longest_edge").is_int())
-                        max_pixels = std::clamp(sz.at("longest_edge").as_int(), min_pixels, cap);
-                }
-            }
-        } catch (const std::exception&) {
-        }
+    configure_qwen_pixels(info, {}, {});
+    auto config = dir / "preprocessor_config.json";
+    if (!std::filesystem::exists(config)) {
+        config = dir / "processor_config.json";
+        if (!std::filesystem::exists(config)) return;
     }
+    std::ifstream input(config);
+    if (!input) throw std::invalid_argument("Cannot read vision processor configuration");
+    std::ostringstream content;
+    content << input.rdbuf();
+    const JsonValue root = JsonValue::parse(content.str());
+    if (!root.is_object()) throw std::invalid_argument("Invalid vision processor configuration");
+    const auto& outer = root.as_object();
+    const auto& po = outer.contains("image_processor") && outer.at("image_processor").is_object()
+        ? outer.at("image_processor").as_object() : outer;
+    auto integer = [](const JsonObject& obj, const char* key) -> std::optional<int64_t> {
+        auto it = obj.find(key);
+        if (it == obj.end() || it->second.is_null()) return {};
+        if (!it->second.is_int() || it->second.as_int() <= 0)
+            throw std::invalid_argument(std::string("Invalid vision processor field: ") + key);
+        return it->second.as_int();
+    };
+    if (integer(po, "patch_size").value_or(info.patch_size) != info.patch_size ||
+        integer(po, "merge_size").value_or(info.spatial_merge) != info.spatial_merge ||
+        integer(po, "spatial_merge_size").value_or(info.spatial_merge) != info.spatial_merge)
+        throw std::invalid_argument("Vision processor patch/merge dimensions disagree with vision_config");
+    auto lo = integer(po, "min_pixels"), hi = integer(po, "max_pixels");
+    if (po.contains("size") && po.at("size").is_object()) {
+        const auto& size = po.at("size").as_object();
+        if (!lo) lo = integer(size, "shortest_edge");
+        if (!hi) hi = integer(size, "longest_edge");
+    }
+    configure_qwen_pixels(info, lo, hi);
+    auto load_rgb = [&](const char* key, std::array<float, 3>& dst) {
+        if (!po.contains(key) || !po.at(key).is_array()) return;
+        const auto& arr = po.at(key).as_array();
+        if (arr.size() != 3) return;
+        for (size_t i = 0; i < 3; ++i) {
+            dst[i] = static_cast<float>(arr[i].as_double(dst[i]));
+            if (!std::isfinite(dst[i])) throw std::invalid_argument("Invalid vision normalization values");
+        }
+    };
+    load_rgb("image_mean", mean);
+    load_rgb("image_std", stddev);
+    if (std::ranges::any_of(stddev, [](float x) { return x <= 0; }))
+        throw std::invalid_argument("Vision image_std must be positive");
 }
 
 size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
@@ -555,8 +631,7 @@ VisionEncoder::WeightPlan VisionEncoder::plan_weights(const std::string& path) {
         if (!checkpoint->load(path, &err)) throw std::invalid_argument("Cannot load Safetensors vision weights: " + err);
         plan.bytes_ = safetensors_vision_arena_bytes(bind_safetensors_vision_weights(*checkpoint, weights));
         plan.info_ = std::move(weights.info);
-        load_safetensors_vision_preprocessor(path, plan.info_, plan.mean_, plan.stddev_,
-                                             plan.info_.min_pixels, plan.info_.max_pixels);
+        load_safetensors_vision_preprocessor(path, plan.info_, plan.mean_, plan.stddev_);
         plan.checkpoint_ = std::move(checkpoint);
     } else {
         plan.gguf_ = std::make_shared<GgufFile>(load_mmproj_header(path));
@@ -851,9 +926,13 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     const auto [gx, gy] = g.patch_grid(image);
     const auto patch_count = static_cast<int64_t>(gx) * gy;
     if (patch_count / (merge * merge) >= max_tokens)
-        throw std::invalid_argument("Image patches exceed the vision or text context");
+        throw std::invalid_argument("Image tokens leave no room in the text context");
     const int patches = static_cast<int>(patch_count), count = patches / (merge * merge);
     const int cls = w.cls.present() ? 1 : 0, rows = patches + cls;
+    // flash_attention_impl.cuh places queries along X for tiled noncausal
+    // FP32 heads. The fallback uses one grid-Y workgroup per query.
+    if (!w.layers.empty() && rows > 65535 && hd != 72 && hd != 64 && hd != 128 && hd != 256 && hd != 512)
+        throw std::invalid_argument("Untiled CUDA vision attention exceeds the 65535-row grid-Y limit");
     auto& scratch = ctx.scratch_arena();
     auto restore = scratch.scoped_rewind();
     namespace ws = vision_workspace;
@@ -923,9 +1002,15 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         reserved[i] = separate.alloc_tensor({rows, H}, DType::F32);
     if (plan.redirect_scratch) redirect.attach(scratch, extra.base(), extra.capacity());
     auto frame = [&](int i) { return i < plan.separate_frames ? reserved[i] : alloc(rows, H); };
+    const auto activation_rows = [](int n, int64_t width) {
+        // Activation kernels round the element count up to a 256-thread CTA.
+        constexpr int limit = std::numeric_limits<int>::max() - 255;
+        if (width <= 0 || width > limit) throw std::invalid_argument("Invalid vision activation width");
+        return std::min(n, limit / static_cast<int>(width));
+    };
     auto project = [&](const Tensor& features, const Tensor& spare, const Affine& up, const Affine& down, Tensor& target) {
         const size_t reusable = static_cast<size_t>(spare.numel());
-        const auto batch = ws::tile_rows(count, ws::remaining(scratch),
+        const auto batch = ws::tile_rows(activation_rows(count, up.weight.dim(0)), ws::remaining(scratch),
             [&](int n, bool fast) { return ws::projection(up, down, n, reusable, fast); });
         for (int first = 0; first < count; first += batch) {
             auto tile = scratch.scoped_rewind();
@@ -1098,7 +1183,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         cuda_ops::add_residual_f32(q.ptr<float>(), hidden.ptr<float>(), hidden.ptr<float>(), rows * H, ctx.stream());
         temporary.rewind();
         const int I = static_cast<int>(l.up.weight.dim(0));
-        const int batch = ws::tile_rows(rows, ws::remaining(scratch),
+        const int batch = ws::tile_rows(activation_rows(rows, I), ws::remaining(scratch),
             [&](int n, bool fast) { return ws::ffn(l, n, H, fast); });
         for (int first = 0; first < rows; first += batch) {
             auto tile = scratch.scoped_rewind();

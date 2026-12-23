@@ -5,6 +5,7 @@
 #include "../src/core/spec_verify.h"
 #include "../src/core/batch_sampling.h"
 #include "../src/core/cpu_moe.h"
+#include "../src/models/vulkan_vision_rows.h"
 #include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
@@ -77,6 +78,33 @@ bool ids_are(const BpeTokenizer& tokenizer, const std::string& text,
     return tokenizer.encode(text, bos) == expected;
 }
 
+void test_vision_row_limits() {
+    // No driver required: exercise the same device limits as the Vulkan encoder.
+    const vk_vision::RowLimits limits{256, 65536, 128u << 20};
+    require(limits.dispatch(1, 65536 * 64, 64) == 1,
+            "A merge stripe one group beyond the Vulkan minimum must fit on a larger device");
+    require(limits.dispatch(65537, 64, 0) == 65536, "Normalization requires one workgroup per row");
+    constexpr int hidden = 96, intermediate = 512, packed_row = hidden + 4 * intermediate;
+    const vk_vision::RowLimits small{256, 65535, 13 * 2 * intermediate * sizeof(float)};
+    require(small.ffn(30, hidden, intermediate, true, 30 * packed_row, packed_row) == 12 &&
+            small.ffn(13, hidden, intermediate, true, 13 * packed_row, packed_row) == 13,
+            "Respect packed descriptor size and align only non-final FFN slices");
+    require(limits.ffn(4096, hidden, intermediate, true, 7 * packed_row, packed_row) == 6 &&
+            limits.ffn(4096, hidden, intermediate, true, 4096 * packed_row, packed_row) == 4096,
+            "Vision FFN tiles must follow actual reusable scratch");
+    bool rejected = false;
+    try { (void)small.ffn(2, hidden, intermediate, true, packed_row, packed_row); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "An undersized FFN tile must not create an unaligned next binding");
+    const auto fits = [](int rows) { return rows <= 768; };
+    require(vk_vision::prefill_rows(1024, 768, fits) == 768 && vk_vision::prefill_rows(1024, 0, fits) == 512,
+            "Vulkan prefill must try the exact image size before rejecting a bidirectional span");
+    rejected = false;
+    try { (void)vk_vision::prefill_rows(1024, 769, fits); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Vulkan prefill must not split an oversized bidirectional span");
+}
+
 void test_vision_prompt_count() {
     TokenizerFixture fixture;
     const auto tokenizer = fixture.load(hf_fixture(
@@ -95,6 +123,58 @@ void test_vision_prompt_count() {
     const auto ids = vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", images, offsets);
     require(ids == std::vector<int32_t>{0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 0},
             "Vision counting must include both image grids, delimiters and intervening text");
+    require(vision_prompt_token_count(info, tokenizer, "x<image>x<image>x", images, offsets) == ids.size(),
+            "Metadata-only counting must match the full prompt");
+    int launched = 0;
+    auto embed = [&](size_t, int, int) -> size_t { ++launched; return 8; };
+    bool rejected = false;
+    try {
+        (void)vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", images, offsets,
+                                   static_cast<int>(ids.size()), embed);
+    } catch (const PromptContextError&) { rejected = true; }
+    require(rejected && !launched, "The final text suffix must fit before launching the first vision encode");
+    const Image invalid{image.width, image.height, {}};
+    const Image* bad_pair[]{&image, &invalid};
+    rejected = false;
+    try {
+        (void)vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", bad_pair, offsets,
+                                   static_cast<int>(ids.size()) + 1, embed);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && !launched, "An invalid second image must fail before invoking the first encoder");
+    rejected = false;
+    try {
+        (void)vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", images, offsets,
+                                   static_cast<int>(ids.size()) + 1, [&](size_t, int, int) { ++launched; return 7; });
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected && launched == 1, "A row mismatch must stop before launching any later image");
+    launched = 0;
+    require(vision_prompt_tokens(info, tokenizer, "x<image>x<image>x", images, offsets,
+                                 static_cast<int>(ids.size()) + 1, embed) == ids && launched == 2,
+            "A prompt with room for one reply token must retain its original geometry");
+
+    const Image display{1920, 1080, std::vector<uint8_t>(1920 * 1080 * 3)};
+    info.max_pixels = 16777216;
+    require(info.patch_grid(display) == std::pair{120, 68},
+            "A model permitting the original screenshot must exceed 4096 patches without clipping");
+    info.max_pixels = 1024 * 32 * 32;
+    const auto [gx, gy] = info.patch_grid(display);
+    require(gx * gy <= 4096 && gx % 2 == 0 && gy % 2 == 0,
+            "The same screenshot must honor an explicit smaller model area");
+    const std::string header = "P5\n16384 1\n255\n";
+    std::vector<uint8_t> raster(header.begin(), header.end());
+    raster.resize(header.size() + 16384);
+    raster.back() = 91;
+    const auto panoramic = decode_image(raster);
+    require(panoramic.width == 16384 && panoramic.height == 1 && panoramic.rgb.back() == 91,
+            "Image decoding must retain the full supported raster until model preprocessing");
+    info.max_pixels = 32 * 32 * 32;
+    require(info.patch_grid(panoramic) == std::pair{64, 2},
+            "A single-cell short side must not cause a panorama to exceed the model area");
+    info.min_pixels = 0x7fffffffffffffffLL;
+    rejected = false;
+    try { (void)info.patch_grid(image); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Untrusted upscaling metadata must fail before grid arithmetic or allocation");
 
     info.projector = "gemma4";
     info.spatial_merge = 3;
@@ -786,6 +866,7 @@ void test_vulkan_q4k_int8() {
 #endif
 
 void test_wave1_inputs() {
+    test_vision_row_limits();
     test_vision_prompt_count();
     test_hf_qwen_tokenizer();
     test_hf_tokenizer_pipelines();

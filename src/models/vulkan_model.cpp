@@ -5,6 +5,7 @@
 #include "vulkan_session.h"
 #include "vulkan_weights.h"
 #include "vulkan_spec_moe.h"
+#include "vulkan_vision_rows.h"
 #include "../core/batch_sampling.h"
 #include "../core/spec_verify.h"
 #include "sam_draft_runtime.h"
@@ -184,12 +185,10 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
     int min_bidir = 0;
     for (const auto& span : options.inputs_embeds)
         if (span.bidirectional) min_bidir = std::max(min_bidir, static_cast<int>(span.host_rows.desc.shape[0]));
-    int capacity = std::min(std::max(ctx.prefill_batch(), min_bidir), static_cast<int>(tokens.size()));
-    capacity = std::max(1, capacity);
-    while (capacity > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, capacity, !ranges.empty()))) capacity /= 2;
-    for (const auto& span : options.inputs_embeds)
-        if (span.bidirectional && span.host_rows.desc.shape[0] > capacity)
-            throw std::invalid_argument("Vulkan bidirectional span exceeds the available prefill batch");
+    const int wanted = std::min(std::max(ctx.prefill_batch(), min_bidir), static_cast<int>(tokens.size()));
+    const int capacity = vk_vision::prefill_rows(std::max(1, wanted), min_bidir, [&](int rows) {
+        return ctx.try_reserve_scratch_memory(scratch_bytes(ctx, rows, !ranges.empty()));
+    });
 
     std::vector<float> logits;
     if (options.on_prefill_progress) options.on_prefill_progress(start_pos, 0, 0);

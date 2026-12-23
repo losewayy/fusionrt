@@ -45,6 +45,7 @@ struct VkDeviceInfo {
     uint64_t min_storage_offset_align = 256;
     uint32_t max_storage_buffer_range = 128u << 20;
     uint32_t max_compute_groups_x = 65535;
+    uint32_t max_compute_groups_y = 65535;
     float timestamp_period_ns = 1.0f;
     bool has_fp16_int8 = false;
     bool has_shader_float16 = false, has_shader_int8 = false;

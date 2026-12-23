@@ -1051,10 +1051,10 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 const auto parsed = parse_body(*req);
                 const auto prepared = prepare_agent(parsed.as_object(), *protocol, true);
                 const auto& rendered = prepared.second;
-                const auto ids = rendered.images.empty() ? http::encode_prompt(tokenizer, rendered.text)
-                    : vision_prompt_tokens(*backend.vision_info, tokenizer, rendered.text, rendered.images,
-                                           rendered.image_offsets);
-                JsonObject result{{"input_tokens", static_cast<int64_t>(ids.size())}};
+                const auto count = rendered.images.empty() ? http::encode_prompt(tokenizer, rendered.text).size()
+                    : vision_prompt_token_count(*backend.vision_info, tokenizer, rendered.text, rendered.images,
+                                                rendered.image_offsets);
+                JsonObject result{{"input_tokens", static_cast<int64_t>(count)}};
                 if (*protocol == agent::Protocol::responses) result["object"] = "response.input_tokens";
                 reply(write, "200 OK", result);
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {

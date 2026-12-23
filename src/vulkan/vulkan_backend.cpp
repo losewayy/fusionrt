@@ -162,6 +162,7 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
     info.min_storage_offset_align = std::max<uint64_t>(256, p.limits.minStorageBufferOffsetAlignment);
     info.max_storage_buffer_range = p.limits.maxStorageBufferRange;
     info.max_compute_groups_x = p.limits.maxComputeWorkGroupCount[0];
+    info.max_compute_groups_y = p.limits.maxComputeWorkGroupCount[1];
     info.timestamp_period_ns = p.limits.timestampPeriod;
 
     switch (p.deviceType) {

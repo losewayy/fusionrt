@@ -104,6 +104,7 @@ inline void test_vision_workspace(CudaContext& ctx) {
     const std::map<std::string, GgufMetaValue> meta{
         {"general.architecture", std::string("clip")}, {"clip.vision.projector_type", std::string("qwen3vl_merger")},
         {"clip.vision.patch_size", uint32_t{p}}, {"clip.vision.spatial_merge_size", uint32_t{2}},
+        {"clip.vision.image_max_pixels", uint32_t{128 * 128 * p * p}},
         {"clip.vision.embedding_length", uint32_t{h}}, {"clip.vision.attention.head_count", uint32_t{1}},
         {"clip.vision.block_count", uint32_t{1}}
     };
@@ -191,6 +192,25 @@ inline void test_vision_workspace(CudaContext& ctx) {
     // Too small even for Q/K/V and residual. The temporary allocation must
     // survive through synchronization and leave the text graph's arena intact.
     check(*streamed, 3 * matrix);
+    // Cross the register-softmax fast path's row limit. Full-context tiled
+    // attention must still see every patch, including under tight scratch.
+    {
+        constexpr int side = 68, cells = side * side / 4;
+        Image larger{side * p, side * p, std::vector<uint8_t>(side * side * p * p * 3)};
+        for (auto& value : larger.rgb) value = static_cast<uint8_t>(rng());
+        if (plan.info().patch_grid(larger) != std::pair{side, side})
+            throw std::runtime_error("GGUF area metadata did not preserve a >4096 patch grid");
+        const auto full = resident.encode(ctx, larger, cells + 1);
+        auto restore = scratch.scoped_rewind();
+        scratch.alloc(capacity - 3 * matrix);
+        const auto tiled = streamed->encode(ctx, larger, cells + 1);
+        if (full.rows.shape[0] != cells || tiled.rows.shape[0] != cells ||
+            tiled.grid_width != side / 2 || tiled.grid_height != side / 2)
+            throw std::runtime_error("Large-image workspace changed the planned grid");
+        const auto actual = ctx.download(tiled.rows), expected = ctx.download(full.rows);
+        require_codec_close(DType::F32, "large image rows", {actual.data<float>(), cells * h},
+                            {expected.data<float>(), cells * h});
+    }
     std::cout << "  [PASS] Full image grid, resident and streamed QKV/FFN/DeepStack under limited CUDA scratch\n";
 }
 

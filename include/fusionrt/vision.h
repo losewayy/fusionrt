@@ -23,6 +23,9 @@ struct VisionInfo {
 };
 
 // Without an embedding callback, size the prompt from immutable metadata only.
+size_t vision_prompt_token_count(const VisionInfo& info, const BpeTokenizer& tokenizer,
+    std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets);
+
 std::vector<int32_t> vision_prompt_tokens(const VisionInfo& info, const BpeTokenizer& tokenizer,
     std::string_view text, std::span<const Image* const> images, std::span<const size_t> offsets,
     int context = 0, const std::function<size_t(size_t, int, int)>& embed = {});

@@ -25,25 +25,13 @@ using Bytes = std::span<const uint8_t>;
 [[noreturn]] void invalid(const char* message) { throw std::invalid_argument(message); }
 
 void validate_dimensions(int64_t width, int64_t height) {
-    if (width < 1 || height < 1 || width > 16384 || height > 16384 || width * height > 32LL * 1024 * 1024)
+    if (!valid_image_dimensions(width, height))
         invalid("Image dimensions exceed the supported limit");
 }
 
 Image image(int64_t width, int64_t height) {
     validate_dimensions(width, height);
     return {static_cast<int>(width), static_cast<int>(height), std::vector<uint8_t>(static_cast<size_t>(width * height) * 3)};
-}
-
-std::pair<int, int> capped_size(int width, int height) {
-    constexpr int max_side = 4096;
-    constexpr int64_t max_pixels = 8LL * 1024 * 1024;
-    const int64_t pixels = static_cast<int64_t>(width) * height;
-    double scale = 1.0;
-    if (width > max_side) scale = std::min(scale, static_cast<double>(max_side) / width);
-    if (height > max_side) scale = std::min(scale, static_cast<double>(max_side) / height);
-    if (pixels > max_pixels) scale = std::min(scale, std::sqrt(static_cast<double>(max_pixels) / pixels));
-    return {std::max(1, static_cast<int>(std::floor(width * scale))),
-            std::max(1, static_cast<int>(std::floor(height * scale)))};
 }
 
 uint32_t integer(Bytes b, size_t offset, size_t count, bool little = false) {
@@ -81,30 +69,17 @@ Image pnm(Bytes b) {
         const size_t need = static_cast<size_t>(w) * h * (gray ? 1 : 3) * sample_bytes;
         if (need > b.size() - pos) invalid("Truncated PPM/PGM raster");
     }
-    const auto [width, height] = capped_size(w, h);
-    auto out = image(width, height);
+    auto out = image(w, h);
     auto sample = [&]() {
         const int v = ascii ? number() : static_cast<int>(integer(b, pos, sample_bytes));
         if (!ascii) pos += sample_bytes;
         if (v > max_sample) invalid("PPM/PGM sample exceeds its range");
         return static_cast<uint8_t>((v * 255 + max_sample / 2) / max_sample);
     };
-    int out_y = 0;
-    for (int y = 0; y < h; ++y) {
-        const bool keep_row = out_y < height && out_y * h / height == y;
-        int out_x = 0;
-        for (int x = 0; x < w; ++x) {
-            const auto r = sample();
-            const auto g = gray ? r : sample();
-            const auto b = gray ? r : sample();
-            if (keep_row && out_x < width && out_x * w / width == x) {
-                const size_t offset = (static_cast<size_t>(out_y) * width + out_x++) * 3;
-                out.rgb[offset] = r;
-                out.rgb[offset + 1] = g;
-                out.rgb[offset + 2] = b;
-            }
-        }
-        if (keep_row) ++out_y;
+    for (size_t i = 0; i < out.rgb.size(); i += 3) {
+        out.rgb[i] = sample();
+        out.rgb[i + 1] = gray ? out.rgb[i] : sample();
+        out.rgb[i + 2] = gray ? out.rgb[i] : sample();
     }
     return out;
 }
@@ -121,14 +96,12 @@ Image bmp(Bytes b) {
     validate_dimensions(w, source_height);
     const size_t pixel = bpp / 8, stride = (w * pixel + 3) & ~size_t{3};
     if (stride * source_height > b.size() - offset) invalid("Truncated BMP raster");
-    const auto [width, height] = capped_size(w, static_cast<int>(source_height));
-    auto out = image(width, height);
-    for (int y = 0; y < height; ++y) {
-        const auto sy = y * source_height / height;
-        const auto* src = b.data() + offset + stride * (h < 0 ? sy : source_height - 1 - sy);
-        auto* dst = out.rgb.data() + static_cast<size_t>(y) * width * 3;
-        for (int x = 0; x < width; ++x, dst += 3) {
-            const auto* source_pixel = src + (x * w / width) * pixel;
+    auto out = image(w, source_height);
+    for (int y = 0; y < out.height; ++y) {
+        const auto* src = b.data() + offset + stride * (h < 0 ? y : source_height - 1 - y);
+        auto* dst = out.rgb.data() + static_cast<size_t>(y) * w * 3;
+        for (int x = 0; x < w; ++x, dst += 3) {
+            const auto* source_pixel = src + x * pixel;
             dst[0] = source_pixel[2];
             dst[1] = source_pixel[1];
             dst[2] = source_pixel[0];
@@ -347,14 +320,11 @@ std::optional<Image> png(Bytes b) {
     } else add_pass(0, 0, 1, 1);
 
     std::optional<Image> out;
-    if (!interlaced && depth == 8) {
-        const auto [w, h] = capped_size(width, height);
-        out = image(w, h);
-    }
+    if (!interlaced && depth == 8) out = image(width, height);
     // Validate even unsupported rasters before WIC sees them, without retaining a full decoded raster.
     std::vector<uint8_t> row(static_cast<size_t>(width) * filter_bpp), previous(row.size());
     size_t pass_index = 0, column = 0, y = 0;
-    int filter = 0, output_y = 0;
+    int filter = 0;
     inflate(compressed, expected, [&](uint8_t byte) {
         const auto& pass = passes[pass_index];
         if (column++ == 0) {
@@ -380,10 +350,10 @@ std::optional<Image> png(Bytes b) {
                 if (index >= palette.size() / 3) invalid("PNG palette index out of range");
             }
         }
-        if (out && output_y < out->height && static_cast<size_t>(output_y) * height / out->height == y) {
-            auto* dst = out->rgb.data() + static_cast<size_t>(output_y++) * out->width * 3;
+        if (out) {
+            auto* dst = out->rgb.data() + y * out->width * 3;
             for (int pixel = 0; pixel < out->width; ++pixel, dst += 3) {
-                const auto* src = row.data() + static_cast<size_t>(pixel) * width / out->width * channels;
+                const auto* src = row.data() + static_cast<size_t>(pixel) * channels;
                 if (color == 3) src = palette.data() + *src * 3;
                 if (color == 0 || color == 4) std::fill_n(dst, 3, *src);
                 else std::copy_n(src, 3, dst);
@@ -457,17 +427,6 @@ std::optional<Image> decode_wic(Bytes bytes) {
     validate_dimensions(w, h);
 
     IWICBitmapSource* source = frame.p;
-    ComPtr<IWICBitmapScaler> scaler;
-    const auto [scaled_width, scaled_height] = capped_size(static_cast<int>(w), static_cast<int>(h));
-    const auto scaled_w = static_cast<UINT>(scaled_width), scaled_h = static_cast<UINT>(scaled_height);
-    if (w != scaled_w || h != scaled_h) {
-        if (FAILED(factory->CreateBitmapScaler(scaler.put())) ||
-            FAILED(scaler->Initialize(source, scaled_w, scaled_h, WICBitmapInterpolationModeFant)))
-            invalid("Could not scale image with WIC");
-        source = scaler.p;
-        w = scaled_w;
-        h = scaled_h;
-    }
     ComPtr<IWICBitmapFlipRotator> oriented;
     if (const auto transform = image_orientation(frame.p); transform != WICBitmapTransformRotate0) {
         if (FAILED(factory->CreateBitmapFlipRotator(oriented.put())) ||

@@ -1,13 +1,13 @@
 #include "fusionrt/vision.h"
 #include "fusionrt/vulkan_kernels.h"
 #include "model_loader.h"
+#include "vulkan_vision_rows.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <numeric>
 #include <utility>
 
 namespace fusionrt {
@@ -93,8 +93,21 @@ using vk_ops::PushVision;
 uint32_t groups(int64_t elements, int lanes = 64) { return static_cast<uint32_t>((elements + lanes - 1) / lanes); }
 bool clipped(const std::array<float, 2>& range) { return range[0] != -INFINITY || range[1] != INFINITY; }
 
+// x and up are live across the whole tile. Gate and packed SwiGLU live
+// only until activation; a clamp needs a copy of its own input.
+uint64_t ffn_row_floats(const VisionBlock& l, bool gelu, uint64_t hidden) {
+    const auto width = static_cast<uint64_t>(l.up.weight.shape[0]);
+    auto extra = std::max(clipped(l.up.input_range) ? hidden : 0, clipped(l.down.input_range) ? width : 0);
+    if (l.gate.weight.vk_buffer) {
+        const auto activation = gelu ? 0 : 2 * width;
+        extra = std::max(extra, width + std::max(clipped(l.gate.input_range) ? hidden : 0, activation));
+    }
+    return hidden + width + extra;
+}
+
 struct Batch {
     VkContext& ctx;
+    vk_vision::RowLimits limits;
     std::vector<VkBatchDispatch> ops;
     std::vector<std::vector<uint8_t>> pushes;
     template<class Push>
@@ -119,34 +132,26 @@ struct Batch {
         ops.clear();
         pushes.clear();
     }
-    int row_batch(int rows, int64_t width, int max_rows) const {
-        if (rows <= max_rows) return rows;
-        const auto align = static_cast<int>(ctx.info().min_storage_offset_align);
-        const auto step = align / std::gcd<int64_t>(align, width * sizeof(float));
-        const auto block = static_cast<int>(max_rows / step * step);
-        if (block == 0) throw std::invalid_argument("Vision tensor exceeds Vulkan dispatch limits");
-        return block;
-    }
     template<class Fn>
-    void row_dispatch(int rows, int cols, bool norm, const Tensor& x, const Tensor& y, Fn dispatch) {
-        const int block = row_batch(rows, cols, norm ? 65535 : 65535 * 64 / cols);
+    void row_dispatch(int rows, int cols, int lanes, const Tensor& x, const Tensor& y, Fn dispatch) {
+        const int block = limits.dispatch(rows, cols, lanes);
         for (int first = 0; first < rows; first += block) {
             const int n = std::min(block, rows - first);
-            dispatch(first, n, norm ? n : groups(int64_t(n) * cols), x.slice_dim0(first, n), y.slice_dim0(first, n));
+            dispatch(first, n, lanes ? groups(int64_t(n) * cols, lanes) : n, x.slice_dim0(first, n), y.slice_dim0(first, n));
         }
     }
     void vision(PushVision pc, const Tensor& x, const Tensor& y, const Tensor& w = {}, const Tensor& b = {}) {
-        row_dispatch(pc.M, pc.C, pc.mode == 0, x, y, [&](int first, int n, uint32_t gx, const auto& in, const auto& out) {
+        row_dispatch(pc.M, pc.C, pc.mode == 0 ? 0 : 64, x, y, [&](int first, int n, uint32_t gx, const auto& in, const auto& out) {
             pc.M = n;
             const auto aux = b.vk_buffer ? (pc.mode == 3 ? b.slice_dim0(first, n) : b) : in;
             add("epilogue/vision_ops.spv", gx, 1, {in, w.vk_buffer ? w : in, aux, out}, pc);
         });
     }
     void gemma(vk_ops::PushGemma pc, const Tensor& x, const Tensor& y, const Tensor& b = {}) {
-        row_dispatch(pc.M, pc.N, pc.mode == 1, x, y, [&](int first, int n, uint32_t gx, const auto& in, const auto& out) {
+        // gemma4_ops handles four scalars per invocation except for RMSNorm.
+        row_dispatch(pc.M, pc.N, pc.mode == 1 ? 0 : 64 * 4, x, y, [&](int first, int n, uint32_t gx, const auto& in, const auto& out) {
             pc.M = n;
             const auto aux = b.vk_buffer ? (pc.mode == 1 ? b : b.slice_dim0(first, n)) : in;
-            if (pc.mode != 1) gx = (gx + 3) / 4;
             add("epilogue/gemma4_ops.spv", gx, 1, {in, aux, in, out, in, in, in, in}, pc);
         });
     }
@@ -318,34 +323,51 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     const int P = g.patch_size, H = g.hidden_size, merge = g.spatial_merge, hd = H / g.heads;
     const auto [gx, gy] = g.patch_grid(image);
     const auto patch_count = static_cast<int64_t>(gx) * gy;
-    if (patch_count > 65535 || patch_count / (merge * merge) >= max_tokens)
-        throw std::invalid_argument("Image patches exceed the vision or text context");
+    if (patch_count / (merge * merge) >= max_tokens)
+        throw std::invalid_argument("Image tokens leave no room in the text context");
+    if (patch_count > ctx.info().max_compute_groups_y)
+        throw std::invalid_argument("Vulkan vision needs " + std::to_string(patch_count) +
+            " workgroups on Y; device limit is " + std::to_string(ctx.info().max_compute_groups_y));
     const int rows = static_cast<int>(patch_count), count = rows / (merge * merge);
     const int pixel_width = 3 * P * P, merged_width = H * (w.gemma4 ? 1 : merge * merge);
     const auto size = [](int m, int n) { return VkDeviceSize(m) * n; };
+    auto check_binding = [&](int n, int width) {
+        const auto bytes = size(n, width) * sizeof(float);
+        if (bytes > ctx.info().max_storage_buffer_range)
+            throw std::invalid_argument("Vulkan vision buffer needs " + std::to_string(bytes) +
+                " bytes; device storage buffer range is " + std::to_string(ctx.info().max_storage_buffer_range));
+    };
+    check_binding(rows, std::max(pixel_width, H));
     const auto patch_size = size(rows, pixel_width) + bool(w.temporal.weight.vk_buffer) * size(rows, H);
     VkDeviceSize workspace = std::max(patch_size + std::max(size(rows, pixel_width), size(rows, H)), size(rows, H));
-    const int ff_batch = std::min(rows, 1024);
+    const vk_vision::RowLimits limits{ctx.info().min_storage_offset_align, ctx.info().max_compute_groups_x,
+                                      ctx.info().max_storage_buffer_range};
+    // FFN is local to each row. Reuse the largest mandatory full-image
+    // workspace and only require enough extra room for one aligned slice.
+    const auto min_rows = std::min<uint64_t>(rows, limits.step(H));
     for (const auto& layer : w.layers) {
         const auto packed = layer.qkv.weight.vk_buffer
             ? (3 + clipped(layer.qkv.input_range)) * size(rows, H) : 0;
+        if (packed) check_binding(rows, 3 * H);
         const auto window = w.window_pattern ? 4 * size(std::min(gx, w.window), std::min(gy, w.window)) * H : 0;
         const auto attention = 5 * size(rows, H) + std::max({packed, window, w.gemma4 ? size(rows, H) : 0});
-        const int I = static_cast<int>(layer.up.weight.shape[0]);
-        const int buffers = layer.gate.weight.vk_buffer && !w.gelu ? 4 : 3;
-        const auto mlp = size(ff_batch, H + buffers * std::max(H, I));
-        workspace = std::max({workspace, attention, mlp});
+        workspace = std::max({workspace, attention, min_rows * ffn_row_floats(layer, w.gelu, H)});
     }
     const int projected_width = static_cast<int>(w.projector.weight.shape[0]);
+    check_binding(count, std::max(projected_width, g.output_size));
     const auto projection_size = size(count, merged_width + projected_width + g.output_size +
                                               std::max(merged_width, projected_width));
-    const auto align = std::max<VkDeviceSize>(256, ctx.info().min_storage_offset_align);
-    if (!ctx.try_reserve_scratch_memory((size(rows, H) + std::max(workspace, projection_size)) * sizeof(float) + 16 * align))
-        throw std::runtime_error("Vulkan vision scratch exceeds the device budget");
+    workspace = std::max(workspace, projection_size);
+    // Peak slice count: hidden + (x,q,k,v,a) + window (q,k,v,out).
+    constexpr auto max_slices = 1 + 5 + 4;
+    const auto required = (size(rows, H) + workspace) * sizeof(float) + max_slices * limits.alignment;
+    if (!ctx.try_reserve_scratch_memory(required))
+        throw std::runtime_error("Vulkan vision scratch needs " + std::to_string(required) +
+            " bytes for " + std::to_string(rows) + " patches, exceeding the available device budget");
     Scratch release{ctx};
     auto& scratch = ctx.scratch_arena();
     auto alloc = [&](int m, int n) { return scratch.alloc_tensor({m, n}, DType::F32); };
-    Batch batch{ctx, {}, {}};
+    Batch batch{ctx, limits, {}, {}};
     auto bias = [&](const Tensor& x, const Tensor& b, const Tensor& pos = {}) {
         const int flags = (b.vk_buffer ? 1 : 0) | (pos.vk_buffer ? 2 : 0);
         if (flags) batch.vision({.mode = 3, .M = int(x.shape[0]), .C = int(x.shape[1]), .flags = flags}, x, x, b, pos);
@@ -486,7 +508,8 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
             combine(x, hidden, hidden, 1, 1);
         }
         const int I = int(l.up.weight.shape[0]);
-        const int tile = batch.row_batch(rows, H, w.gelu ? ff_batch : std::min(ff_batch, 65535 * 256 / I));
+        const int tile = limits.ffn(rows, H, I, l.gate.weight.vk_buffer && !w.gelu, workspace,
+                                    ffn_row_floats(l, w.gelu, H));
         for (int first = 0; first < rows; first += tile) {
             auto mark = scratch.scoped_rewind();
             const int n = std::min(tile, rows - first);
@@ -495,6 +518,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
             norm(h, l.ffn_norm, x);
             linear(x, l.up, up);
             if (l.gate.weight.vk_buffer) {
+                auto gate_scope = scratch.scoped_rewind();
                 auto gate = alloc(n, I);
                 linear(x, l.gate, gate);
                 if (w.gelu) batch.gemma({.mode = 0, .M = n, .N = I}, gate, up, up);
@@ -517,7 +541,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
         auto merged = alloc(count, merged_width);
         const int cols = gx / merge, out_rows = gy / merge;
         const int64_t row_width = int64_t(cols) * merged_width;
-        const int stripe = batch.row_batch(out_rows, row_width, static_cast<int>(65535 * 64 / row_width));
+        const int stripe = limits.dispatch(out_rows, row_width, 64);
         for (int y = 0; y < out_rows; y += stripe) {
             const int n = std::min(stripe, out_rows - y), height = n * merge;
             const auto in = features.slice_dim0(y * merge * gx, height * gx);
