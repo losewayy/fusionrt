@@ -24,8 +24,6 @@ GlobalExpertArena::GlobalExpertArena(Config config) : config_(config) {
         throw std::invalid_argument("GlobalExpertArena recent window must be nonnegative");
     if (!(config_.swap_margin >= 1.0))
         throw std::invalid_argument("GlobalExpertArena swap_margin must be >= 1");
-    if (!(config_.prior_heat_floor_ratio >= 0.0 && config_.prior_heat_floor_ratio <= 1.0))
-        throw std::invalid_argument("GlobalExpertArena prior_heat_floor_ratio must be in [0, 1]");
     const int64_t total = static_cast<int64_t>(config_.num_layers) * config_.experts_per_layer;
     if (total > std::numeric_limits<int32_t>::max())
         throw std::invalid_argument("GlobalExpertArena global id space exceeds int32_t");
@@ -38,8 +36,18 @@ GlobalExpertArena::GlobalExpertArena(Config config) : config_(config) {
     l2_index_.assign(total_, -1);
     heat_.assign(total_, 0.0);
     placement_heat_.assign(total_, 0.0);
-    baseline_norm_.assign(total_, 0.0);
-    baseline_peak_ = 0.0;
+    slow_prob_.assign(total_, 0.0);
+    prev_ep_prob_.assign(total_, 0.0);
+    has_prev_ep_ = false;
+    prior_episodes_ = 0.0;
+    prior_episodes_explicit_ = false;
+    ep_counts_.assign(total_, 0.0);
+    fast_heat_.assign(total_, 0.0);
+    layer_ep_counts_sum_.assign(static_cast<size_t>(config_.num_layers), 0.0);
+    layer_prior_scale_.assign(static_cast<size_t>(config_.num_layers), 0.0);
+    layer_var_sqrt_sum_.assign(static_cast<size_t>(config_.num_layers), 0.0);
+    prior_layer_sum_mean_ = 0.0;
+    ep_steps_ = 0;
     recent_counts_.assign(total_, 0);
     if (config_.recent_window > 0) ring_.reserve(static_cast<size_t>(config_.recent_window));
     initialized_ = true;
@@ -71,43 +79,45 @@ void GlobalExpertArena::observe_step_decay() {
         for (auto& value : heat_) value *= config_.decay;
     }
     ++observations_;
-    double online_peak = 0.0;
-    for (auto& value : placement_heat_) {
-        value *= config_.swap_decay;
-        online_peak = std::max(online_peak, value);
-    }
-    if (baseline_peak_ > 0.0 && config_.prior_heat_floor_ratio > 0.0 &&
-        baseline_norm_.size() == static_cast<size_t>(total_)) {
-        const double floor_scale = config_.prior_heat_floor_ratio * std::max(baseline_peak_, online_peak);
-        for (int32_t gid = 0; gid < total_; ++gid) {
-            const double floor_val = floor_scale * baseline_norm_[static_cast<size_t>(gid)];
-            if (placement_heat_[static_cast<size_t>(gid)] < floor_val) {
-                placement_heat_[static_cast<size_t>(gid)] = floor_val;
-            }
-        }
-    }
+    for (auto& value : fast_heat_) value *= config_.swap_decay;
+    ++ep_steps_;
+    refresh_all_placement_heat();
 }
 
 void GlobalExpertArena::observe_layer_routes(int layer, std::span<const int32_t> experts) {
     if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
     const int base = layer * config_.experts_per_layer;
+    double added = 0.0;
     for (const int expert : experts) {
         if (expert < 0 || expert >= config_.experts_per_layer) continue;
         const int32_t gid = base + expert;
         heat_[gid] += 1.0;
-        placement_heat_[gid] += 1.0;
+        fast_heat_[gid] += 1.0;
+        ep_counts_[gid] += 1.0;
+        added += 1.0;
         push_recent(gid);
+    }
+    if (added > 0.0) {
+        layer_ep_counts_sum_[static_cast<size_t>(layer)] += added;
+        refresh_placement_heat_layer(layer);
     }
 }
 
 void GlobalExpertArena::warm_prefill_layer(int layer, std::span<const int32_t> experts) {
     if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
     const int base = layer * config_.experts_per_layer;
+    double added = 0.0;
     for (const int expert : experts) {
         if (expert < 0 || expert >= config_.experts_per_layer) continue;
         const int32_t gid = base + expert;
         heat_[gid] += 1.0;
-        placement_heat_[gid] += 1.0;
+        fast_heat_[gid] += 1.0;
+        ep_counts_[gid] += 1.0;
+        added += 1.0;
+    }
+    if (added > 0.0) {
+        layer_ep_counts_sum_[static_cast<size_t>(layer)] += added;
+        refresh_placement_heat_layer(layer);
     }
 }
 
@@ -115,9 +125,18 @@ void GlobalExpertArena::warm_prefill_counts(int layer, std::span<const int32_t> 
     if (!initialized_ || layer < 0 || layer >= config_.num_layers ||
         counts.size() != static_cast<size_t>(config_.experts_per_layer)) return;
     const auto base = static_cast<size_t>(layer) * config_.experts_per_layer;
+    double added = 0.0;
     for (size_t expert = 0; expert < counts.size(); ++expert) {
-        heat_[base + expert] += counts[expert];
-        placement_heat_[base + expert] += counts[expert];
+        const double c = static_cast<double>(counts[expert]);
+        if (!(c > 0.0)) continue;
+        heat_[base + expert] += c;
+        fast_heat_[base + expert] += c;
+        ep_counts_[base + expert] += c;
+        added += c;
+    }
+    if (added > 0.0) {
+        layer_ep_counts_sum_[static_cast<size_t>(layer)] += added;
+        refresh_placement_heat_layer(layer);
     }
 }
 
@@ -129,13 +148,139 @@ void GlobalExpertArena::normalize_prefill_heat(double max_heat) {
         const double scale = max_heat / peak;
         for (double& value : placement_heat_) value *= scale;
         for (double& value : heat_) value *= scale;
-    }
-    if (baseline_peak_ <= 0.0 && peak > 0.0) {
-        capture_baseline_from(placement_heat_);
+        for (double& value : fast_heat_) value *= scale;
     }
     std::fill(recent_counts_.begin(), recent_counts_.end(), 0);
     ring_.clear();
     ring_pos_ = 0;
+}
+
+bool GlobalExpertArena::has_active_episode() const {
+    if (!initialized_) return false;
+    if (ep_steps_ > 0) return true;
+    for (const double s : layer_ep_counts_sum_) {
+        if (s > 0.0) return true;
+    }
+    return false;
+}
+
+void GlobalExpertArena::finish_episode() {
+    if (!initialized_) return;
+    const int L = config_.num_layers;
+    const int E = config_.experts_per_layer;
+    if (L <= 0 || E <= 0) return;
+
+    std::vector<double> ep_sums(static_cast<size_t>(L), 0.0);
+    int active_layers = 0;
+    for (int l = 0; l < L; ++l) {
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+        double s = 0.0;
+        for (int e = 0; e < E; ++e) s += ep_counts_[base + static_cast<size_t>(e)];
+        ep_sums[static_cast<size_t>(l)] = s;
+        if (s > 0.0) ++active_layers;
+    }
+    if (ep_steps_ == 0 && active_layers == 0) return;
+    if (active_layers == 0) {
+        ep_steps_ = 0;
+        std::fill(fast_heat_.begin(), fast_heat_.end(), 0.0);
+        std::fill(layer_ep_counts_sum_.begin(), layer_ep_counts_sum_.end(), 0.0);
+        refresh_all_placement_heat();
+        return;
+    }
+
+    std::vector<double> q_r(static_cast<size_t>(total_), 0.0);
+    for (int l = 0; l < L; ++l) {
+        const double s = ep_sums[static_cast<size_t>(l)];
+        if (!(s > 0.0)) continue;
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+        const double inv = 1.0 / s;
+        for (int e = 0; e < E; ++e) {
+            q_r[base + static_cast<size_t>(e)] = ep_counts_[base + static_cast<size_t>(e)] * inv;
+        }
+    }
+
+    // Effective evidence weight of this episode, naturally saturated in (0, 1]
+    // by swap_decay so a single 1M-token prompt contributes at most 1.0 episode.
+    double w_r = 1.0;
+    if (ep_steps_ > 0 && config_.swap_decay < 1.0) {
+        w_r = 1.0 - std::pow(config_.swap_decay, static_cast<double>(ep_steps_));
+    }
+    if (!(w_r > 0.0)) w_r = 1.0;
+
+    // Triangle-inequality persistent-drift forgetting (zero magic constants):
+    //   delta_r = max(0, d_TV(q_r, pi) - d_TV(q_r, q_{r-1})).
+    if (prior_episodes_ > 0.0 && has_prev_ep_) {
+        double tv_prior_sum = 0.0;
+        double tv_prev_sum = 0.0;
+        int compared_layers = 0;
+        for (int l = 0; l < L; ++l) {
+            if (!(ep_sums[static_cast<size_t>(l)] > 0.0)) continue;
+            const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+            double l1_prior = 0.0;
+            double l1_prev = 0.0;
+            double prior_l_sum = 0.0;
+            double prev_l_sum = 0.0;
+            for (int e = 0; e < E; ++e) {
+                const size_t gid = base + static_cast<size_t>(e);
+                prior_l_sum += slow_prob_[gid];
+                prev_l_sum += prev_ep_prob_[gid];
+                l1_prior += std::abs(q_r[gid] - slow_prob_[gid]);
+                l1_prev += std::abs(q_r[gid] - prev_ep_prob_[gid]);
+            }
+            if (prior_l_sum > 0.0 && prev_l_sum > 0.0) {
+                tv_prior_sum += 0.5 * l1_prior;
+                tv_prev_sum += 0.5 * l1_prev;
+                ++compared_layers;
+            }
+        }
+        if (compared_layers > 0) {
+            const double d_prior = tv_prior_sum / static_cast<double>(compared_layers);
+            const double d_prev = tv_prev_sum / static_cast<double>(compared_layers);
+            const double delta_r = std::max(0.0, d_prior - d_prev);
+            prior_episodes_ *= (1.0 - delta_r);
+        }
+    }
+
+    const double n_old = prior_episodes_;
+    const double n_new = n_old + w_r;
+    for (int l = 0; l < L; ++l) {
+        if (!(ep_sums[static_cast<size_t>(l)] > 0.0)) continue;
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+        double prior_l_sum = 0.0;
+        for (int e = 0; e < E; ++e) prior_l_sum += slow_prob_[base + static_cast<size_t>(e)];
+        if (n_old > 0.0 && prior_l_sum > 0.0) {
+            double row_sum = 0.0;
+            for (int e = 0; e < E; ++e) {
+                const size_t gid = base + static_cast<size_t>(e);
+                slow_prob_[gid] = (n_old * slow_prob_[gid] + w_r * q_r[gid]) / n_new;
+                row_sum += slow_prob_[gid];
+            }
+            if (row_sum > 0.0) {
+                const double inv = 1.0 / row_sum;
+                for (int e = 0; e < E; ++e) slow_prob_[base + static_cast<size_t>(e)] *= inv;
+            }
+        } else {
+            for (int e = 0; e < E; ++e) {
+                slow_prob_[base + static_cast<size_t>(e)] = q_r[base + static_cast<size_t>(e)];
+            }
+        }
+        if (!(layer_prior_scale_[static_cast<size_t>(l)] > 0.0)) {
+            layer_prior_scale_[static_cast<size_t>(l)] =
+                (prior_layer_sum_mean_ > 0.0) ? prior_layer_sum_mean_ : 1.0;
+        }
+        for (int e = 0; e < E; ++e) {
+            prev_ep_prob_[base + static_cast<size_t>(e)] = q_r[base + static_cast<size_t>(e)];
+        }
+    }
+    prior_episodes_ = n_new;
+    has_prev_ep_ = true;
+    recompute_prior_layer_sum_mean();
+
+    std::fill(ep_counts_.begin(), ep_counts_.end(), 0.0);
+    std::fill(fast_heat_.begin(), fast_heat_.end(), 0.0);
+    std::fill(layer_ep_counts_sum_.begin(), layer_ep_counts_sum_.end(), 0.0);
+    ep_steps_ = 0;
+    refresh_all_placement_heat();
 }
 
 std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_layer_swaps(
@@ -337,17 +482,23 @@ void GlobalExpertArena::observe_routing(int layer, std::span<const int32_t> expe
         for (auto& value : heat_) value *= config_.decay;
     }
     ++observations_;
-    for (auto& value : placement_heat_) value *= config_.swap_decay;
+    for (auto& value : fast_heat_) value *= config_.swap_decay;
+    ++ep_steps_;
     batch_.clear();
     const int base = layer * config_.experts_per_layer;
+    double added = 0.0;
     for (const int expert : experts) {
         if (expert < 0 || expert >= config_.experts_per_layer) continue;
         const int32_t gid = base + expert;
         heat_[gid] += 1.0;
-        placement_heat_[gid] += 1.0;
+        fast_heat_[gid] += 1.0;
+        ep_counts_[gid] += 1.0;
+        added += 1.0;
         batch_.push_back(gid);
         push_recent(gid);
     }
+    if (added > 0.0) layer_ep_counts_sum_[static_cast<size_t>(layer)] += added;
+    refresh_all_placement_heat();
 }
 
 void GlobalExpertArena::push_recent(int32_t gid) {
@@ -510,6 +661,32 @@ std::vector<std::pair<int32_t, int32_t>> GlobalExpertArena::grow_l1_slots(int ne
     return added;
 }
 
+bool GlobalExpertArena::reorder_l1_range(int begin_slot, int end_slot,
+                                         std::span<const int32_t> ordered_gids) {
+    if (!initialized_ || begin_slot < 0 || begin_slot > end_slot || end_slot > config_.l1_slots)
+        return false;
+    const size_t count = static_cast<size_t>(end_slot - begin_slot);
+    if (ordered_gids.size() != count) return false;
+    if (count == 0) return true;
+    std::vector<uint8_t> seen(count, 0);
+    for (const int32_t gid : ordered_gids) {
+        if (!valid_gid(gid)) return false;
+        const int32_t cur_slot = slot_map_[gid];
+        if (cur_slot < begin_slot || cur_slot >= end_slot) return false;
+        if (slot_to_expert_[static_cast<size_t>(cur_slot)] != gid) return false;
+        const size_t idx = static_cast<size_t>(cur_slot - begin_slot);
+        if (seen[idx]) return false;
+        seen[idx] = 1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t slot = begin_slot + static_cast<int32_t>(i);
+        const int32_t gid = ordered_gids[i];
+        slot_to_expert_[static_cast<size_t>(slot)] = gid;
+        slot_map_[gid] = slot;
+    }
+    return true;
+}
+
 bool GlobalExpertArena::assign_residents(std::span<const int32_t> gids) {
     std::vector<int32_t> next(total_, -1);
     std::vector<uint8_t> seen(static_cast<size_t>(total_), 0);
@@ -536,30 +713,148 @@ void GlobalExpertArena::set_heat(int layer, std::span<const double> per_expert) 
     if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
     if (static_cast<int>(per_expert.size()) != config_.experts_per_layer) return;
     const int base = layer * config_.experts_per_layer;
+    double layer_sum = 0.0;
     for (int expert = 0; expert < config_.experts_per_layer; ++expert) {
-        const double v = std::max(0.0, per_expert[expert]);
+        const double raw = per_expert[expert];
+        const double v = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
         heat_[base + expert] = v;
         placement_heat_[base + expert] = v;
+        fast_heat_[base + expert] = 0.0;
+        ep_counts_[base + expert] = 0.0;
+        layer_sum += v;
     }
-    capture_baseline_from(placement_heat_);
-}
-
-void GlobalExpertArena::capture_baseline_from(std::span<const double> values) {
-    if (values.size() != static_cast<size_t>(total_)) return;
-    double peak = 0.0;
-    for (const double v : values) peak = std::max(peak, v);
-    baseline_peak_ = peak;
-    baseline_norm_.assign(static_cast<size_t>(total_), 0.0);
-    if (peak > 0.0) {
-        const double inv = 1.0 / peak;
-        for (int32_t gid = 0; gid < total_; ++gid) {
-            baseline_norm_[static_cast<size_t>(gid)] = std::max(0.0, values[static_cast<size_t>(gid)] * inv);
+    layer_ep_counts_sum_[static_cast<size_t>(layer)] = 0.0;
+    layer_prior_scale_[static_cast<size_t>(layer)] = layer_sum;
+    if (layer_sum > 0.0) {
+        const double inv = 1.0 / layer_sum;
+        for (int expert = 0; expert < config_.experts_per_layer; ++expert) {
+            const double p = heat_[base + expert] * inv;
+            slow_prob_[base + expert] = p;
+            prev_ep_prob_[base + expert] = p;
+        }
+        has_prev_ep_ = true;
+        if (!prior_episodes_explicit_ && prior_episodes_ <= 0.0) {
+            prior_episodes_ = (config_.decay < 1.0) ? (1.0 / (1.0 - config_.decay)) : 1.0;
+        }
+    } else {
+        for (int expert = 0; expert < config_.experts_per_layer; ++expert) {
+            slow_prob_[base + expert] = 0.0;
+            prev_ep_prob_[base + expert] = 0.0;
         }
     }
+    recompute_prior_layer_sum_mean();
 }
 
-void GlobalExpertArena::refresh_baseline_norm() {
-    capture_baseline_from(heat_);
+void GlobalExpertArena::set_prior_episodes(double episodes) {
+    if (!initialized_) return;
+    prior_episodes_ = (std::isfinite(episodes) && episodes > 0.0) ? episodes : 0.0;
+    prior_episodes_explicit_ = true;
+    refresh_all_placement_heat();
+}
+
+double GlobalExpertArena::slow_prob(int32_t gid) const {
+    return valid_gid(gid) ? slow_prob_[gid] : 0.0;
+}
+
+double GlobalExpertArena::layer_scale(int layer) const {
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers) return 1.0;
+    const double s = layer_prior_scale_[static_cast<size_t>(layer)];
+    if (s > 0.0) return s;
+    if (prior_layer_sum_mean_ > 0.0) return prior_layer_sum_mean_;
+    return 1.0;
+}
+
+void GlobalExpertArena::recompute_prior_layer_sum_mean() {
+    double sum = 0.0;
+    int count = 0;
+    for (const double s : layer_prior_scale_) {
+        if (s > 0.0) {
+            sum += s;
+            ++count;
+        }
+    }
+    prior_layer_sum_mean_ = (count > 0) ? (sum / static_cast<double>(count)) : 0.0;
+    const int L = config_.num_layers;
+    const int E = config_.experts_per_layer;
+    layer_var_sqrt_sum_.assign(static_cast<size_t>(L), 0.0);
+    for (int l = 0; l < L; ++l) {
+        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+        double vs = 0.0;
+        for (int e = 0; e < E; ++e) {
+            const double p = slow_prob_[base + static_cast<size_t>(e)];
+            if (p > 0.0 && p < 1.0) vs += std::sqrt(p * (1.0 - p));
+        }
+        layer_var_sqrt_sum_[static_cast<size_t>(l)] = vs;
+    }
+}
+
+void GlobalExpertArena::refresh_placement_heat_layer(int layer) {
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
+    const int base = layer * config_.experts_per_layer;
+    const int E = config_.experts_per_layer;
+    double fast_sum = 0.0;
+    double slow_sum = 0.0;
+    for (int e = 0; e < E; ++e) {
+        fast_sum += fast_heat_[base + e];
+        slow_sum += slow_prob_[base + e];
+    }
+    if (prior_episodes_ > 0.0 && slow_sum > 0.0) {
+        const double scale = layer_scale(layer);
+        if (fast_sum > 0.0) {
+            double w_cur = 1.0;
+            if (ep_steps_ > 0 && config_.swap_decay < 1.0) {
+                w_cur = 1.0 - std::pow(config_.swap_decay, static_cast<double>(ep_steps_));
+            }
+            if (!(w_cur > 0.0)) w_cur = 1.0;
+            // Measure excess TV divergence of active-episode routing above the exact
+            // Binomial sampling-noise bound d_null = 0.5 * sum(sqrt(p*(1-p))) / sqrt(n).
+            // Under steady workloads (d_TV <= d_null), the prior keeps full Bayesian weight
+            // to suppress swap thrashing. Under an active intra-episode shift (e.g. JSON or
+            // code), Pinsker/Sanov attenuation exp(-2 * n * d_excess^2) smoothly hands live
+            // L1 control to fast_heat_ in true rank-count units matching transfer cost, while
+            // slow_prob_ / prior_episodes_ remain untouched for episode-level protection.
+            const double inv_fast = 1.0 / fast_sum;
+            double l1_diff = 0.0;
+            for (int e = 0; e < E; ++e) {
+                l1_diff += std::abs(fast_heat_[base + e] * inv_fast - slow_prob_[base + e]);
+            }
+            const double d_tv = 0.5 * l1_diff;
+            const double d_null = 0.5 * layer_var_sqrt_sum_[static_cast<size_t>(layer)] / std::sqrt(fast_sum);
+            const double d_excess = std::max(0.0, d_tv - d_null);
+            const double prior_attn = std::exp(-2.0 * fast_sum * d_excess * d_excess);
+            const double n_prior_eff = prior_episodes_ * prior_attn;
+            const double denom = n_prior_eff + w_cur;
+            const double live_scale = (scale * n_prior_eff + fast_sum * w_cur) / denom;
+            for (int e = 0; e < E; ++e) {
+                const double f_hat = fast_heat_[base + e] * inv_fast;
+                const double p_hat = (n_prior_eff * slow_prob_[base + e] + w_cur * f_hat) / denom;
+                placement_heat_[base + e] = p_hat * live_scale;
+            }
+        } else {
+            for (int e = 0; e < E; ++e) {
+                placement_heat_[base + e] = slow_prob_[base + e] * scale;
+            }
+        }
+        return;
+    }
+    if (fast_sum > 0.0) {
+        if (ep_steps_ > 0 && config_.swap_decay == 1.0) {
+            const double inv_fast = 1.0 / fast_sum;
+            for (int e = 0; e < E; ++e) {
+                placement_heat_[base + e] = fast_heat_[base + e] * inv_fast;
+            }
+        } else {
+            for (int e = 0; e < E; ++e) {
+                placement_heat_[base + e] = fast_heat_[base + e];
+            }
+        }
+    } else {
+        for (int e = 0; e < E; ++e) placement_heat_[base + e] = 0.0;
+    }
+}
+
+void GlobalExpertArena::refresh_all_placement_heat() {
+    for (int l = 0; l < config_.num_layers; ++l) refresh_placement_heat_layer(l);
 }
 
 int32_t GlobalExpertArena::l1_slot(int32_t gid) const {
@@ -601,11 +896,33 @@ bool GlobalExpertArena::save_fprof(const std::filesystem::path& path, std::strin
     out << "l1_slots " << config_.l1_slots << '\n';
     out << "decay " << std::setprecision(10) << config_.decay << '\n';
     out << "observations " << observations_ << '\n';
+    if (prior_episodes_ > 0.0) {
+        out << "episodes " << std::setprecision(10) << prior_episodes_ << '\n';
+    }
     out << prefetch;
     out << "heat\n";
-    for (const int32_t gid : ranked_heat()) {
-        if (!(heat_[gid] > 0.0)) continue;
-        out << gid << ' ' << std::setprecision(10) << heat_[gid] << '\n';
+    std::vector<double> export_heat = heat_;
+    if (prior_episodes_ > 0.0) {
+        const int E = config_.experts_per_layer;
+        for (int l = 0; l < config_.num_layers; ++l) {
+            const int base = l * E;
+            double s = 0.0;
+            for (int e = 0; e < E; ++e) s += slow_prob_[base + e];
+            if (s > 0.0) {
+                const double scale = layer_scale(l);
+                for (int e = 0; e < E; ++e) export_heat[base + e] = slow_prob_[base + e] * scale;
+            }
+        }
+    }
+    std::vector<int32_t> order(static_cast<size_t>(total_));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int32_t lhs, int32_t rhs) {
+        if (export_heat[lhs] != export_heat[rhs]) return export_heat[lhs] > export_heat[rhs];
+        return lhs < rhs;
+    });
+    for (const int32_t gid : order) {
+        if (!(export_heat[gid] > 0.0)) continue;
+        out << gid << ' ' << std::setprecision(10) << export_heat[gid] << '\n';
     }
     out.flush();
     return static_cast<bool>(out);
@@ -620,6 +937,8 @@ bool GlobalExpertArena::load_fprof(const std::filesystem::path& path) {
     int layers = -1, experts = -1, l1_slots = -1;
     int64_t observations = 0;
     double decay = config_.decay;
+    double episodes = 0.0;
+    bool has_episodes = false;
     bool heating = false;
     std::vector<std::pair<int32_t, double>> rows;
     while (std::getline(in, line)) {
@@ -646,15 +965,56 @@ bool GlobalExpertArena::load_fprof(const std::filesystem::path& path) {
         else if (key == "l1_slots") stream >> l1_slots;
         else if (key == "decay") stream >> decay;
         else if (key == "observations") stream >> observations;
+        else if (key == "episodes") {
+            double parsed = 0.0;
+            if ((stream >> parsed) && std::isfinite(parsed) && parsed >= 0.0) {
+                episodes = parsed;
+                has_episodes = true;
+            }
+        }
     }
     if (!in.eof() && in.bad()) return false;
     if (layers != config_.num_layers || experts != config_.experts_per_layer) return false;
     if (l1_slots < 0) return false;
     (void)decay;
     std::fill(heat_.begin(), heat_.end(), 0.0);
+    std::fill(slow_prob_.begin(), slow_prob_.end(), 0.0);
+    std::fill(prev_ep_prob_.begin(), prev_ep_prob_.end(), 0.0);
+    std::fill(ep_counts_.begin(), ep_counts_.end(), 0.0);
+    std::fill(fast_heat_.begin(), fast_heat_.end(), 0.0);
+    std::fill(layer_ep_counts_sum_.begin(), layer_ep_counts_sum_.end(), 0.0);
+    std::fill(layer_prior_scale_.begin(), layer_prior_scale_.end(), 0.0);
+    ep_steps_ = 0;
     for (const auto& [gid, value] : rows) heat_[gid] = value;
+    bool any_positive = false;
+    for (int l = 0; l < config_.num_layers; ++l) {
+        const int base = l * config_.experts_per_layer;
+        double layer_sum = 0.0;
+        for (int e = 0; e < config_.experts_per_layer; ++e) layer_sum += heat_[base + e];
+        layer_prior_scale_[static_cast<size_t>(l)] = layer_sum;
+        if (layer_sum > 0.0) {
+            any_positive = true;
+            const double inv = 1.0 / layer_sum;
+            for (int e = 0; e < config_.experts_per_layer; ++e) {
+                const double p = heat_[base + e] * inv;
+                slow_prob_[base + e] = p;
+                prev_ep_prob_[base + e] = p;
+            }
+        }
+    }
+    has_prev_ep_ = any_positive;
+    recompute_prior_layer_sum_mean();
+    if (has_episodes) {
+        prior_episodes_ = episodes;
+        prior_episodes_explicit_ = true;
+    } else if (any_positive) {
+        prior_episodes_ = (config_.decay < 1.0) ? (1.0 / (1.0 - config_.decay)) : 1.0;
+        prior_episodes_explicit_ = false;
+    } else {
+        prior_episodes_ = 0.0;
+        prior_episodes_explicit_ = false;
+    }
     placement_heat_ = heat_;
-    capture_baseline_from(placement_heat_);
     observations_ = observations;
     return seed_from_heat();
 }

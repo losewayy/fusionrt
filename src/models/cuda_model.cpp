@@ -524,7 +524,6 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observ
         int total_layers = 0;
         int experts = 0;
         int total_slots = 0;
-        bool has_lifetime = false;
         size_t max_observations = 0;
         for (const auto& p : pools) {
             if (!p || !p->arena.initialized()) continue;
@@ -534,10 +533,6 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observ
             total_slots += p->arena.l1_slots();
             if (p->lifetime_observations > 0)
                 max_observations = std::max(max_observations, static_cast<size_t>(p->lifetime_observations));
-            if (p->lifetime_observations > 0 &&
-                p->lifetime_counts.size() == static_cast<size_t>(p->arena.num_layers()) * static_cast<size_t>(p->E)) {
-                has_lifetime = true;
-            }
         }
         if (min_observations > 0 && max_observations < min_observations) return false;
         if (total_layers > 0 && experts > 0 && total_slots > 0 && total_slots < total_layers * experts) {
@@ -546,21 +541,38 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observ
             cfg.experts_per_layer = experts;
             cfg.l1_slots = total_slots;
             GlobalExpertArena merged(cfg);
+            double merged_episodes_sum = 0.0;
+            int merged_episode_layers = 0;
             for (const auto& p : pools) {
                 if (!p || !p->arena.initialized()) continue;
-                const bool use_life = has_lifetime && p->lifetime_observations > 0 &&
-                    p->lifetime_counts.size() == p->layers.size() * static_cast<size_t>(experts);
+                GlobalExpertArena snap = p->arena;
+                if (snap.has_active_episode()) snap.finish_episode();
+                const bool use_slow = snap.prior_episodes() > 0.0;
+                int pool_ep_layers = 0;
                 for (size_t pl = 0; pl < p->layers.size(); ++pl) {
                     const auto& lr = p->layers[pl];
                     if (lr.model_moe_index < 0 || lr.model_moe_index >= total_layers) continue;
                     std::vector<double> layer_heat(static_cast<size_t>(experts), 0.0);
+                    double layer_sum = 0.0;
+                    const double scale = use_slow ? snap.layer_scale(static_cast<int>(pl)) : 1.0;
                     for (int e = 0; e < experts; ++e) {
-                        layer_heat[static_cast<size_t>(e)] = use_life
-                            ? p->lifetime_counts[pl * static_cast<size_t>(experts) + static_cast<size_t>(e)]
-                            : p->arena.heat(GlobalExpertArena::global_id(static_cast<int>(pl), e, experts));
+                        const int32_t gid = GlobalExpertArena::global_id(static_cast<int>(pl), e, experts);
+                        const double v = use_slow
+                            ? snap.slow_prob(gid) * scale
+                            : p->arena.heat(gid);
+                        layer_heat[static_cast<size_t>(e)] = v;
+                        layer_sum += v;
                     }
                     merged.set_heat(lr.model_moe_index, layer_heat);
+                    if (use_slow && layer_sum > 0.0) ++pool_ep_layers;
                 }
+                if (use_slow && pool_ep_layers > 0) {
+                    merged_episodes_sum += snap.prior_episodes() * static_cast<double>(pool_ep_layers);
+                    merged_episode_layers += pool_ep_layers;
+                }
+            }
+            if (merged_episode_layers > 0) {
+                merged.set_prior_episodes(merged_episodes_sum / static_cast<double>(merged_episode_layers));
             }
             return write_atomic(merged, prefetch);
         }

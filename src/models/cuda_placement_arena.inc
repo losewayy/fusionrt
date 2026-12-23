@@ -144,6 +144,9 @@ std::shared_ptr<GlobalExpertArena> build_placement_arena(
                 }
                 arena.set_heat(static_cast<int>(a), raw_heat);
             }
+            if (fprof_prior_arena->prior_episodes() > 0.0) {
+                arena.set_prior_episodes(fprof_prior_arena->prior_episodes());
+            }
         } else if (heat.size() == costs.size()) {
             std::vector<double> frequencies(static_cast<size_t>(experts_per_layer));
             for (size_t a = 0; a < moe_layer_ids.size(); ++a) {

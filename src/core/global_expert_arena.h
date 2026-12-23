@@ -47,10 +47,6 @@ public:
         // displaces it. Together with the recent gate this keeps the resident
         // set at the true hot working set instead of a recency cache.
         double swap_margin = 2.0;
-        // Minimum fraction of normalized prior/baseline heat (from .fprof or
-        // set_heat) retained relative to current peak placement heat so a single
-        // long homogeneous prompt cannot wipe out the baseline working set.
-        double prior_heat_floor_ratio = 0.25;
     };
 
     struct SwapOp {
@@ -96,6 +92,11 @@ public:
     void warm_prefill_layer(int layer, std::span<const int32_t> experts);
     void warm_prefill_counts(int layer, std::span<const int32_t> counts);
     void normalize_prefill_heat(double max_heat = 4.0);
+    // Close the current request episode: merge episode-normalized routing counts
+    // into slow_prob_ via Dirichlet-Multinomial conjugacy and triangle-inequality
+    // persistent-drift forgetting, then clear transient episode state.
+    void finish_episode();
+    bool has_active_episode() const;
     std::vector<SwapOp> plan_layer_swaps(int layer, int max_swaps, std::span<const int32_t> recent_experts,
                                          bool force = false, int active_l1_limit = -1);
     // Only evict slots in [first_slot, active_l1_limit); a negative limit
@@ -129,9 +130,17 @@ public:
     // returns the (slot, gid) pairs for the caller to upload into VRAM.
     bool shrink_l1_slots(int new_l1_slots);
     std::vector<std::pair<int32_t, int32_t>> grow_l1_slots(int new_l1_slots);
+    // Reorder the currently resident experts within [begin_slot, end_slot) in place.
+    // Fails without modifying state unless ordered_gids is an exact permutation of
+    // the experts currently occupying that slot range.
+    bool reorder_l1_range(int begin_slot, int end_slot, std::span<const int32_t> ordered_gids);
 
     // Initial heat (e.g. from a route trace or a saved .fprof profile).
     void set_heat(int layer, std::span<const double> per_expert);
+    double prior_episodes() const { return prior_episodes_; }
+    void set_prior_episodes(double episodes);
+    double slow_prob(int32_t gid) const;
+    double layer_scale(int layer) const;
 
     int32_t l1_slot(int32_t gid) const;
     int32_t slot_expert(int slot) const;
@@ -159,8 +168,9 @@ private:
     int recent_sightings(int32_t gid) const;
     bool assign_residents(std::span<const int32_t> gids);
     void rebuild_l2_indices();
-    void capture_baseline_from(std::span<const double> values);
-    void refresh_baseline_norm();
+    void recompute_prior_layer_sum_mean();
+    void refresh_placement_heat_layer(int layer);
+    void refresh_all_placement_heat();
 
     Config config_{};
     bool initialized_ = false;
@@ -169,9 +179,19 @@ private:
     std::vector<int32_t> slot_to_expert_;  // L1 slot -> gid
     std::vector<int32_t> l2_index_;       // gid -> dense host index or -1
     std::vector<double> heat_;            // gid -> decayed routing heat
-    std::vector<double> placement_heat_;  // gid -> slow estimate for swap planning
-    std::vector<double> baseline_norm_;   // gid -> normalized [0, 1] prior baseline heat
-    double baseline_peak_ = 0.0;          // original peak of baseline heat (0 if unset)
+    std::vector<double> placement_heat_;  // gid -> derived posterior cache for swap planning
+    std::vector<double> slow_prob_;       // gid -> per-layer long-term simplex prior pi_{l,e}
+    std::vector<double> prev_ep_prob_;    // gid -> previous episode simplex distribution q^{(r-1)}
+    bool has_prev_ep_ = false;
+    double prior_episodes_ = 0.0;         // effective independent episode count N_ep >= 0
+    bool prior_episodes_explicit_ = false;
+    std::vector<double> ep_counts_;       // gid -> raw route counts in current episode
+    std::vector<double> fast_heat_;       // gid -> step-level fast EWMA (decayed by swap_decay)
+    std::vector<double> layer_ep_counts_sum_;  // layer -> total route counts in current episode
+    std::vector<double> layer_prior_scale_;    // layer -> dimension-alignment scale from prior
+    std::vector<double> layer_var_sqrt_sum_;   // layer -> sum_e sqrt(pi_{l,e} * (1 - pi_{l,e}))
+    double prior_layer_sum_mean_ = 0.0;
+    int64_t ep_steps_ = 0;                // step-decay ticks in current episode
     std::vector<int32_t> batch_;          // gids observed in the current tick
     std::vector<int32_t> ring_;           // recent observation ring
     std::vector<int32_t> recent_counts_;  // gid -> sightings inside `ring_`

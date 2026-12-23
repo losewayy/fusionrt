@@ -14,6 +14,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <bit>
+#include "../src/models/cuda_dflash2.h"
 #include "test_qwen4_checkpoints.h"
 
 namespace fusionrt {
@@ -318,27 +319,406 @@ void CudaReviewTestAccess::verify_checkpoint_lease_credit(FusionModel& model) {
         credit.target = saved_target;
         credit.pageable_spare = saved_spare;
     }
-    // GlobalExpertArena dual-timescale baseline protection against homogeneous prompt pollution.
+    // GlobalExpertArena dual-layer episode-normalized conjugate estimator (zero magic constants).
+    // Covers 5 scenarios: homogeneous shock & length invariance, steady workload,
+    // permanent P->Q shift (uniform low-peak Q), periodic A<->B alternation, and
+    // cold start + .fprof episodes round-trip / legacy backward compatibility.
     {
+        // Scenario 1: Homogeneous 1M-scale shock (130,000 tile=8 steps) and length invariance (1K vs 1M).
+        auto run_shock = [](int steps) {
+            GlobalExpertArena::Config cfg{};
+            cfg.num_layers = 1;
+            cfg.experts_per_layer = 4;
+            cfg.l1_slots = 2;
+            cfg.decay = 0.85;
+            cfg.swap_decay = 0.99;
+            GlobalExpertArena arena(cfg);
+            const std::array<double, 4> prior{10.0, 8.0, 0.0, 0.0};
+            arena.set_heat(0, prior);
+            const std::array<int32_t, 8> mono_tile{2, 2, 2, 2, 2, 2, 2, 2};
+            for (int step = 0; step < steps; ++step) {
+                arena.observe_step_decay();
+                arena.observe_layer_routes(0, mono_tile);
+            }
+            arena.finish_episode();
+            return arena;
+        };
+        const GlobalExpertArena shock_1k = run_shock(1000);
+        const GlobalExpertArena shock_1m = run_shock(130000);
+        if (!(shock_1m.placement_heat(0) > 2.0 * shock_1m.placement_heat(2) &&
+              shock_1m.placement_heat(1) > 2.0 * shock_1m.placement_heat(2) &&
+              shock_1m.placement_heat(2) > shock_1m.placement_heat(3))) {
+            throw std::runtime_error("Scenario 1 failed: core prior experts must survive 130k tile=8 homogeneous shock");
+        }
+        if (std::abs(shock_1k.prior_episodes() - shock_1m.prior_episodes()) > 1e-3) {
+            throw std::runtime_error("Scenario 1 failed: prior_episodes not length-invariant between 1K and 1M steps");
+        }
+        for (int32_t gid = 0; gid < 4; ++gid) {
+            if (std::abs(shock_1k.slow_prob(gid) - shock_1m.slow_prob(gid)) > 1e-3 ||
+                std::abs(shock_1k.placement_heat(gid) - shock_1m.placement_heat(gid)) > 1e-2) {
+                throw std::runtime_error("Scenario 1 failed: posterior shifted differently for 1K vs 1M homogeneous input");
+            }
+        }
+    }
+    {
+        // Scenario 2: Steady workload (multi-episode variable-length sampling).
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 8;
+        cfg.l1_slots = 4;
+        cfg.decay = 0.85;
+        cfg.swap_decay = 0.96;
+        cfg.recent_window = 64;
+        cfg.recent_min = 2;
+        cfg.swap_margin = 1.25;
+        GlobalExpertArena arena(cfg);
+        const std::array<double, 8> p_true{0.35, 0.25, 0.20, 0.12, 0.05, 0.02, 0.01, 0.0};
+        std::mt19937 rng(42);
+        std::discrete_distribution<int32_t> dist(p_true.begin(), p_true.end());
+        std::array<double, 8> ewma{};
+        double arena_l1_sum = 0.0;
+        double ewma_l1_sum = 0.0;
+        int measured_eps = 0;
+        uint64_t late_swaps = 0;
+        for (int ep = 0; ep < 24; ++ep) {
+            const int ep_len = (ep % 2 == 0) ? 40 : 400;
+            for (int step = 0; step < ep_len; ++step) {
+                const std::array<int32_t, 1> r{dist(rng)};
+                arena.observe_step_decay();
+                arena.observe_layer_routes(0, r);
+                for (double& v : ewma) v *= cfg.swap_decay;
+                ewma[static_cast<size_t>(r[0])] += 1.0;
+                if (ep >= 12) {
+                    for (const auto& op : arena.plan_swaps(2)) {
+                        if (arena.commit_swap(op)) ++late_swaps;
+                    }
+                }
+            }
+            arena.finish_episode();
+            if (ep == 11) {
+                std::vector<int32_t> order(8);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                    return arena.placement_heat(a) > arena.placement_heat(b);
+                });
+                if (!arena.set_resident(std::span<const int32_t>(order.data(), 4))) {
+                    throw std::runtime_error("Scenario 2 setup failed: set_resident top-4 placement_heat");
+                }
+            }
+            if (ep >= 12) {
+                const double ewma_sum = std::accumulate(ewma.begin(), ewma.end(), 0.0);
+                double l1_a = 0.0, l1_e = 0.0;
+                for (int e = 0; e < 8; ++e) {
+                    l1_a += std::abs(arena.slow_prob(e) - p_true[static_cast<size_t>(e)]);
+                    l1_e += std::abs((ewma_sum > 0.0 ? ewma[static_cast<size_t>(e)] / ewma_sum : 0.0) -
+                                     p_true[static_cast<size_t>(e)]);
+                }
+                arena_l1_sum += l1_a;
+                ewma_l1_sum += l1_e;
+                ++measured_eps;
+            }
+        }
+        if (!(arena_l1_sum / measured_eps < ewma_l1_sum / measured_eps)) {
+            throw std::runtime_error("Scenario 2 failed: conjugate estimator L1 error must beat pure fast EWMA");
+        }
+        if (late_swaps != 0) {
+            throw std::runtime_error("Scenario 2 failed: L1 resident set thrashed under steady workload");
+        }
+    }
+    {
+        // Scenario 3: Permanent shift P -> Q where Q is uniform/low-peak (deadlocked under old 0.25 floor).
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 8;
+        cfg.l1_slots = 6;
+        cfg.decay = 0.85;
+        cfg.swap_decay = 0.99;
+        cfg.recent_window = 64;
+        cfg.recent_min = 1;
+        cfg.swap_margin = 1.25;
+        GlobalExpertArena arena(cfg);
+        const std::array<double, 8> prior_p{50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        arena.set_heat(0, prior_p);
+        const std::array<int32_t, 6> init_res{0, 1, 2, 3, 4, 5};
+        if (!arena.set_resident(init_res)) {
+            throw std::runtime_error("Scenario 3 setup failed: set_resident");
+        }
+        const std::array<int32_t, 6> q_routes{2, 3, 4, 5, 6, 7};
+        for (int ep = 0; ep < 16; ++ep) {
+            for (int step = 0; step < 200; ++step) {
+                arena.observe_step_decay();
+                arena.observe_layer_routes(0, q_routes);
+                for (const auto& op : arena.plan_swaps(2)) (void)arena.commit_swap(op);
+            }
+            arena.finish_episode();
+            for (const auto& op : arena.plan_swaps(2)) (void)arena.commit_swap(op);
+        }
+        int dead_p_residents = 0;
+        if (arena.l1_slot(0) >= 0) ++dead_p_residents;
+        if (arena.l1_slot(1) >= 0) ++dead_p_residents;
+        if (dead_p_residents != 0) {
+            throw std::runtime_error("Scenario 3 failed: old P experts remained deadlocked in L1 after P->Q shift");
+        }
+        if (!(arena.slow_prob(0) < 0.02 && arena.slow_prob(1) < 0.02)) {
+            throw std::runtime_error("Scenario 3 failed: old P expert weights did not decay near zero");
+        }
+        for (int32_t gid = 2; gid < 8; ++gid) {
+            if (!(arena.slow_prob(gid) > 0.15 && arena.l1_slot(gid) >= 0)) {
+                throw std::runtime_error("Scenario 3 failed: uniform Q experts did not take over L1");
+            }
+        }
+    }
+    {
+        // Scenario 4: Periodic alternating workload A <-> B.
         GlobalExpertArena::Config cfg{};
         cfg.num_layers = 1;
         cfg.experts_per_layer = 4;
         cfg.l1_slots = 2;
+        cfg.decay = 0.85;
         cfg.swap_decay = 0.99;
-        cfg.prior_heat_floor_ratio = 0.25;
+        cfg.recent_min = 1;
         GlobalExpertArena arena(cfg);
-        const std::array<double, 4> prior{10.0, 8.0, 0.0, 0.0};
-        arena.set_heat(0, prior);
-        const std::array<int32_t, 1> mono{2};
-        for (int step = 0; step < 500; ++step) {
-            arena.observe_step_decay();
-            arena.observe_layer_routes(0, mono);
+        const std::array<int32_t, 2> phase_a{0, 1};
+        const std::array<int32_t, 2> phase_b{0, 2};
+        for (int ep = 0; ep < 16; ++ep) {
+            const auto& routes = (ep % 2 == 0) ? phase_a : phase_b;
+            for (int step = 0; step < 200; ++step) {
+                arena.observe_step_decay();
+                arena.observe_layer_routes(0, routes);
+            }
+            arena.finish_episode();
         }
-        // Without baseline floor, 10.0 * 0.99^500 ~= 0.066 (< 0.1). With 0.25 floor
-        // relative to max(baseline_peak, online_peak), baseline experts stay protected.
-        if (arena.placement_heat(0) <= arena.placement_heat(3) * 10.0 ||
-            arena.placement_heat(0) < 0.25 * arena.placement_heat(2) * 0.95) {
-            throw std::runtime_error("GlobalExpertArena baseline heat floor failed under homogeneous prompt");
+        if (!(arena.slow_prob(0) > 0.48 &&
+              arena.slow_prob(1) > 0.20 &&
+              arena.slow_prob(2) > 0.20 &&
+              std::abs(arena.slow_prob(1) - arena.slow_prob(2)) < 0.05 &&
+              arena.slow_prob(3) == 0.0)) {
+            throw std::runtime_error("Scenario 4 failed: A<->B alternation must rank shared #1 and balance A/B");
+        }
+        // Within an active B phase, fast EWMA grants short-term preference to B over A.
+        for (int step = 0; step < 200; ++step) {
+            arena.observe_step_decay();
+            arena.observe_layer_routes(0, phase_b);
+        }
+        if (!(arena.placement_heat(0) > arena.placement_heat(2) &&
+              arena.placement_heat(2) > arena.placement_heat(1))) {
+            throw std::runtime_error("Scenario 4 failed: active phase fast EWMA must prefer current phase B");
+        }
+    }
+    {
+        // Scenario 5: Cold start without .fprof + .fprof episodes round-trip and legacy compatibility.
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 4;
+        cfg.l1_slots = 2;
+        cfg.decay = 0.85;
+        cfg.swap_decay = 0.99;
+        GlobalExpertArena arena(cfg);
+        if (arena.prior_episodes() != 0.0) {
+            throw std::runtime_error("Scenario 5 setup failed: fresh arena must start with 0 prior episodes");
+        }
+        const std::array<int32_t, 8> bad_mono{3, 3, 3, 3, 3, 3, 3, 3};
+        for (int step = 0; step < 1000; ++step) {
+            arena.observe_step_decay();
+            arena.observe_layer_routes(0, bad_mono);
+        }
+        arena.finish_episode();
+        if (!(arena.prior_episodes() > 0.0 && arena.prior_episodes() <= 1.0)) {
+            throw std::runtime_error("Scenario 5 failed: first cold-start shock must contribute at most 1.0 episode");
+        }
+        const std::array<int32_t, 2> normal_routes{0, 1};
+        for (int ep = 0; ep < 8; ++ep) {
+            for (int step = 0; step < 200; ++step) {
+                arena.observe_step_decay();
+                arena.observe_layer_routes(0, normal_routes);
+            }
+            arena.finish_episode();
+        }
+        if (!(arena.slow_prob(3) < 0.05 && arena.slow_prob(0) > 0.45 && arena.slow_prob(1) > 0.45)) {
+            throw std::runtime_error("Scenario 5 failed: cold-start anomalous first prompt was not washed out");
+        }
+
+        // .fprof episodes round-trip and legacy file backward compatibility.
+        struct TempFprof {
+            std::filesystem::path path;
+            ~TempFprof() {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        } modern{"test-arena-episodes.fprof"}, legacy{"test-arena-legacy.fprof"};
+        if (!arena.save_fprof(modern.path)) {
+            throw std::runtime_error("Scenario 5 failed: save_fprof with episodes");
+        }
+        {
+            std::ifstream check_in(modern.path, std::ios::binary);
+            std::string content((std::istreambuf_iterator<char>(check_in)), std::istreambuf_iterator<char>());
+            if (content.find("episodes ") == std::string::npos) {
+                throw std::runtime_error("Scenario 5 failed: saved .fprof missing episodes header");
+            }
+        }
+        GlobalExpertArena loaded(cfg);
+        if (!loaded.load_fprof(modern.path)) {
+            throw std::runtime_error("Scenario 5 failed: load_fprof with episodes");
+        }
+        if (std::abs(loaded.prior_episodes() - arena.prior_episodes()) > 1e-9) {
+            throw std::runtime_error("Scenario 5 failed: episodes round-trip mismatch");
+        }
+        for (int32_t gid = 0; gid < 4; ++gid) {
+            if (std::abs(loaded.slow_prob(gid) - arena.slow_prob(gid)) > 1e-9) {
+                throw std::runtime_error("Scenario 5 failed: slow_prob round-trip mismatch");
+            }
+        }
+        {
+            std::ofstream out(legacy.path, std::ios::binary);
+            out << "FUSIONRT-FPROF 1\n"
+                << "layers 1\n"
+                << "experts 4\n"
+                << "l1_slots 2\n"
+                << "decay 0.85\n"
+                << "observations 10\n"
+                << "heat\n"
+                << "0 10\n"
+                << "1 8\n";
+        }
+        GlobalExpertArena legacy_loaded(cfg);
+        if (!legacy_loaded.load_fprof(legacy.path)) {
+            throw std::runtime_error("Scenario 5 failed: legacy .fprof without episodes must load");
+        }
+        const double expected_ep = 1.0 / (1.0 - cfg.decay);
+        if (std::abs(legacy_loaded.prior_episodes() - expected_ep) > 1e-9) {
+            throw std::runtime_error("Scenario 5 failed: legacy .fprof did not initialize prior_episodes from decay");
+        }
+    }
+    {
+        // Scenario 6: reorder_l1_range preserves invariants on valid permutations and rejects invalid inputs.
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 2;
+        cfg.experts_per_layer = 4;
+        cfg.l1_slots = 5;
+        GlobalExpertArena arena(cfg);
+        const std::vector<int32_t> before(arena.slot_to_expert().begin(), arena.slot_to_expert().end());
+        const std::vector<int32_t> perm{before[4], before[2], before[3]};
+        if (!arena.reorder_l1_range(2, 5, perm)) {
+            throw std::runtime_error("Scenario 6 failed: valid reorder_l1_range rejected");
+        }
+        std::string err;
+        if (!arena.check_invariants(&err)) {
+            throw std::runtime_error("Scenario 6 failed: invariants broken after reorder_l1_range: " + err);
+        }
+        if (arena.slot_expert(0) != before[0] || arena.slot_expert(1) != before[1] ||
+            arena.slot_expert(2) != perm[0] || arena.slot_expert(3) != perm[1] ||
+            arena.slot_expert(4) != perm[2]) {
+            throw std::runtime_error("Scenario 6 failed: unexpected slot layout after reorder_l1_range");
+        }
+        for (size_t i = 0; i < perm.size(); ++i) {
+            if (arena.l1_slot(perm[i]) != static_cast<int32_t>(2 + i)) {
+                throw std::runtime_error("Scenario 6 failed: slot_map mismatch after reorder_l1_range");
+            }
+        }
+        // Empty range is a valid no-op.
+        if (!arena.reorder_l1_range(2, 2, {})) {
+            throw std::runtime_error("Scenario 6 failed: empty reorder_l1_range rejected");
+        }
+        // Reject out-of-bounds, wrong size, duplicate, outside-range resident, and non-resident gid.
+        const std::vector<int32_t> after(arena.slot_to_expert().begin(), arena.slot_to_expert().end());
+        const int32_t cold_gid = [&]() {
+            for (int32_t g = 0; g < arena.total_experts(); ++g) {
+                if (arena.l1_slot(g) < 0) return g;
+            }
+            return -1;
+        }();
+        const std::vector<int32_t> dup{after[2], after[2], after[4]};
+        const std::vector<int32_t> wrong_range{after[0], after[3], after[4]};
+        const std::vector<int32_t> with_cold{cold_gid, after[3], after[4]};
+        const std::vector<int32_t> short_vec{after[2], after[3]};
+        if (arena.reorder_l1_range(-1, 2, short_vec) ||
+            arena.reorder_l1_range(2, 6, after) ||
+            arena.reorder_l1_range(3, 2, {}) ||
+            arena.reorder_l1_range(2, 5, short_vec) ||
+            arena.reorder_l1_range(2, 5, dup) ||
+            arena.reorder_l1_range(2, 5, wrong_range) ||
+            arena.reorder_l1_range(2, 5, with_cold)) {
+            throw std::runtime_error("Scenario 6 failed: invalid reorder_l1_range accepted");
+        }
+        for (int s = 0; s < cfg.l1_slots; ++s) {
+            if (arena.slot_expert(s) != after[static_cast<size_t>(s)]) {
+                throw std::runtime_error("Scenario 6 failed: rejected reorder_l1_range mutated state");
+            }
+        }
+        if (!arena.check_invariants(&err)) {
+            throw std::runtime_error("Scenario 6 failed: invariants broken after rejected calls: " + err);
+        }
+    }
+    {
+        // Scenario 7: Intra-episode working-set shift (e.g. structured JSON decode on top of generic .fprof)
+        // must promote hot cold experts past staged_copy transfer cost within a single episode without
+        // corrupting slow_prob_ after finish_episode().
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 256;
+        cfg.l1_slots = 110;
+        cfg.decay = 0.85;
+        cfg.swap_decay = 0.99;
+        cfg.recent_window = 64;
+        cfg.recent_min = 2;
+        cfg.swap_margin = 2.0;
+        GlobalExpertArena arena(cfg);
+        std::vector<double> fprof_heat(256, 0.5);
+        for (int e = 0; e < 110; ++e) fprof_heat[static_cast<size_t>(e)] = 150.0 - 1.3 * static_cast<double>(e);
+        arena.set_heat(0, fprof_heat);
+        std::vector<int32_t> init_res(110);
+        std::iota(init_res.begin(), init_res.end(), 0);
+        if (!arena.set_resident(init_res)) {
+            throw std::runtime_error("Scenario 7 setup failed: set_resident");
+        }
+        // Cold JSON experts 200..207 routed repeatedly (8 tokens x 8 experts = 64 ranks/step).
+        std::vector<int32_t> json_step;
+        for (int tok = 0; tok < 8; ++tok) {
+            for (int e = 200; e < 208; ++e) json_step.push_back(e);
+        }
+        size_t cursor = 0;
+        int promoted = 0;
+        for (int step = 0; step < 30; ++step) {
+            arena.observe_step_decay();
+            arena.observe_layer_routes(0, json_step);
+            std::array<std::pair<int, std::span<const int32_t>>, 1> routes{
+                std::make_pair(0, std::span<const int32_t>(json_step))};
+            for (const auto& op : arena.plan_batch_swaps(routes, 4, 4, cursor, false, -1, 0, true)) {
+                if (arena.commit_swap(op)) ++promoted;
+            }
+        }
+        int json_resident = 0;
+        for (int e = 200; e < 208; ++e) {
+            if (arena.l1_slot(e) >= 0) ++json_resident;
+        }
+        if (json_resident < 8 || promoted < 8) {
+            throw std::runtime_error("Scenario 7 failed: cold JSON working set did not promote into L1 within 30 steps");
+        }
+        arena.finish_episode();
+        // Cross-episode prior must still keep top .fprof experts ahead of single-episode JSON experts.
+        if (!(arena.placement_heat(0) > arena.placement_heat(200))) {
+            throw std::runtime_error("Scenario 7 failed: single shifted episode overwrote cross-episode prior");
+        }
+    }
+    {
+        // Regression guard for aa3cf52: normal decode commit (skipped_rows == 0) must never wipe
+        // the DFlash 2 context ring back to position.
+        int ring_start = 0;
+        const int window = 2048;
+        // Normal 16K prefill where 14358 rows were skipped -> ring covers last 2048 tokens [14358, 16406).
+        ring_start = advance_dflash2_ring_start(ring_start, 0, 14358, 16406, window);
+        if (ring_start != 14358 || (16406 - ring_start) != 2048) {
+            throw std::runtime_error("DFlash2 ring_start failed on skipped prefill");
+        }
+        // Subsequent normal decode step (skipped_rows == 0, position == 16406, rows == 4 -> frontier 16410).
+        ring_start = advance_dflash2_ring_start(ring_start, 16406, 0, 16410, window);
+        if (ring_start != 14362 || (16410 - ring_start) != 2048) {
+            throw std::runtime_error("DFlash2 ring_start regression: skipped_rows==0 wiped context window");
+        }
+        // Short prompt (position 52, rows 4, skipped_rows == 0): ring_start must remain 0, visible == 56.
+        const int short_ring = advance_dflash2_ring_start(0, 52, 0, 56, window);
+        if (short_ring != 0) {
+            throw std::runtime_error("DFlash2 ring_start regression on short prompt decode");
         }
     }
     // R315 Review #5: demotion_tracked excludes persisting demotion from regrow_margin_.
