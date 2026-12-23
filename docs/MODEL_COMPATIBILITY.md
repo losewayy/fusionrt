@@ -2,6 +2,8 @@
 
 This document tracks the verified compatibility of model architectures, file formats, execution backends, and high-performance paths in FusionRT. It is updated as verification expands and explicitly separates real-checkpoint tests from synthetic math verification.
 
+Read each entry as evidence for the listed backend, format and workload. A model-level check does not certify every combination of vision, speculation, context length and concurrency. Use the [CLI guide](CLI_GUIDE.md) for configuration and the [benchmark protocol](BENCHMARK.md) for performance comparisons.
+
 ### Split GGUF weights
 
 Keep all parts together and pass the first file (for example `model-00001-of-00003.gguf`) to `inspect`, `run` or `serve`. FusionRT reads model metadata and the tokenizer from the first file. The tensor index spans all shards, including checkpoints with a metadata-only first file. The loader checks the split numbers, total tensor count and duplicate names before inference. Each tensor uses its own file mapping. CUDA disk prefix reuse also depends on the additional weight files.
@@ -94,6 +96,8 @@ To avoid overstating coverage, the table below records what was actually tested 
 | `Qwen3.5-2B` | GGUF `Q4_K_M` / `Q6_K` | `qwen35` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3-0.6B` | GGUF `Q4_K_M` / `Q6_K` | `qwen3` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3VL-4B` | GGUF `Q4_K_M` + `mmproj-F16` | `qwen3vl` | Real-weight vision+text inference, config/protocol recognition, Jinja2 parity vs HF. |
+
+For Qwen4 on CUDA, both split GGUF and NVFP4 Safetensors can use a [matching DFlash 2 draft](CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2). The historical GGUF comparison in the README used AR. For image continuations, validate a text follow-up and a second image separately. Record the visible draft window, proposal counts and any graph fallback for the actual request. A completed HTTP request or a fixed-length reasoning trace alone cannot establish answer correctness.
 
 ### Swift-Qwen4
 

@@ -70,6 +70,8 @@ Clover 预览版 GGUF 默认走自回归解码。CUDA 的 `run` 或 `serve` 加 
 
 ## 实测数据
 
+下表记录特定负载下的历史实测。回归测试按[固定对照与 ABBA 验收](docs/BENCHMARK.md)执行。16K 窗口下的解码与 256K 窗口中实际输入 16K 的预填是不同测试。
+
 测试环境为 RTX 5070 Ti Laptop 12 GB（140 W 性能档、混合输出模式）、Ryzen 9 8945HX、32 GB DDR5-5600、Windows 11、驱动 `621.47`。全部结果均为单进程独占、零前缀复用，对比 `llama.cpp`（`b13467`）、`Basalt`（`v0.9.0`）与 `Strata`（`0.1.84` / `v0.2.34`）。
 
 ### Qwen4-35B-A3B（256K 上下文）
@@ -144,7 +146,7 @@ Vulkan 测试通过 `nv-vk64.json` 固定选用 RTX 5070 Ti 独显，空缺项�
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — 硬件带宽与算力画像工具，生成 `device_profile.<backend>.json`。
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — 基于 `fusionrt_ops` 的 ComfyUI GGUF 与 `NVFP4` 扩散扩展。
-- [webui](webui/README.md) — `fusionrt serve` 配套桌面界面与 Go 启动器。
+- [webui](webui/README.md) — 仓库内的桌面界面和 Go 启动器。独立的 `fusionrt-ui` 工作区可能与此版本不同，联调时记录实际使用的启动器和前端资源版本。
 - [kernprobe](https://github.com/losewayy/kernprobe) — 差分 logits 校验与算子 Roofline 工具。
 
 ## License

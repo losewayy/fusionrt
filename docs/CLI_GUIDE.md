@@ -1,6 +1,6 @@
 # FusionRT 参数与自动调度说明书
 
-## 一、开箱即用原则（零参数默认最优）
+## 一、默认配置与适用条件
 
 日常启动只需要传 `--model`：
 
@@ -119,7 +119,7 @@ CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同
 
 复测预填时，分开记录服务就绪后的首次长请求、连续长请求和长解码后的长请求。即便三者均为零前缀命中，耗时也可能不同。比较相同输入的 `prefill_ms`，再查看客户端收到首个非空片段和首段正文的时间。若生成提前结束，保留实际输出长度，单独报告该条结果。
 
-用 [bench_regression_suite.py](../scripts/bench_regression_suite.py) 做回归检查时，先用基线程序加 `--output base.json` 保存结果，再用候选程序加 `--compare base.json --output candidate.json`。两次都要传 `--bin` 和相同的 `--models-root`，保持模型文件、筛选条件和 `--quick` 设置一致。旧报告若缺少 `args`，需用基线程序重新采集。脚本只比较本次选中的用例，仍需核对两次的用例清单和实际放置。
+[bench_regression_suite.py](../scripts/bench_regression_suite.py) 只做快筛。单次配对的 `PASS` 不能替代[固定版本串行 ABBA 验收](BENCHMARK.md)。先用固定对照程序加 `--output base.json` 保存结果，再用候选程序加 `--compare base.json --output candidate.json`。两次都要传 `--bin` 和相同的 `--models-root`，保持模型文件、筛选条件和 `--quick` 设置一致。旧报告若缺少 `args`，需用基线程序重新采集。脚本只比较本次选中的用例，仍需核对两次的用例清单和实际放置。
 
 - `bench-model` 分别比较 `pp` 和 `tg` 的中位吞吐。快速模式跳过 28K 和 64K 用例。256K 长会话需另测。
 - `bench-real` 逐项比较各输入的首次预填吞吐，另比较各项热解码吞吐的平均值。查看 JSON 中的 `runs` 可核对具体输入长度和生成长度。
@@ -230,6 +230,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
 | `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
 | `--kv-vram-mb` / `--host-kv-mb` | 默认自动（CUDA `serve`） | 显存 KV 池 / 主机 KV 分页的预算，单位 MiB | 省略 `--host-kv-mb` 时，按权重加载方式、可用内存、预留量、上下文和锁页余量规划。递归状态按快照需求分配，必要快照可以借用未占用的自动 KV 预算。显式传值固定主机 KV 预算，`--host-kv-mb 0` 关闭主机 KV 分页，不会关闭前缀缓存 |
+| `--nvme-kv-dir PATH` / `--nvme-kv-gb GiB` | 未指定目录 / 自动预算（CUDA） | 指定运行期间 KV 换页目录和整数 GiB 预算，显式传 0 禁用该池的 NVMe 换页 | 目录本身不保证会换页。用 `/health` 的 `nvme_kv_budget_bytes`、`nvme_kv_bytes` 和页计数核对；跨重启复用文本前缀另用 `--kv-cache-dir` |
 | `--gdn-state-dtype` | `fp32` | GDN 递归状态存储精度：`fp32`、`bf16` | 仅 CUDA。`bf16` 把递归状态显存砍半（多槽并发收益翻倍）；内部递推仍严格 FP32 累加，仅写回时单次 RNE 舍入。BF16 状态下预填走逐 token 通用路径（chunked 快路径与 r1 寄存器路径自动禁用），与 `--block-diffusion` 互斥。长程数值质量建议先用 `kernprobe quality-diff` 对拍后再启用 |
 
 #### 按需加载和空闲释放（CUDA serve）
@@ -326,6 +327,12 @@ HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `a
 | 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀，Vulkan 会预填完整草稿提示。独立草稿的 `--draft-tokens auto` 在每次请求中先测普通解码，有余量时再用下一步确认耗时，再按追赶、提议和验证的实测成本选择深度。输出空间不足以容纳首词元、校准（仅自动模式）、提议和额外词元时，跳过草稿预填。 |
 | DFlash 2 能看到多少历史？ | 预填结束时，`draft_window_tokens` 表示实际可见的词元数，`draft_window_expected_tokens` 取提示长度与滑动窗口大小的较小值。重启后草稿可能只看到重新预填的尾段，后续解码会逐步补充历史。遥测流的 `recent` 也记录这两个字段，未使用草稿窗口时省略。 |
 
+检查图回放时，先按请求匹配遥测。部分版本在完成记录里提供以下可选字段，缺失不代表次数为零：
+
+- `cuda_graph_widths` 按验证宽度列出 `graph_steps`、`eager_steps`、`capture_failed`、`headroom_denied` 和 `recovered`。即使 `cuda_graph` 为真，也要查 `cuda_graph_partial_fallback` 和各宽度的执行次数。曾经回退后恢复与全程回放应分开报告。
+- `transition_profile` 记录有活动的状态转换，如 KV 写入 NVMe 的时间和写入字节。区分本次写入量、当前占用与预算。主机等待、复制和计算可能重叠，不能把分项相加当作请求总耗时。
+- 当投机接受率或速度异常时，对照同一输入的草稿可见窗口和实际提议数，再看 `cpu_fallback_routes` 与 `total_expert_routes`。只有对齐预热、缓存与输入后才按[性能验收](BENCHMARK.md)比较。
+
 Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非投机聊天可在系统提示内已有的预填批次边界保存一个共享检查点，短系统提示可能没有这样的边界。投机回滚会覆盖共享检查点。各槽仍保留自己的检查点，相同文本在 CUDA 和 Vulkan 上的复用量可能不同。
 
 ### 3. MoE 混合推理调度
@@ -335,6 +342,7 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--threads N` | `0`（自动物理核数） | CPU 冷专家计算线程数 | 仅 CUDA 混合 MoE |
 | `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | Windows 为线程指定首选物理核，繁忙时允许系统调度到其他核；Linux 分散绑定物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
+| `--moe-global-arena` / `--no-moe-global-arena` | 开启（CUDA） | 允许兼容的部分驻留 MoE 使用跨层专家池 | 是否启用取决于模型、权重布局和实际放置。比较时同时记录热度表、专家驻留、CPU 回退路数与请求耗时；关闭仅用于受控诊断 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
 | `--moe-pcie-frac auto\|0..1` | `auto` | CUDA 分层专家窗口按本次未命中的专家数、可替换槽位、CPU 计算和上传成本决定搬几个专家。自动模式优先使用 inferpeak 的主机到显卡延迟；缺少方向数据时使用双向档案中的通用延迟 | 显式比例也受可替换槽位限制，0 关闭这一路上传；不控制全局专家池 |
 | `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |

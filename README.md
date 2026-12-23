@@ -72,6 +72,8 @@ Clover preview GGUF uses autoregressive decoding by default. Add `--block-diffus
 
 ## Benchmarks
 
+These historical numbers use the workloads below. For regression testing, follow the [fixed reference and ABBA protocol](docs/BENCHMARK.md). A 16K context limit for decoding and a 16K prompt in a 256K window are different tests.
+
 Measured on a single RTX 5070 Ti Laptop GPU (12 GB, 140 W performance profile, hybrid display mode), Ryzen 9 8945HX, 32 GB DDR5-5600, Windows 11, driver `621.47`. All runs are single-process with zero prefix cache reuse against `llama.cpp` (`b13467`), `Basalt` (`v0.9.0`), and `Strata` (`0.1.84` / `v0.2.34`).
 
 ### Qwen4-35B-A3B (256K context)
@@ -146,7 +148,7 @@ Vulkan runs pin `nv-vk64.json` to select the discrete RTX 5070 Ti over the iGPU.
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — Hardware memory-bandwidth and compute profiler generating `device_profile.<backend>.json`.
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — ComfyUI extension backed by `fusionrt_ops` for GGUF and `NVFP4` diffusion models.
-- [webui](webui/README.md) — Desktop UI and Go launcher for `fusionrt serve`.
+- [webui](webui/README.md) — In-tree desktop UI and Go launcher. The standalone `fusionrt-ui` checkout can differ; record which launcher and assets you tested.
 - [kernprobe](https://github.com/losewayy/kernprobe) — Differential logits parity and operator roofline tool.
 
 ## License
