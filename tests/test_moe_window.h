@@ -816,6 +816,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
     profile.cpu_q4_gemv_gbps = 8;
     profile.pcie_h2d_gbps = 32;
     profile.pcie_latency_us = 0.1;
+    profile.pcie_h2d_latency_us = profile.pcie_latency_us;
     ctx.set_device_profile(profile);
     ctx.set_cpu_moe_q8(true);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
@@ -1113,7 +1114,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         };
         run_decode(0.0, false, 0);     // split disabled: pure CPU complement
         run_decode(0.5, true, 1);      // explicit fraction admits cold experts
-        auto window = run_decode(-1.0, true, 2);  // auto: >=4 misses, net-positive
+        auto window = run_decode(-1.0, true, 2);  // auto: positive admission under the fixture's cost profile
         // Second token on the same window hits the resident cache even with frac 0.
         ctx.set_moe_pcie_frac(0.0);
         {
@@ -1127,6 +1128,75 @@ void test_cuda_moe_window(CudaContext& ctx) {
                 throw std::runtime_error("Resident decode hit did not run on GPU");
         }
         window.reset();
+        // Promote expert 0 to the fixed pool. A token without any remaining
+        // window hits must still publish that eviction before the next GEMV.
+        {
+            auto promoted = run_decode(1.0, true, 3);
+            layer.expert_to_slot.assign(E, -1);
+            layer.expert_to_slot[0] = 0;
+            ctx.set_moe_pcie_frac(0.0);
+            HostTensor skip({1, DK}, DType::I32);
+            skip.data<int32_t>()[0] = 0;
+            for (int k = 1; k < DK; ++k) skip.data<int32_t>()[k] = DK + k - 1;
+            const auto dskip = ctx.upload(skip, false);
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {1, H});
+            std::vector<int32_t> host_map(E, -2);
+            MoeTraceWork trace;
+            if (promoted->decode_layer(ctx, layer, {skip.data<int32_t>(), DK}, {w.data<float>(), DK},
+                    host_map.data(), dx.ptr<float>(), dskip.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(),
+                    false, &trace) || host_map[0] != -1 || trace.pcie_h2d_bytes != E * sizeof(int32_t))
+                throw std::runtime_error("Eviction-only decode did not publish the revised resident map");
+            if (!promoted->decode_layer(ctx, layer, {idx.data<int32_t>(), DK}, {w.data<float>(), DK},
+                    host_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(),
+                    false, &trace) || trace.streamed_routes != DK - 1 || trace.pcie_h2d_bytes != E * sizeof(int32_t))
+                throw std::runtime_error("Decode did not retain the unpromoted hits");
+            std::array<float, DK> remaining{};
+            std::copy_n(w.data<float>() + 1, DK - 1, remaining.begin() + 1);
+            const auto expected = codec_reference_moe(gate, up, down, input,
+                {idx.data<int32_t>(), DK}, remaining, 1, DK);
+            auto actual = ctx.download(out);
+            if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, expected) < 0.025))
+                throw std::runtime_error("Promoted expert contributed twice after eviction-only decode");
+            layer.expert_to_slot.clear();
+        }
+        // Consecutive admissions of a wide then a narrow expert must use
+        // disjoint bounce slots. Do not download or synchronize between layers.
+        {
+            auto wide = make_layer(0, 0), narrow = make_layer(1, 0);
+            wide.cfg.intermediate_size = 2 * I;
+            wide.cpu_gate_up_w = packed_fixture(f, {E, 2 * I, H});
+            wide.cpu_up_w = packed_fixture(f, {E, 2 * I, H});
+            wide.cpu_down_w = packed_fixture(f, {E, H, 2 * I});
+            wide.cfg.top_k = narrow.cfg.top_k = 1;
+            wide.expert_to_slot.assign(E, -1);
+            narrow.expert_to_slot.assign(E, -1);
+            ctx.set_moe_pcie_frac(1.);
+            auto mixed = make_cuda_moe_window(ctx, MoeWindowPlan{2 * map_bytes + E * 3 * stride, 1, 2});
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto a = cuda_scratch(ctx, {1, H}), b = cuda_scratch(ctx, {1, H});
+            const auto admit = [&](const CudaSparseMoELayer& source, const Tensor& output) {
+                std::array<int32_t, E> map{};
+                MoeTraceWork trace;
+                const auto bytes = source.cpu_gate_up_w.bytes().size() + source.cpu_up_w.bytes().size() +
+                                   source.cpu_down_w.bytes().size();
+                if (!mixed->decode_layer(ctx, source, {idx.data<int32_t>(), 1}, {w.data<float>(), 1},
+                        map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), output.ptr<float>(),
+                        false, &trace) || trace.pcie_h2d_bytes != static_cast<int64_t>(bytes / E + sizeof(map)))
+                    throw std::runtime_error("Mixed-width admission or H2D payload accounting failed");
+            };
+            admit(wide, a);
+            admit(narrow, b);
+            const auto check = [&](const CudaSparseMoELayer& source, const Tensor& output) {
+                const auto expected = codec_reference_moe(source.cpu_gate_up_w, source.cpu_up_w, source.cpu_down_w,
+                    input, {idx.data<int32_t>(), 1}, {w.data<float>(), 1}, 1, 1);
+                auto actual = ctx.download(output);
+                if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, expected) < 0.025))
+                    throw std::runtime_error("Mixed-width bounce DMA corrupted a resident expert");
+            };
+            check(wide, a);
+            check(narrow, b);
+        }
         // Switch from large-T prefill to Decode on one pool.
         {
             constexpr int M = 32;

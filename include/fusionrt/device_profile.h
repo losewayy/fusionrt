@@ -57,6 +57,7 @@ struct DeviceProfile {
     double pcie_h2d_gbps = 0;
     double pcie_d2h_gbps = 0;
     double pcie_latency_us = 0;
+    double pcie_h2d_latency_us = 0;  // Directional 4 KiB copy time, when available.
 
     // Optional inferpeak "storage" probe (absent on profiles without an SSD
     // measurement); has_storage_profile is set when any metric is measured.

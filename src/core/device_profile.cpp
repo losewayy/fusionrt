@@ -224,6 +224,7 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     out.pcie_h2d_gbps = measurement("pcie_h2d_gbps");
     out.pcie_d2h_gbps = measurement("pcie_d2h_gbps");
     out.pcie_latency_us = measurement("pcie_latency_us");
+    out.pcie_h2d_latency_us = measurement("pcie_h2d_latency_us");
     const bool has_graph_measurement = out.launch_floor_us > 0.0 || out.graph_replay_us > 0.0;
     const bool json_recommends_graph = boolean("recommend_cuda_graph");
     out.recommend_cuda_graph = has_graph_measurement ? json_recommends_graph : true;

@@ -457,9 +457,45 @@ void moe_prefill_and_pcie_limits() {
     const auto split = [&](int experts, double requested) {
         return select_moe_pcie_frac(hw, experts, cold_bytes, requested);
     };
-    require(split(8, 0.) == 0. && split(1, -1.) == 0. && split(2, -1.) > 0. &&
+    require(split(8, 0.) == 0. && split(1, -1.) == 1. && split(2, -1.) > 0. &&
             split(8, -1.) > 0. && split(8, -1.) < 1. && split(8, 0.9) <= 0.9,
-            "PCIe split must honor opt-out, ignore single-expert routes and keep a valid fraction");
+            "PCIe split must honor opt-out and allow a profitable single-expert transfer");
+    constexpr std::array<size_t, 3> planes{MiB, 0, MiB};
+    constexpr size_t map = 256 * sizeof(int32_t);
+    const auto count = [&](int n, int slots, double requested = -1., double h2d_us = 0.) {
+        return select_moe_pcie_count(hw, n, slots, planes, map, requested, h2d_us);
+    };
+    require(count(8, 0) == 0 && count(8, 2) == 2 && count(8, 8, 0.) == 0 &&
+            count(8, 2, 1.) == 2 && count(3, 3, 0.5) == 2, "PCIe split must respect capacity and explicit rounding");
+    hw.cpu_q4_gemv_gbps = 36.;
+    hw.pcie_h2d_gbps = 16.;
+    // Rounding the fractional optimum (~0.59 experts) would pay for a
+    // transfer that alone takes longer than computing both experts locally.
+    require(count(2, 2) == 0 && count(2, 2, 0.5) == 1, "An integer split must beat pure CPU unless requested");
+    require(count(3, 3) == 1 && count(3, 3, -1., 100.) == 0, "Directional launch data must take precedence");
+    hw.cpu_q4_gemv_gbps = 1.;
+    require(count(4, 4) == 4, "A profitable all-GPU batch must not inherit a fractional ceiling");
+    for (double cpu : {1., 8., 36., 128.}) {
+        hw.cpu_q4_gemv_gbps = cpu;
+        for (double latency : {0.1, 10., 100.}) {
+            hw.pcie_latency_us = latency;
+            const double per_cpu = (2. * MiB) / cpu;
+            const double per_gpu = 2 * std::max(latency * 1000., MiB / hw.pcie_h2d_gbps) +
+                                   (2. * MiB) / hw.hbm_bw_gbps;
+            for (int n = 1; n <= 16; ++n) for (int slots = 0; slots <= n; ++slots) {
+                int best = 0;
+                double ns = n * per_cpu;
+                for (int k = 1; k <= slots; ++k) {
+                    const double price = std::max((n - k) * per_cpu, latency * 1000. + k * per_gpu);
+                    if (price < ns) { best = k; ns = price; }
+                }
+                require(count(n, slots) == best, "Discrete PCIe plan differs from exhaustive feasible search");
+            }
+        }
+    }
+    hw.pcie_latency_us = 0.;
+    require(!count(8, 8) && count(8, 8, 1.) == 8, "Missing copy timing must preserve explicit overrides only");
+    hw.pcie_latency_us = 0.1;
     hw.pcie_h2d_gbps = 0;
     require(split(8, -1.) == 0., "Auto split must not stream without a measured link");
 }
@@ -562,7 +598,7 @@ void unified_cost_planner_tests() {
         pcie5.pcie_h2d_gbps = 56.0;
         pcie5.cpu_q4_gemv_gbps = 40.0;
         const double frac = select_moe_pcie_frac(pcie5, 8, 16 * mib, -1.0);
-        require(frac > 0.50 && frac <= 0.85,
+        require(frac > 0.50 && frac <= 1.,
                 "PCIe 5.0 host must exceed legacy 0.15/0.50 decode split caps");
     }
 

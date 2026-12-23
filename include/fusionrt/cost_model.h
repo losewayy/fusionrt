@@ -867,23 +867,57 @@ inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missin
     return std::max(1, std::min(512, ceiling));
 }
 
-// Fraction of a decode layer's cold-expert bytes moved over PCIe while the CPU
-// thread pool computes the rest. Solves the exact min-max latency balance
-//   frac * (bytes/pcie + bytes/hbm) + 2*lat = (1 - frac) * (bytes/cpu)
-// without a hardcoded 15% cap, so PCIe 5.0 hosts utilize their link proportionally.
+// Decode admission trades CPU work for a batch of copies on one stream,
+// followed by a GPU read of the packed weights. An unadmitted batch pays
+// neither the copies nor the map publication. The CPU works in parallel.
+inline int select_moe_pcie_count(const CostHardware& hw, int misses, int slots,
+                                 std::span<const size_t> planes, size_t map_bytes,
+                                 double requested, double h2d_latency_us = 0) {
+    const int limit = std::min(misses, slots);
+    if (limit <= 0 || requested == 0.) return 0;
+    if (requested > 0.)
+        return std::min(limit, static_cast<int>(std::llround(std::min(requested, 1.) * misses)));
+    // inferpeak measures a small copy including payload. Use that as a
+    // per-copy floor, not a startup penalty added to the full wire time.
+    const double small_ns = 1000. * (h2d_latency_us > 0. ? h2d_latency_us : hw.pcie_latency_us);
+    const auto measured = [](double x) { return x > 0. && std::isfinite(x); };
+    if (!measured(hw.cpu_q4_gemv_gbps) || !measured(hw.pcie_h2d_gbps) ||
+        !measured(hw.hbm_bw_gbps) || !measured(small_ns)) return 0;
+    const auto copy_ns = [&](size_t bytes) {
+        return bytes ? std::max(small_ns, static_cast<double>(bytes) / hw.pcie_h2d_gbps) : 0.;
+    };
+    double bytes = 0., transfer_ns = 0.;
+    for (size_t plane : planes) {
+        bytes += static_cast<double>(plane);
+        transfer_ns += copy_ns(plane);
+    }
+    const double cpu = bytes / hw.cpu_q4_gemv_gbps;
+    const double gpu = transfer_ns + bytes / hw.hbm_bw_gbps;
+    const double publish = copy_ns(map_bytes);
+    const double all_cpu = misses * cpu;
+    if (!(all_cpu > publish) || !std::isfinite(all_cpu) || !std::isfinite(gpu)) return 0;
+    // For k>0, max((misses-k)*cpu, publish+k*gpu) is convex. Compare
+    // both neighbors of the constrained crossing against k=0. Ties avoid DMA.
+    const int lower = static_cast<int>(std::min<double>(limit, (all_cpu - publish) / (cpu + gpu)));
+    int best = 0;
+    double cost = all_cpu;
+    const auto consider = [&](int k) {
+        const double ns = std::max((misses - k) * cpu, publish + k * gpu);
+        if (ns < cost) { best = k; cost = ns; }
+    };
+    if (lower > 0) consider(lower);
+    if (lower < limit) consider(lower + 1);
+    return best;
+}
+
+// Compatibility estimate for callers with only an aggregate size: each
+// expert is one contiguous upload, with no separate residency map.
 inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, size_t cold_bytes, double requested) {
     if (requested == 0.0 || !cold_bytes || cold_experts <= 0) return 0.0;
     if (requested > 0.0) return std::min(requested, 1.0);
-    if (cold_experts < 2 || !(hw.pcie_h2d_gbps > 0) || !(hw.cpu_q4_gemv_gbps > 0)) return 0.0;
-    const double bytes = static_cast<double>(cold_bytes);
-    const double cpu_ns = bytes / hw.cpu_q4_gemv_gbps;
-    const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : hw.pcie_h2d_gbps;
-    const double gpu_ns_full = bytes / hw.pcie_h2d_gbps + bytes / hbm_gbps;
-    const double lat_ns = 2.0 * hw.pcie_latency_us * 1000.0;
-    if (cpu_ns <= lat_ns) return 0.0;
-    const double frac = std::clamp((cpu_ns - lat_ns) / (cpu_ns + gpu_ns_full), 0.0, 0.85);
-    const double split_ns = std::max(frac * gpu_ns_full + lat_ns, (1.0 - frac) * cpu_ns);
-    return split_ns < cpu_ns ? frac : 0.0;
+    const std::array<size_t, 1> planes{cold_bytes / static_cast<size_t>(cold_experts)};
+    return static_cast<double>(select_moe_pcie_count(hw, cold_experts, cold_experts, planes, 0, requested)) /
+           cold_experts;
 }
 
 // Fraction of large-T cold-expert prefill handed to the CPU so the GPU tensor
