@@ -660,6 +660,22 @@ void unified_cost_planner_tests() {
                 pin_l2_budget_bytes(5 * gib, 4 * gib, 2 * gib) == gib &&
                 pin_l2_budget_bytes(0, 4 * gib, gib) == 0,
                 "Pinned L2 must respect a zero shared cap and recheck current host headroom");
+        // Trace in MiB: the first pool owns only pinned slabs, the second
+        // has a pageable tail. The same machine must not report two levels
+        // of pressure just because a pool released its last ordinary slab.
+        for (bool pinned : {false, true}) {
+            require(!pin_l2_pressure(2716, 5327, 2663, 0, pinned, true).deficit(),
+                    "Pin admission must not act as an eviction threshold on a healthy OS");
+            const auto shortage = pin_l2_pressure(2003, 5327, 2663, 0, pinned, true);
+            require(shortage.deficit() == 660 && shortage.release(280, 280) && !shortage.release(280, 560) &&
+                    !pin_l2_pressure(2662, 5327, 2663, 0, pinned, true).release(385) &&
+                    pin_l2_pressure(2662, 5327, 2663, 2663, pinned, true).release(385) &&
+                    pin_l2_pressure(2662, 5327, 2663, 0, pinned, false).release(385) &&
+                    pin_l2_pressure(1, 20, 10, 0, pinned, true).release(30),
+                    "Only healthy small shortfalls can defer a slab, never explicit reserves or OS warnings");
+        }
+        require(pin_l2_pressure(2716, 5327, 2663, 0, true, false).release(280),
+                "With no healthy OS signal, keep the conservative pin watermark");
         require(pin_l2_check_due(31, 35, 16) && pin_l2_check_due(62, 70, 32) &&
                 !pin_l2_check_due(35, 39, 16) && !pin_l2_check_due(64, 64, 32) &&
                 pin_l2_check_due(4, 11, 5) && pin_l2_check_due(10, 0, 11),

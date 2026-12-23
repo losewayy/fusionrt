@@ -136,6 +136,7 @@ void ElasticPinnedL2::start(int device_id,
     const size_t avail = budget->available();
     floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
     anon_floor_bytes_ = std::min(floor_bytes_, compute_pageable_l2_floor_bytes(ram_reserve_mib));
+    reserve_bytes_ = static_cast<size_t>(std::max(0, ram_reserve_mib)) << 20;
     const PinL2TierBudgets tiers = pin_l2_tier_budgets(
         avail, floor_bytes_, anon_floor_bytes_, pinned_budget_cap_bytes, total_cap);
     // Reserve pointer indices only. Later layouts may borrow a different
@@ -462,16 +463,35 @@ size_t ElasticPinnedL2::refill_bytes(size_t available) const noexcept {
     return bytes >= bytes_for_slots(1) ? std::min(bytes, bytes_for_slots(capacity_slots_ - held)) : 0;
 }
 
+PinL2Pressure ElasticPinnedL2::pressure_locked(size_t available, bool simulated) const {
+    bool healthy = false;
+#ifdef _WIN32
+    healthy = !simulated && elastic_host::host_memory_healthy();
+#else
+    (void)simulated;
+#endif
+    return pin_l2_pressure(available, floor_bytes_, anon_floor_bytes_, reserve_bytes_,
+                           slabs_.empty() || slabs_.back().pinned(), healthy);
+}
+
+bool ElasticPinnedL2::trim_due(size_t available, bool simulated) const {
+    if ((!simulated && !available) || available >= floor_bytes_) return false;
+    std::lock_guard lock(mu_);
+    if (slabs_.empty() && (!swap_spare_slab_.count || spare_busy_locked())) return false;
+    const auto& tail = slabs_.empty() ? swap_spare_slab_ : slabs_.back();
+    if (!tail.pinned() && available >= anon_floor_bytes_) return false;
+    // Revoke a reversible registration before considering eviction.
+    if (tail.registered() && available >= anon_floor_bytes_) {
+        const auto begin = slot_to_gid_.begin() + tail.slot_begin;
+        if (std::all_of(begin, begin + tail.count, [](int gid) { return gid >= 0; })) return true;
+    }
+    return pressure_locked(available, simulated).release(tail.allocation_bytes);
+}
+
 bool ElasticPinnedL2::maintenance_due() const {
     if (!enabled()) return false;
     const size_t available = budget_->available();
-    if (!available) return false;
-    if (available < floor_bytes_) {
-        std::lock_guard lock(mu_);
-        if (slabs_.empty() ? swap_spare_slab_.count && !spare_busy_locked() :
-            available < (slabs_.back().pinned() ? floor_bytes_ : anon_floor_bytes_)) return true;
-    }
-    return refill_bytes(available) != 0;
+    return available && (trim_due(available, false) || refill_bytes(available));
 }
 
 bool ElasticPinnedL2::refill(std::vector<PinL2Candidate> candidates) {
@@ -537,19 +557,7 @@ bool ElasticPinnedL2::spare_busy_locked() const {
 size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool force_simulated) {
     if (!enabled()) return 0;
     size_t avail = force_simulated ? simulated_avail_bytes : budget_->available();
-    if ((!force_simulated && avail == 0) || avail >= floor_bytes_) return 0;
-
-    // Only stop the background worker and trim when free RAM drops below the
-    // current tail slab's floor: pageable anonymous tails use anon_floor_bytes_
-    // so steady-state RAM between anon_floor_bytes_ and floor_bytes_ is retained.
-    auto needs_trim_for_tail = [this, force_simulated](size_t cur_avail) -> bool {
-        if ((!force_simulated && cur_avail == 0) || cur_avail >= floor_bytes_) return false;
-        std::lock_guard lock(mu_);
-        if (slabs_.empty()) return swap_spare_slab_.count && !spare_busy_locked();
-        const size_t tail_floor = slabs_.back().pinned() ? floor_bytes_ : anon_floor_bytes_;
-        return cur_avail < tail_floor;
-    };
-    if (!needs_trim_for_tail(avail)) return 0;
+    if (!trim_due(avail, force_simulated)) return 0;
 
     if (!force_simulated) {
         // A small local shortfall calls for shrinking our own cache. On
@@ -558,23 +566,22 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
         // check as the inference path before touching the working set.
         elastic_host::reclaim_after_inference_phase();
         avail = budget_->available();
-        if (!needs_trim_for_tail(avail)) return 0;
+        if (!trim_due(avail, false)) return 0;
     }
 
     // Stop background population before mutating slabs_ so no new slabs are pushed.
     stop_worker();
     packing_.store(false, std::memory_order_release);
 
+    if (!force_simulated) {
+        avail = budget_->available();
+        if (!avail || avail >= floor_bytes_) return 0;
+    }
     std::lock_guard lock(mu_);
-    // Trim to the active tail tier's floor so a slight dip below
-    // anon_floor_bytes_ releases pageable tail slabs without immediately
-    // cascading through DMA-pinned slabs up to the higher floor_bytes_.
-    // If pressure persists once all anonymous slabs are gone, the next call
-    // sees a pinned tail and trims pinned slabs up to floor_bytes_.
     // An upgraded tail already has its own pageable storage. Drop the
     // registration alone when that suffices. A hole may still be serving
     // as an exclusive swap destination, so never reclassify such a slab.
-    if (!slabs_.empty() && slabs_.back().kind() == Slab::Kind::registered && avail >= anon_floor_bytes_) {
+    if (!slabs_.empty() && slabs_.back().registered() && avail >= anon_floor_bytes_) {
         auto& tail = slabs_.back();
         const auto begin = slot_to_gid_.begin() + tail.slot_begin;
         if (std::all_of(begin, begin + tail.count, [](int gid) { return gid >= 0; })) {
@@ -584,15 +591,17 @@ size_t ElasticPinnedL2::trim_if_pressured(size_t simulated_avail_bytes, bool for
             return 0;
         }
     }
-    const size_t active_floor = slabs_.empty() || slabs_.back().pinned() ? floor_bytes_ : anon_floor_bytes_;
-    if (avail >= active_floor) return 0;
-    const size_t deficit = active_floor - avail;
+    const auto pressure = pressure_locked(avail, force_simulated);
+    const size_t active_floor = pressure.floor;
+    const size_t deficit = pressure.deficit();
+    if (!deficit) return 0;
     size_t freed_bytes = 0;
     int freed_slabs = 0;
     while (freed_bytes < deficit) {
         const bool spare = slabs_.empty();
         if (spare && (!swap_spare_slab_.count || spare_busy_locked())) break;
         Slab& tail = spare ? swap_spare_slab_ : slabs_.back();
+        if (!pressure.release(tail.allocation_bytes, freed_bytes)) break;
         // Keep the mapping, accounting and storage together if the driver
         // refuses to release the registration. A later trim can retry.
         if (!revoke_registration(tail)) break;

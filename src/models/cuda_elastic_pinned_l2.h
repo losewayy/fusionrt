@@ -86,6 +86,27 @@ inline bool pin_l2_check_due(int64_t previous, int64_t current, int period) noex
     return previous > current || previous / period != current / period;
 }
 
+// Allocation and retention need different thresholds. Chasing the pin
+// admission watermark can evict an entire pool as each miss faults the
+// original weights back in. On a healthy system use the same lower
+// retention floor for every pool, independent of its last allocation.
+struct PinL2Pressure {
+    size_t available, floor;
+    bool soft;
+
+    size_t deficit() const noexcept { return floor - std::min(floor, available); }
+    bool release(size_t bytes, size_t freed = 0) const noexcept {
+        const size_t need = deficit();
+        return need > freed && (!soft || available < bytes || bytes <= need - freed);
+    }
+};
+
+inline PinL2Pressure pin_l2_pressure(size_t available, size_t floor, size_t anon_floor,
+                                    size_t reserve, bool pinned, bool healthy) noexcept {
+    const bool soft = healthy && available >= reserve;
+    return {available, pinned && !healthy ? floor : anon_floor, soft};
+}
+
 // Growth leaves one eviction unit untouched. Releasing a slab to cover a
 // deficit therefore cannot itself trigger a read of that same slab.
 inline size_t pin_l2_refill_bytes(const PinL2Share& share, size_t available,
@@ -218,6 +239,7 @@ public:
         uint8_t* down_host = nullptr;
         Kind& kind() noexcept { return backing.get_deleter().kind; }
         bool pinned() const noexcept { return backing.get_deleter().kind != Kind::pageable; }
+        bool registered() const noexcept { return backing.get_deleter().kind == Kind::registered; }
         bool allocate(size_t bytes, bool pin);
     };
 
@@ -363,9 +385,8 @@ public:
 
     // Must be called ONLY at quiescent boundaries (after GPU copy streams and
     // CPU MoE workers are synchronized/idle) so no consumer holds slab pointers.
-    // Releases lowest-priority tail slabs back to the OS whenever free RAM dips
-    // below the active tail tier's floor (anon_floor_bytes_ for pageable tails,
-    // floor_bytes_ for pinned tails).
+    // Trim at physical slab boundaries. Explicit reserves, simulated pressure
+    // and a low-memory notification take priority over the soft watermarks.
     size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false);
     // Probe before synchronizing. Mutate only at the same quiescent boundaries
     // as trimming, using a fresh snapshot of L1 placement (including swaps).
@@ -384,6 +405,8 @@ private:
     void install_spares(Slab spare_slab);
     bool allocate_spares(Slab& slab, int device, size_t gate, size_t up, size_t down);
     bool spare_busy_locked() const;
+    PinL2Pressure pressure_locked(size_t available, bool simulated) const;
+    bool trim_due(size_t available, bool simulated) const;
 
     bool revoke_registration(Slab& slab);
 
@@ -399,6 +422,7 @@ private:
     size_t unit_down_ = 0;
     size_t floor_bytes_ = 0;
     size_t anon_floor_bytes_ = 0;
+    size_t reserve_bytes_ = 0;
     std::atomic<int> target_slots_{0};
     int pinned_slots_cap_ = 0;
     int capacity_slots_ = 0; // includes the spare allocation, excludes pointer metadata
