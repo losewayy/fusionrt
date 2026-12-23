@@ -73,6 +73,11 @@ public:
     size_t nvme_bytes() const { return nvme_pages_ * page_bytes_; }
     int nvme_pages() const { return nvme_pages_; }
     size_t demote_host_pages_to_nvme(size_t max_pages = ~size_t{0});
+    size_t total_spill_free_pages() const;
+    size_t spill_capacity_pages() const { return total_spill_free_pages() + host_pages_ + nvme_pages_; }
+    size_t private_device_pages(const Table&, int keep_prefix_tokens,
+                                std::span<const Table* const> retiring_owners = {}) const;
+    size_t private_spill_pages(const Table&) const;
     int spilled_pages(const Table&, int tokens) const;
     int nvme_spilled_pages(const Table&, int tokens) const;
     size_t nvme_restore_batches(size_t pages) const {
@@ -104,7 +109,6 @@ private:
     };
     bool ensure_nvme_tier();
     size_t nvme_free_pages() const;
-    size_t total_spill_free_pages() const;
     int missing_pages(const Table&, int first_page, int requested) const;
     int growable_pages(int missing) const;
     bool grow(int count);

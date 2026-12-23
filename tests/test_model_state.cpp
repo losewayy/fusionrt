@@ -21,7 +21,14 @@ void CudaReviewTestAccess::verify_archives(FusionModel& model, size_t count, int
     if (manager.archived_slots_.size() != count) throw std::runtime_error("Expected " + std::to_string(count) +
         " CUDA archives, got " + std::to_string(manager.archived_slots_.size()));
     for (const auto& entry : manager.archived_slots_) {
-        if (entry.checkpoints.size() > 2) throw std::runtime_error("Archive retained historical checkpoints");
+        bool saw_anchor = false, saw_prompt = false;
+        for (size_t i = 0; i + 1 < entry.checkpoints.size(); ++i) {
+            const auto& c = entry.checkpoints[i];
+            bool& seen = c.pinned ? saw_anchor : saw_prompt;
+            if (seen || c.tokens >= entry.checkpoints[i + 1].tokens || (!c.pinned && !c.snapshot->logits_bytes))
+                throw std::runtime_error("Archive retained duplicate boundaries or incidental checkpoints");
+            seen = true;
+        }
         for (const auto& checkpoint : entry.checkpoints)
             if (checkpoint.snapshot->data || checkpoint.snapshot->pinned_host)
                 throw std::runtime_error("Archive checkpoint retained device or pinned memory");
@@ -58,7 +65,7 @@ void CudaReviewTestAccess::verify_archive_budget(CudaContext& ctx, FusionModel& 
     manager.host_checkpoint_budget_bytes_ = manager.host_checkpoint_usage() +
         (last.data ? last.total_bytes() : 0);
     std::vector<CudaSessionManager::GdnCheckpoint> selected;
-    if (!manager.prune_and_demote_archive_checkpoints(ctx, slot, false, false, selected) ||
+    if (!manager.prune_and_demote_archive_checkpoints(ctx, slot, false, selected) ||
         selected.size() != 1 || selected.front().tokens != latest || !prompt.snapshot->data ||
         manager.host_checkpoint_usage() > manager.host_checkpoint_budget_bytes_)
         throw std::runtime_error("Optional prompt displaced a required continuation");
@@ -1327,7 +1334,7 @@ void test_cuda_session_slots() {
         ctx.weight_arena().reset(mark);
     }
 
-    // Secondary cache slot + Host KV spill protects main >=1024-token conversation from short divergent requests.
+    // Secondary cache slot + Host KV spill protects the main conversation from short divergent requests.
     {
         auto long_hybrid = hybrid;
         long_hybrid.dense.max_seq_len = 2560;
@@ -1401,7 +1408,7 @@ void test_cuda_session_slots() {
         }
 
         // Tight VRAM headroom (e.g. 12 GB WDDM + mmproj blocking a 2nd VRAM CudaSession):
-        // spill the >=1024-token main conversation to Host RAM in archived_slot_ and restore it after background requests.
+        // spill the main conversation to Host RAM and restore it after background requests.
         for (const std::string arch : {"hybrid", "dense"}) {
             auto model_cfg = long_hybrid;
             model_cfg.arch = arch;
@@ -1489,20 +1496,147 @@ void test_cuda_session_slots() {
             model.reset_kv_and_state(ctx);
             if (warm != anchored_turn(a_again, cached, false))
                 throw std::runtime_error("COW archive output differs from cold prefill");
+            model.reset_kv_and_state(ctx);
+            const auto original = anchored_turn(a, cached);
+            anchored_turn(b, cached);
+            if (cached != common || anchored_turn(a, cached) != original || cached != static_cast<int>(a.size()))
+                throw std::runtime_error("Pinned system anchor excluded the exact retry checkpoint");
         }
-        {
+        const size_t main_pages = (main_len + kKvPageTokens - 1) / kKvPageTokens;
+        for (const size_t capacity : {size_t{2}, size_t{17}}) {
+            auto rewind = ctx.weight_arena().scoped_rewind();
             auto archive_cfg = long_hybrid;
             archive_cfg.arch = "dense";
             FusionModel model(archive_cfg);
             model.enable_secondary_cache_slot(true);
             model.init_synthetic(ctx, 211);
-            model.set_kv_host_budget_bytes(600 * page_bytes(model));
+            model.set_kv_host_budget_bytes(capacity * main_pages * page_bytes(model));
             CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
-            for (int32_t i = 3; i < 21; ++i) turn(model, std::vector<int32_t>(1100, i), 1);
-            CudaReviewTestAccess::verify_archives(model, 16);
-            if (CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 3)) ||
-                !CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 4)))
-                throw std::runtime_error("CUDA archive did not evict the least recently used entry");
+            for (int32_t i = 3; i < 21; ++i) turn(model, std::vector<int32_t>(main_len, i), 1);
+            CudaReviewTestAccess::verify_archives(model, capacity);
+            const auto oldest = static_cast<int32_t>(20 - capacity);
+            if (!CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(main_len, oldest)) ||
+                CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(main_len, oldest - 1)))
+                throw std::runtime_error("Equal-value histories must fill the page budget in LRU order");
+            if (capacity == 2) {
+                const std::vector<int32_t> oversized(capacity * main_pages * kKvPageTokens + 1, 31);
+                turn(model, oversized, 1);
+                turn(model, std::vector<int32_t>(main_len, 32), 1);
+                CudaReviewTestAccess::verify_archives(model, capacity);
+                if (!CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(main_len, 19)) ||
+                    !CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(main_len, 20)))
+                    throw std::runtime_error("An impossible spill evicted usable history");
+            }
+        }
+        {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto small = long_hybrid;
+            small.arch = "dense";
+            FusionModel model(small);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 215);
+            model.set_kv_host_budget_bytes(main_pages * page_bytes(model));
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            // Both use eight KV pages. Crossing the old 1024-token boundary
+            // must not decide which of these histories may be recovered.
+            const std::vector<int32_t> shorter(1023, 7), longer(1024, 8);
+            const auto expected = model.prefill_cached_cuda(ctx, shorter);
+            model.prefill_cached_cuda(ctx, longer);
+            if (!CudaReviewTestAccess::has_archive(model, shorter) ||
+                model.prefill_cached_cuda(ctx, shorter, true, &prefilled) != expected || prefilled)
+                throw std::runtime_error("A sub-1024 prompt lost its reusable checkpoint");
+        }
+        for (const size_t capacity : {size_t{3}, size_t{4}}) {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto small = long_hybrid;
+            small.arch = "dense";
+            FusionModel model(small);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 218);
+            model.set_kv_host_budget_bytes(capacity * page_bytes(model));
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            // A and B share one complete device page. Evicting A frees two
+            // host pages but also makes the shared page private to B.
+            const std::vector<int32_t> a(3 * kKvPageTokens, 11);
+            std::vector<int32_t> b(4 * kKvPageTokens, 12);
+            std::copy_n(a.begin(), kKvPageTokens, b.begin());
+            const auto logits_a = model.prefill_cached_cuda(ctx, a);
+            const auto logits_b = model.prefill_cached_cuda(ctx, b, true, &prefilled);
+            if (prefilled != static_cast<int>(b.size()) - kKvPageTokens ||
+                model.num_slots() != 1 || model.cuda_cache_memory().host_kv_pages != 2)
+                throw std::runtime_error("Expected two spilled pages and one shared device page");
+            CudaReviewTestAccess::verify_archives(model, 1, kKvPageTokens);
+            model.prefill_cached_cuda(ctx, std::vector<int32_t>(b.size(), 13));
+            const auto& expected = capacity == 3 ? a : b;
+            const auto& logits = capacity == 3 ? logits_a : logits_b;
+            CudaReviewTestAccess::verify_archives(model, 1);
+            if (!CudaReviewTestAccess::has_archive(model, expected) ||
+                model.prefill_cached_cuda(ctx, expected, true, &prefilled) != logits || prefilled)
+                throw std::runtime_error("Shared-page replacement destroyed the recoverable archive");
+        }
+        {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto small = long_hybrid;
+            small.arch = "dense";
+            FusionModel model(small);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 219);
+            model.set_kv_host_budget_bytes(page_bytes(model));
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            // One full shared page plus one token: writing B makes A's
+            // second page private, so A cannot replace a one-page history.
+            const std::vector<int32_t> saved(kKvPageTokens, 7), a(3 * kKvPageTokens, 8);
+            std::vector<int32_t> b(4 * kKvPageTokens, 9);
+            std::copy_n(a.begin(), kKvPageTokens + 1, b.begin());
+            const auto expected = model.prefill_cached_cuda(ctx, saved);
+            model.prefill_cached_cuda(ctx, a);
+            model.prefill_cached_cuda(ctx, b, true, &prefilled);
+            if (prefilled != static_cast<int>(b.size()) - kKvPageTokens - 1 ||
+                !CudaReviewTestAccess::has_archive(model, saved) ||
+                model.prefill_cached_cuda(ctx, saved, true, &prefilled) != expected || prefilled)
+                throw std::runtime_error("Partial-page fork evicted an archive before checking copy-on-write");
+        }
+        for (const size_t free_host : {size_t{0}, size_t{1}}) {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto small = long_hybrid;
+            small.arch = "dense";
+            FusionModel model(small);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 216);
+            const auto bytes = page_bytes(model);
+            model.set_kv_host_budget_bytes(free_host);
+            // Two 9-page branches share two complete pages. An unrelated
+            // branch cannot use a single host byte as a full spill page.
+            model.set_kv_vram_budget_bytes((2 * main_pages - 2) * bytes);
+            const std::vector<int32_t> a(main_len, 13);
+            auto b = a;
+            std::fill(b.begin() + 2 * kKvPageTokens, b.end(), 14);
+            model.prefill_cached_cuda(ctx, a);
+            model.prefill_cached_cuda(ctx, free_host ? std::vector<int32_t>(main_len, 15) : b);
+            if (model.num_slots() != (free_host ? 1 : 2))
+                throw std::runtime_error("Secondary slot ignored exact spill capacity or shared KV pages");
+        }
+        {
+            auto rewind = ctx.weight_arena().scoped_rewind();
+            auto small = long_hybrid;
+            small.arch = "dense";
+            FusionModel model(small);
+            model.enable_secondary_cache_slot(true);
+            model.set_num_slots(2);
+            model.init_synthetic(ctx, 217);
+            model.set_kv_host_budget_bytes(0);
+            const std::vector<int32_t> primary(small.dense.max_seq_len - 1, 11);
+            std::vector<int32_t> background(2070, 9);
+            const auto saved = model.prefill_cached_cuda(ctx, primary);
+            model.prefill_cached_cuda(ctx, background);
+            for (int id = 10; id <= 13; ++id) {
+                background.back() = id;
+                model.prefill_cached_cuda(ctx, background, true, &prefilled);
+                if (prefilled != 1 || model.cuda_cache_memory().archived_slots)
+                    throw std::runtime_error("A short tail rewrite created unnecessary archival work");
+            }
+            if (model.prefill_cached_cuda(ctx, primary, true, &prefilled) != saved || prefilled)
+                throw std::runtime_error("A tiny fork displaced the longer primary history");
         }
         {
             const auto root = std::filesystem::temp_directory_path() /
@@ -1758,7 +1892,7 @@ void test_cuda_session_slots() {
             if (prefilled != (room ? 0 : main_len) || resumed_b != original_b)
                 throw std::runtime_error("Unexpected cache hit or changed logits after long-branch eviction");
         }
-        std::cout << "  [PASS] Secondary cache slot + Host KV spill protects main >=1024-token cache across divergent requests\n";
+        std::cout << "  [PASS] Secondary cache slot + Host KV spill protects the main cache across divergent requests\n";
     }
 }
 

@@ -241,7 +241,6 @@ private:
         bool cached_fused = true;
         uint64_t last_used = 0;
     };
-    static constexpr size_t kProtectedPrefixTokens = 1024;
     CudaSession& active() { require_loaded(); return *cuda_slots_[active_slot_]; }
     const CudaSession& active() const { require_loaded(); return *cuda_slots_[active_slot_]; }
     std::unique_ptr<CudaSession> make_cuda_session() const;
@@ -276,18 +275,18 @@ private:
     void clear_archived_slot();
     bool evict_archive();
     void spill_orphaned_archive_pages(CudaContext&);
-    bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool, bool,
+    bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool,
                                                std::vector<GdnCheckpoint>&);
     size_t host_checkpoint_usage(size_t* pinned = nullptr) const;
     size_t reusable_archive_tokens(const CudaSession& s, bool has_mtp) const;
-    bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix, bool allow_eviction = true);
+    bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix,
+                      size_t covered, size_t new_work, bool borrowing = false);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
     size_t extra_qsa_bytes(int active_cells) const;
     std::function<void(size_t, bool)> kv_reclaimer(CudaContext&, int qsa_cells = 0);
 
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};
-    static constexpr size_t kMaxArchivedSlots = 16;
     std::vector<ArchivedSlot> archived_slots_;
     bool pending_archive_cow_ = false;
     DType cuda_kv_dtype_ = DType::F32;

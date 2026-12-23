@@ -875,6 +875,36 @@ bool CudaKvPool::spill_table_to_host(CudaContext& ctx, Table& table) {
     return spill_table_suffix_to_host(ctx, table, 0);
 }
 
+// Count only pages whose residency or ownership would actually change.
+// Partial prefix pages stay shared until a writer performs copy-on-write.
+size_t CudaKvPool::private_device_pages(const Table& table, int keep_prefix_tokens,
+                                       std::span<const Table* const> retiring_owners) const {
+    const auto begin = std::min(table.pages_.size(), static_cast<size_t>(kv_pages_for(keep_prefix_tokens)));
+    // fork() shares a prefix at identical logical page indices. Count the
+    // references that disappear on eviction or become archive-only together.
+    std::vector<size_t> retiring;
+    for (const auto* owner : retiring_owners) {
+        const size_t end = std::min(table.pages_.size(), owner->pages_.size());
+        if (end <= begin || static_cast<size_t>(owner->spilled_) == owner->pages_.size()) continue;
+        if (retiring.empty()) retiring.resize(table.pages_.size() - begin);
+        for (size_t p = begin; p < end; ++p)
+            if (owner->pages_[p] == table.pages_[p]) ++retiring[p - begin];
+    }
+    size_t required = 0;
+    for (size_t p = begin; p < table.pages_.size(); ++p) {
+        const int id = table.pages_[p];
+        if (id >= 0 && physical_[id].refs == 1 + (retiring.empty() ? 0 : retiring[p - begin]))
+            ++required;
+    }
+    return required;
+}
+
+size_t CudaKvPool::private_spill_pages(const Table& table) const {
+    if (!table.spilled_) return 0;
+    return static_cast<size_t>(std::count_if(table.pages_.begin(), table.pages_.end(),
+        [&](int id) { return id < 0 && host_[-id - 1].refs == 1; }));
+}
+
 bool CudaKvPool::spill_table_suffix_to_host(CudaContext& ctx, Table& table, int keep_prefix_tokens) {
     std::vector<SpillPage> victims;
     for (int p = kv_pages_for(keep_prefix_tokens); p < static_cast<int>(table.pages_.size()); ++p) {
