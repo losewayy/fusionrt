@@ -61,11 +61,13 @@ std::array<const Tensor*, 3> banks(const CudaMoePool& p) {
 }
 
 bool has_matching_source(const CudaSparseMoELayer& layer, const CudaMoePool& pool) {
-    if (!layer.expert_store || layer.borrowed_gate_up_w.data || layer.cfg.gpu_resident_experts <= 0 ||
+    const auto resident = banks(pool);
+    if (!layer.expert_store || layer.borrowed_gate_up_w.data ||
+        !resident[0]->data || !resident[2]->data ||
+        (layer.cfg.gpu_resident_experts <= 0 && !pool.has_elastic_vmm()) ||
         layer.expert_to_slot.size() != static_cast<size_t>(pool.E)) return false;
 
     const auto stride = strides(pool);
-    const auto resident = banks(pool);
     for (size_t p = 0; p < stride.size(); ++p) {
         const auto& host = layer.expert_store->plane(p);
         if (!stride[p]) {
@@ -93,7 +95,7 @@ std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
         // matching per-pool warm target to preserve. Do not borrow from it.
         if (!pool->readonly_cache || pool->readonly_cache != pools.front()->readonly_cache ||
             pool->disjoint_l2 || pool->prefill_active || pool->prefill_restore_failed ||
-            pool->l1_slots <= pool->E || !pool->arena.initialized() ||
+            pool->effective_l1_slots() <= pool->E || !pool->arena.initialized() ||
             !pool->prefill_pinned_maps[0] || !pool->prefill_pinned_maps[1]) return {};
         covered += pool->layers.size();
         histogram_bytes += detail::checked_align_up(pool->layers.size() * pool->E * sizeof(int32_t), kWindowAlignment);
@@ -188,7 +190,7 @@ std::array<size_t, 3> CudaSharedExpertPrefill::cold_bytes(
     for (const auto& entry : layers_) {
         const auto& layer = *entry.weights;
         const auto& pool = *layer.global_pool;
-        int cutoff = pool.l1_slots;
+        int cutoff = pool.effective_l1_slots();
         for (size_t i = 0; i < candidate_pools.size(); ++i) {
             if (candidate_pools[i] == &pool) {
                 cutoff = static_cast<int>(candidate_retained[i]);
@@ -220,7 +222,7 @@ bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaM
                     reinterpret_cast<uintptr_t>(resident[b]->ptr<uint8_t>()) % kWindowAlignment != 0)
                     return std::nullopt;
             }
-            desc.push_back({static_cast<size_t>(pool->l1_slots), pool->slot_weight_bytes(), stride});
+            desc.push_back({static_cast<size_t>(pool->effective_l1_slots()), pool->slot_weight_bytes(), stride});
         }
         return detail::plan_moe_borrow_layout(
             desc, extra_scratch_bytes, extra_aux_scratch_bytes, kWindowAlignment,
@@ -253,7 +255,7 @@ bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaM
     donors_.clear();
     for (size_t i = 0; i < best_cand.size(); ++i) {
         const int ret = static_cast<int>(best_plan->retained[i]);
-        if (ret < best_cand[i]->l1_slots) {
+        if (ret < best_cand[i]->effective_l1_slots()) {
             donors_.push_back({best_cand[i], ret, {}});
         }
     }
@@ -303,7 +305,7 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         const auto& pool = *layer.global_pool;
         if (!pool.prefill_active) throw std::logic_error("Shared MoE pool did not enter prefill");
         const auto* donor = find_donor(pool);
-        const int cutoff = donor ? donor->cutoff : pool.l1_slots;
+        const int cutoff = donor ? donor->cutoff : pool.effective_l1_slots();
         const auto stride = strides(pool);
         auto* loc = pool.prefill_pinned_maps[0].get() + static_cast<size_t>(layer.pool_layer_index) * pool.E;
         int cold = 0;
@@ -328,7 +330,10 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         // RAM memcpy with zero SSD re-read, zero CPU encode, and zero page-cache
         // bloat. Only use split ModelOptNvfp4 streaming when cold experts must
         // be read directly from file mmap.
-        const bool prefer_pinned_l2 = (cold > 0 && l2_cold * 2 >= cold);
+        const int deferred_gain = pool.has_deferred_regrow()
+            ? std::max(0, (pool.deferred_l1_slots - pool.l1_slots) / std::max<int>(1, static_cast<int>(pool.layers.size())))
+            : 0;
+        const bool prefer_pinned_l2 = (cold > 0 && (l2_cold + deferred_gain) * 2 >= cold);
         if (!prefer_pinned_l2 &&
             layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
             layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
@@ -417,6 +422,11 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
             }
         }
     }
+    for (const auto& d : donors_) {
+        if (d.pool->has_deferred_regrow() && d.cutoff > d.pool->l1_slots) {
+            d.pool->prepare_deferred_capture(d.cutoff);
+        }
+    }
     upload_job_.store(0, std::memory_order_release);
     if (hybrid_cpu_share()) {
         reserved_ = 0;
@@ -430,7 +440,8 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
     size_t borrowed_slots = 0;
     size_t borrowed_bytes = 0;
     for (const auto& d : donors_) {
-        const size_t n = static_cast<size_t>(d.pool->l1_slots - d.cutoff);
+        const int live_borrowed = std::max(0, d.pool->l1_slots - d.cutoff);
+        const size_t n = static_cast<size_t>(live_borrowed);
         borrowed_slots += n;
         borrowed_bytes += n * d.pool->slot_weight_bytes();
     }
@@ -743,6 +754,7 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
     for (size_t di = 0; di < donors_.size(); ++di) {
         auto& pool = *donors_[di].pool;
         const int cutoff = donors_[di].cutoff;
+        if (pool.l1_slots <= cutoff) continue;
         const auto resident = banks(pool);
         const auto stride = strides(pool);
         auto& slots = per_donor[di];
@@ -846,6 +858,7 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
     const auto step = strides(pool).at(p);
     if (!step || !resident.at(p) || aux_scratch_bytes_ % step || bytes < step) return;
     const auto count = aux_scratch_bytes_ / step;
+    if (pool.l1_slots <= donor->cutoff) return;
     const auto tail = static_cast<size_t>(pool.l1_slots - donor->cutoff);
     if (count > tail) return;
     auto* base = resident[p]->ptr<uint8_t>() + (static_cast<size_t>(pool.l1_slots) - count) * step;
@@ -1002,6 +1015,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     size_t l2_ram_experts = 0;
     size_t l2_calls = 0;
     size_t l2_bytes = 0;
+    bool hit_nvme_store = false;
     std::vector<ExpertUpload> uploads;
     const bool native = entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4;
     uploads.reserve(static_cast<size_t>(pool.E) * stride.size() * (native ? 2 : 1));
@@ -1052,13 +1066,18 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                     throw std::logic_error("Invalid mapped expert plane size");
                 uploads.push_back({dst, PackedWeightSource{codes}});
                 uploads.push_back({dst + codes.size(), PackedWeightSource{scales}});
+                hit_nvme_store = true;
             } else {
                 uploads.push_back({dst, layer.expert_store->expert(p, e)});
+                hit_nvme_store = true;
             }
         }
         flush_l2();
     }
     if (!uploads.empty()) {
+        if (hit_nvme_store) {
+            const_cast<ElasticPinnedL2&>(pool.pinned_l2).note_foreground_storage_read();
+        }
         if (l2_calls > 0) {
             // Flush WDDM user-mode queue so pinned-L2 H2D DMAs start on PCIe
             // in parallel with CPU memcpy / SSD packing inside upload().
@@ -1075,6 +1094,26 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             pool.readonly_cache->upload_prefetched(uploads, stream);
         else
             pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
+    }
+    if (!native && pool.deferred_capture_limit_ > pool.l1_slots && pl >= 0) {
+        const auto resident = banks(pool);
+        for (int e = 0; e < pool.E; ++e) {
+            if (!selected.empty() && !selected[e]) continue;
+            const int slot = entry.host_locations[e];
+            if (slot >= 0) continue;
+            const size_t gid = static_cast<size_t>(pl) * static_cast<size_t>(pool.E) + static_cast<size_t>(e);
+            if (gid >= pool.deferred_slot_by_gid_.size()) continue;
+            const int dst_slot = pool.deferred_slot_by_gid_[gid];
+            if (dst_slot < pool.l1_slots || dst_slot >= pool.deferred_capture_limit_) continue;
+            if (pool.deferred_captured_[static_cast<size_t>(dst_slot)]) continue;
+            for (size_t p = 0; p < stride.size(); ++p) {
+                if (!stride[p]) continue;
+                const uint8_t* src = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
+                uint8_t* dst = resident[p]->ptr<uint8_t>() + static_cast<size_t>(dst_slot) * stride[p];
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyDeviceToDevice, stream));
+            }
+            pool.deferred_captured_[static_cast<size_t>(dst_slot)] = 1;
+        }
     }
     FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), stream));
     // Query flushes pending WDDM submissions without waiting for the copy.
@@ -1097,7 +1136,7 @@ int CudaSharedExpertPrefill::retained_slots(const CudaMoePool& pool) const {
 
 void CudaSharedExpertPrefill::reuse_resident(CudaMoePool& pool, std::span<const int32_t> target,
                                            std::span<uint8_t> keep, cudaStream_t stream) const {
-    const int retained = retained_slots(pool);
+    const int retained = std::min(pool.l1_slots, retained_slots(pool));
     const auto slots = static_cast<int>(target.size());
     std::vector<int> source(static_cast<size_t>(slots), -1);
     std::vector<uint8_t> in_use(static_cast<size_t>(slots));
@@ -1227,6 +1266,17 @@ void CudaExpertPrefillPhase::finish() {
         }
     }
     const auto t_sync = measure ? Clock::now() : Clock::time_point{};
+    for (size_t i = 0; i < opened_; ++i) {
+        try {
+            if (!failure && !pools_[i]->prefill_restore_failed) {
+                (void)pools_[i]->commit_deferred_regrow(ctx_);
+            } else {
+                pools_[i]->discard_deferred_regrow(ctx_);
+            }
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
     try {
         elastic_host::reclaim_after_inference_phase();
     } catch (...) {

@@ -17,42 +17,42 @@ size_t tensor_slice_bytes(int64_t d1, int64_t d2, DType dt) {
     return Tensor::make_contiguous({1, d1, d2}, dt, Backend::CUDA, nullptr).nbytes();
 }
 
-void sync_pool_slot_maps(CudaMoePool& pool, CudaContext& ctx, int new_slots) {
-    pool.l1_slots = new_slots;
-    if (pool.gpu_gate_up_w.data) pool.gpu_gate_up_w.shape[0] = new_slots;
-    if (pool.gpu_up_w.data) pool.gpu_up_w.shape[0] = new_slots;
-    if (pool.gpu_down_w.data) pool.gpu_down_w.shape[0] = new_slots;
+}  // namespace
 
-    const auto slot_map = pool.arena.slot_map();
-    const size_t n_layers = pool.layers.size();
+void CudaMoePool::sync_slot_maps(CudaContext& ctx, int new_slots) {
+    l1_slots = new_slots;
+    if (gpu_gate_up_w.data) gpu_gate_up_w.shape[0] = new_slots;
+    if (gpu_up_w.data) gpu_up_w.shape[0] = new_slots;
+    if (gpu_down_w.data) gpu_down_w.shape[0] = new_slots;
+
+    const auto slot_map = arena.slot_map();
+    const size_t n_layers = layers.size();
     for (size_t pl = 0; pl < n_layers; ++pl) {
-        auto* layer = pool.layers[pl].layer;
+        auto* layer = layers[pl].layer;
         if (!layer) continue;
         if (layer->gpu_gate_up_w.data) layer->gpu_gate_up_w.shape[0] = new_slots;
         if (layer->gpu_up_w.data) layer->gpu_up_w.shape[0] = new_slots;
         if (layer->gpu_down_w.data) layer->gpu_down_w.shape[0] = new_slots;
-        const size_t base = pl * static_cast<size_t>(pool.E);
+        const size_t base = pl * static_cast<size_t>(E);
         int count = 0;
-        layer->expert_to_slot.resize(static_cast<size_t>(pool.E));
-        for (int e = 0; e < pool.E; ++e) {
+        layer->expert_to_slot.resize(static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) {
             const int32_t s = slot_map[base + static_cast<size_t>(e)];
             layer->expert_to_slot[static_cast<size_t>(e)] = s;
             if (s >= 0) ++count;
         }
         layer->cfg.gpu_resident_experts = count;
     }
-    if (pool.pinned_slot_maps && !slot_map.empty()) {
-        std::memcpy(pool.pinned_slot_maps.get(), slot_map.data(), slot_map.size() * sizeof(int32_t));
+    if (pinned_slot_maps && !slot_map.empty()) {
+        std::memcpy(pinned_slot_maps.get(), slot_map.data(), slot_map.size() * sizeof(int32_t));
     }
-    if (pool.d_slot_map.data && !slot_map.empty()) {
-        const void* src = pool.pinned_slot_maps ? static_cast<const void*>(pool.pinned_slot_maps.get())
-                                                : static_cast<const void*>(slot_map.data());
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pool.d_slot_map.ptr(), src, slot_map.size() * sizeof(int32_t),
+    if (d_slot_map.data && !slot_map.empty()) {
+        const void* src = pinned_slot_maps ? static_cast<const void*>(pinned_slot_maps.get())
+                                           : static_cast<const void*>(slot_map.data());
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_slot_map.ptr(), src, slot_map.size() * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
     }
 }
-
-}  // namespace
 
 bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots, size_t kv_floor_bytes,
                                  int64_t gu1, int64_t gu2, DType gu_dt,
@@ -115,6 +115,7 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
     // tail. This also works for multiple pools without a mapped-load prefix.
     min_l1_slots = min_slots == max_slots ? prefill_floor_slots : min_slots;
     elastic_kv_floor_bytes = kv_floor_bytes;
+    deferred_l1_slots = 0;
     l1_slots = max_slots;
     unit_gate = g_unit;
     unit_up = u_unit;
@@ -139,6 +140,7 @@ void CudaMoePool::release_vmm_banks() {
     max_l1_slots = 0;
     min_l1_slots = 0;
     prefill_floor_slots = 0;
+    deferred_l1_slots = 0;
     elastic_kv_floor_bytes = 0;
 }
 
@@ -151,12 +153,13 @@ size_t CudaMoePool::elastic_vram_bytes() const {
 }
 
 static size_t backing_for_slots(const CudaMoePool& pool, int slots) {
+    const int eff = pool.effective_l1_slots();
     const auto plane = [&](const auto& bank) -> size_t {
         if (!bank) return 0;
         const auto target = bank->backing_for_cells(slots);
         // A previous partial allocation or failed unmap can leave one plane
         // with spare backing. Growing a different plane never releases it.
-        return slots < pool.l1_slots ? target : std::max(target, bank->backed_bytes());
+        return slots < eff ? target : std::max(target, bank->backed_bytes());
     };
     return plane(pool.vmm_gate) + plane(pool.vmm_down) + plane(pool.vmm_up);
 }
@@ -177,7 +180,7 @@ static int backed_slot_target(const CudaMoePool& pool, int low, int high, size_t
 size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, size_t retry_bytes) {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     const int min_safe = std::max(min_l1_slots, static_cast<int>(layers.size()));
-    if (l1_slots <= min_safe) return 0;
+    if (!has_deferred_regrow() && l1_slots <= min_safe) return 0;
 
     const size_t kv_over = target_kv_bytes > elastic_kv_floor_bytes ? (target_kv_bytes - elastic_kv_floor_bytes) : 0;
     const size_t already_yielded = backing_for_slots(*this, max_l1_slots) - elastic_vram_bytes();
@@ -203,16 +206,42 @@ static int reclaim_floor(const CudaMoePool& pool, bool live_pressure) {
 
 size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live_pressure) {
     if (!bytes || !has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
+    size_t freed_deferred = 0;
+    if (has_deferred_regrow()) {
+        const size_t before_def = elastic_vram_bytes();
+        const size_t live_bytes = backing_for_slots(*this, l1_slots);
+        const size_t def_avail = before_def > live_bytes ? (before_def - live_bytes) : 0;
+        if (def_avail > 0) {
+            const int new_def = backed_slot_target(*this, l1_slots, deferred_l1_slots,
+                                                   before_def - std::min(def_avail, bytes));
+            const int clamped = new_def > l1_slots ? new_def : l1_slots;
+            if (!vmm_gate->shrink_to_cells(clamped))
+                std::clog << "MoE VMM deferred shrink retained gate backing: target_slots=" << clamped << '\n';
+            if (vmm_up && !vmm_up->shrink_to_cells(clamped))
+                std::clog << "MoE VMM deferred shrink retained up backing: target_slots=" << clamped << '\n';
+            if (!vmm_down->shrink_to_cells(clamped))
+                std::clog << "MoE VMM deferred shrink retained down backing: target_slots=" << clamped << '\n';
+            deferred_l1_slots = clamped > l1_slots ? clamped : 0;
+            clear_deferred_plan();
+            const size_t after_def = elastic_vram_bytes();
+            freed_deferred = before_def > after_def ? (before_def - after_def) : 0;
+            if (freed_deferred >= bytes) return freed_deferred;
+            bytes -= freed_deferred;
+        } else {
+            deferred_l1_slots = 0;
+            clear_deferred_plan();
+        }
+    }
     // Only use the extra band when the mapped loader retained a host copy.
     // The prefix may have been retired after upload; do not evict that prefix.
     const int floor = reclaim_floor(*this, live_pressure);
     const int min_safe = std::max(floor, static_cast<int>(layers.size()));
-    if (l1_slots <= min_safe) return 0;
+    if (l1_slots <= min_safe) return freed_deferred;
     const auto before_bytes = elastic_vram_bytes();
     const auto available = elastic_shrinkable_bytes(/*allocation_failed=*/true, live_pressure);
-    if (!available) return 0;
+    if (!available) return freed_deferred;
     const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(available, bytes));
-    if (new_slots >= l1_slots) return 0;
+    if (new_slots >= l1_slots) return freed_deferred;
 
     const auto device = ctx.activate();
     finish_async_step(ctx, ctx.stream(), true);
@@ -220,8 +249,8 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
     const int old_slots = l1_slots;
-    if (!arena.shrink_l1_slots(new_slots)) return 0;
-    sync_pool_slot_maps(*this, ctx, new_slots);
+    if (!arena.shrink_l1_slots(new_slots)) return freed_deferred;
+    sync_slot_maps(ctx, new_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
     if (!vmm_gate->shrink_to_cells(new_slots))
@@ -241,19 +270,32 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live
     const size_t freed = before_bytes > after_bytes ? (before_bytes - after_bytes) : 0;
     std::clog << "MoE VMM elastic shrink: l1_slots=" << old_slots << "->" << new_slots
               << " freed_bytes=" << freed << " requested_bytes=" << bytes << '\n';
-    return freed;
+    return freed_deferred + freed;
 }
 
-size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes) {
+size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes,
+                                        bool reserve_graph, bool defer_uploads) {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
-    if (l1_slots >= max_l1_slots) return 0;
+    const int base_slots = effective_l1_slots();
+    if (base_slots >= max_l1_slots) {
+        if (!defer_uploads && has_deferred_regrow()) (void)commit_deferred_regrow(ctx);
+        return 0;
+    }
     const size_t kv_over = kv_reserved_bytes > elastic_kv_floor_bytes ? (kv_reserved_bytes - elastic_kv_floor_bytes) : 0;
     const auto before_bytes = elastic_vram_bytes();
     const auto yielded = backing_for_slots(*this, max_l1_slots) - before_bytes;
-    if (yielded <= kv_over) return 0;
-    grow_bytes = std::min(grow_bytes, yielded - kv_over);
-    const int target_slots = backed_slot_target(*this, l1_slots, max_l1_slots, before_bytes + grow_bytes);
-    if (target_slots <= l1_slots) return 0;
+    if (yielded <= kv_over) {
+        if (!defer_uploads && has_deferred_regrow()) (void)commit_deferred_regrow(ctx);
+        return 0;
+    }
+    const bool elastic = ctx.device_profile().elastic_vram;
+    const auto live_room = sample_cuda_memory(ctx).expert_room(elastic, reserve_graph, 0);
+    grow_bytes = std::min({grow_bytes, yielded - kv_over, live_room.grow_bytes});
+    const int target_slots = backed_slot_target(*this, base_slots, max_l1_slots, before_bytes + grow_bytes);
+    if (target_slots <= base_slots) {
+        if (!defer_uploads && has_deferred_regrow()) (void)commit_deferred_regrow(ctx);
+        return 0;
+    }
 
     const auto device = ctx.activate();
     finish_async_step(ctx, ctx.stream(), true);
@@ -261,13 +303,18 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     size_t remaining_budget = grow_bytes;
     // Preserve the loan boundary after a pressure-only shrink. A mapping
     // crossing it could otherwise pin a partial chunk at the next repayment.
-    // Re-sample live free memory per bank and deduct each bank's actual growth
-    // from remaining_budget so sequential banks do not self-abort on stale stay_free.
+    // Re-sample WDDM-safe headroom per bank and deduct each bank's actual growth
+    // from remaining_budget so sequential banks neither self-abort nor overshoot
+    // capture_reserve / static_reserve.
     const auto grow = [&](VmmElasticKv& bank) {
+        if (!remaining_budget) return;
         const size_t bank_before = bank.backed_bytes();
+        const size_t bank_live_cap = sample_cuda_memory(ctx).expert_room(elastic, reserve_graph, 0).grow_bytes;
+        const size_t bank_allow = std::min(remaining_budget, bank_live_cap);
+        if (!bank_allow) return;
         const size_t live_now = bank.device_free_bytes();
-        const size_t bank_keep_free = live_now > remaining_budget ? (live_now - remaining_budget) : 0;
-        if (l1_slots < min_l1_slots && target_slots > min_l1_slots &&
+        const size_t bank_keep_free = live_now > bank_allow ? (live_now - bank_allow) : live_now;
+        if (base_slots < min_l1_slots && target_slots > min_l1_slots &&
             !bank.ensure_cells(min_l1_slots, bank_keep_free)) {
             const size_t used = bank.backed_bytes() > bank_before ? (bank.backed_bytes() - bank_before) : 0;
             remaining_budget -= std::min(remaining_budget, used);
@@ -283,7 +330,7 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
 
     int backed = std::min(vmm_gate->backed_cells(), vmm_down->backed_cells());
     if (vmm_up) backed = std::min(backed, vmm_up->backed_cells());
-    const int actual_slots = std::clamp(backed, l1_slots, target_slots);
+    const int actual_slots = std::clamp(backed, base_slots, target_slots);
     if (actual_slots < target_slots) {
         if (!vmm_gate->shrink_to_cells(actual_slots))
             std::clog << "MoE VMM elastic regrow partial shrink retained gate backing: target_slots=" << actual_slots
@@ -294,31 +341,50 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
         if (!vmm_down->shrink_to_cells(actual_slots))
             std::clog << "MoE VMM elastic regrow partial shrink retained down backing: target_slots=" << actual_slots
                       << " status=" << vmm_down->status() << '\n';
-        if (actual_slots <= l1_slots) return 0;
+        if (actual_slots <= base_slots) {
+            if (!defer_uploads && has_deferred_regrow()) (void)commit_deferred_regrow(ctx);
+            return 0;
+        }
     }
 
     const int old_slots = l1_slots;
+    if (defer_uploads) {
+        // Keep l1_slots and live arena untouched so no kernel can ever read
+        // unpopulated weights; prefill windows borrow [l1_slots, deferred_l1_slots)
+        // cleanly and commit_deferred_regrow() populates them once after prefill.
+        deferred_l1_slots = actual_slots;
+        clear_deferred_plan();
+        const size_t after_bytes = elastic_vram_bytes();
+        const size_t added_bytes = after_bytes > before_bytes ? (after_bytes - before_bytes) : 0;
+        std::clog << "MoE VMM elastic deferred regrow: l1_slots=" << old_slots
+                  << " deferred_slots=" << deferred_l1_slots
+                  << " added_bytes=" << added_bytes
+                  << " kv_reserved_bytes=" << kv_reserved_bytes << '\n';
+        return added_bytes;
+    }
+
+    const int rollback_slots = has_deferred_regrow() ? deferred_l1_slots : old_slots;
     bool committed = false;
     struct RegrowRollback {
         CudaMoePool& pool;
         CudaContext& ctx;
-        int old_slots;
+        int rollback_slots;
         bool& committed;
         ~RegrowRollback() {
             if (committed) return;
             (void)cudaStreamSynchronize(ctx.stream());
             (void)cudaGetLastError();
-            if (!pool.vmm_gate->shrink_to_cells(old_slots))
+            if (!pool.vmm_gate->shrink_to_cells(rollback_slots))
                 std::clog << "MoE VMM elastic regrow rollback failed for gate bank: "
                           << pool.vmm_gate->status() << '\n';
-            if (pool.vmm_up && !pool.vmm_up->shrink_to_cells(old_slots))
+            if (pool.vmm_up && !pool.vmm_up->shrink_to_cells(rollback_slots))
                 std::clog << "MoE VMM elastic regrow rollback failed for up bank: "
                           << pool.vmm_up->status() << '\n';
-            if (!pool.vmm_down->shrink_to_cells(old_slots))
+            if (!pool.vmm_down->shrink_to_cells(rollback_slots))
                 std::clog << "MoE VMM elastic regrow rollback failed for down bank: "
                           << pool.vmm_down->status() << '\n';
         }
-    } rollback{*this, ctx, old_slots, committed};
+    } rollback{*this, ctx, rollback_slots, committed};
 
     // Prepare against backed capacity. Keep the live map intact until the new
     // weights are resident, including when packing or submitting an upload fails.
@@ -326,23 +392,15 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     const auto added = next.grow_l1_slots(actual_slots);
     if (added.empty()) return 0;
 
-    std::vector<ExpertUpload> uploads;
-    uploads.reserve(added.size() * (vmm_up ? 3u : 2u));
-    for (const auto& [slot, gid] : added) {
-        const int pl = gid / E;
-        const int e = gid % E;
-        if (pl < 0 || static_cast<size_t>(pl) >= layers.size() || !layers[pl].layer)
-            throw std::logic_error("Unknown layer during expert regrowth");
-        if (!try_copy_expert_from_pinned_l2(pl, e, slot, actual_slots, ctx.stream())) {
-            stage_readonly_upload(uploads, *layers[pl].layer, e, slot, actual_slots);
-        }
-    }
-    if (!uploads.empty()) readonly_cache->upload(uploads, ctx.stream(), ExpertUploadPhase::Restore);
+    upload_experts_tiered(added, actual_slots, ctx.stream(), ExpertUploadPhase::Restore);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     arena = std::move(next);
+    deferred_l1_slots = 0;
+    clear_deferred_plan();
     committed = true;
-    sync_pool_slot_maps(*this, ctx, actual_slots);
+    sync_slot_maps(ctx, actual_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    pinned_l2.observe_tail(pin_l2_begin());
 
     const size_t after_bytes = elastic_vram_bytes();
     const size_t added_bytes = after_bytes > before_bytes ? (after_bytes - before_bytes) : 0;
@@ -351,14 +409,110 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     return added_bytes;
 }
 
+void CudaMoePool::prepare_deferred_capture(int capture_limit) {
+    clear_deferred_plan();
+    if (!has_deferred_regrow() || !has_elastic_vmm() || capture_limit <= l1_slots) return;
+    const int limit = std::min(capture_limit, deferred_l1_slots);
+    if (limit <= l1_slots) return;
+    auto next = std::make_unique<GlobalExpertArena>(arena);
+    auto added = next->grow_l1_slots(deferred_l1_slots);
+    if (added.empty()) return;
+    const size_t total_gids = layers.size() * static_cast<size_t>(E);
+    deferred_slot_by_gid_.assign(total_gids, -1);
+    for (const auto& [slot, gid] : added) {
+        if (slot >= l1_slots && slot < limit && gid >= 0 && static_cast<size_t>(gid) < total_gids) {
+            deferred_slot_by_gid_[static_cast<size_t>(gid)] = slot;
+        }
+    }
+    deferred_captured_.assign(static_cast<size_t>(deferred_l1_slots), 0);
+    deferred_arena_ = std::move(next);
+    deferred_added_ = std::move(added);
+    deferred_capture_limit_ = limit;
+}
+
+bool CudaMoePool::commit_deferred_regrow(CudaContext& ctx) {
+    if (!has_deferred_regrow() || !has_elastic_vmm() || !readonly_cache || prefill_active) return false;
+    const int old_slots = l1_slots;
+    int backed = std::min(vmm_gate->backed_cells(), vmm_down->backed_cells());
+    if (vmm_up) backed = std::min(backed, vmm_up->backed_cells());
+    const int target_slots = std::clamp(std::min(deferred_l1_slots, backed), old_slots, max_l1_slots);
+    if (target_slots <= old_slots) {
+        deferred_l1_slots = 0;
+        clear_deferred_plan();
+        return false;
+    }
+
+    const auto device = ctx.activate();
+    GlobalExpertArena next;
+    std::vector<std::pair<int32_t, int32_t>> to_upload;
+    size_t captured_d2d = 0;
+    size_t total_added = 0;
+    if (deferred_arena_ && target_slots == deferred_l1_slots && !deferred_added_.empty()) {
+        next = std::move(*deferred_arena_);
+        total_added = deferred_added_.size();
+        to_upload.reserve(deferred_added_.size());
+        for (const auto& entry : deferred_added_) {
+            const int slot = entry.first;
+            if (slot >= 0 && static_cast<size_t>(slot) < deferred_captured_.size() &&
+                deferred_captured_[static_cast<size_t>(slot)]) {
+                ++captured_d2d;
+            } else {
+                to_upload.push_back(entry);
+            }
+        }
+    } else {
+        next = arena;
+        to_upload = next.grow_l1_slots(target_slots);
+        total_added = to_upload.size();
+    }
+    clear_deferred_plan();
+    if (total_added == 0) {
+        discard_deferred_regrow(ctx);
+        return false;
+    }
+
+    if (!to_upload.empty()) {
+        upload_experts_tiered(to_upload, target_slots, ctx.stream(), ExpertUploadPhase::Restore);
+    }
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    arena = std::move(next);
+    deferred_l1_slots = 0;
+    sync_slot_maps(ctx, target_slots);
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    pinned_l2.observe_tail(pin_l2_begin());
+
+    std::clog << "MoE VMM elastic deferred commit: l1_slots=" << old_slots << "->" << target_slots
+              << " added_experts=" << total_added << " captured_d2d=" << captured_d2d
+              << " uploaded=" << to_upload.size() << '\n';
+    return true;
+}
+
+void CudaMoePool::discard_deferred_regrow(CudaContext& ctx) {
+    clear_deferred_plan();
+    if (!has_deferred_regrow() || !has_elastic_vmm()) {
+        deferred_l1_slots = 0;
+        return;
+    }
+    const auto device = ctx.activate();
+    (void)cudaStreamSynchronize(ctx.stream());
+    const int keep = std::max(l1_slots, 1);
+    (void)vmm_gate->shrink_to_cells(keep);
+    if (vmm_up) (void)vmm_up->shrink_to_cells(keep);
+    (void)vmm_down->shrink_to_cells(keep);
+    deferred_l1_slots = 0;
+}
+
 size_t CudaMoePool::elastic_shrinkable_bytes(bool allocation_failed, bool live_pressure) const {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     const int floor = allocation_failed ? reclaim_floor(*this, live_pressure) : min_l1_slots;
     const int min_safe = std::max(floor, static_cast<int>(layers.size()));
-    if (l1_slots <= min_safe) return 0;
-    const size_t floor_bytes = backing_for_slots(*this, min_safe);
     const size_t now = elastic_vram_bytes();
-    return now > floor_bytes ? (now - floor_bytes) : 0;
+    const size_t deferred_bytes = has_deferred_regrow()
+        ? (now > backing_for_slots(*this, l1_slots) ? now - backing_for_slots(*this, l1_slots) : 0)
+        : 0;
+    if (l1_slots <= min_safe) return deferred_bytes;
+    const size_t floor_bytes = backing_for_slots(*this, min_safe);
+    return now > floor_bytes ? (now - floor_bytes) : deferred_bytes;
 }
 
 namespace {
@@ -449,7 +603,8 @@ bool CudaMoePool::yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* c
 }
 
 bool CudaMoePool::regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-                                       size_t kv_reserved_bytes, size_t grow_bytes) {
+                                       size_t kv_reserved_bytes, size_t grow_bytes,
+                                       bool reserve_graph, bool defer_uploads) {
     std::vector<CudaMoePool*> active;
     active.reserve(pools.size());
     for (auto* pool : pools) {
@@ -458,8 +613,9 @@ bool CudaMoePool::regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* 
     if (active.empty() || !grow_bytes) return false;
     if (active.size() == 1) {
         const int old_slots = active.front()->l1_slots;
-        active.front()->regrow_elastic_vram(ctx, kv_reserved_bytes, grow_bytes);
-        return active.front()->l1_slots != old_slots;
+        const int old_deferred = active.front()->deferred_l1_slots;
+        active.front()->regrow_elastic_vram(ctx, kv_reserved_bytes, grow_bytes, reserve_graph, defer_uploads);
+        return active.front()->l1_slots != old_slots || active.front()->deferred_l1_slots != old_deferred;
     }
     const auto states = snapshot_elastic_pools(active, /*allocation_failed=*/false);
     const auto plan = detail::plan_elastic_regrow(states, kv_reserved_bytes, grow_bytes,
@@ -467,7 +623,8 @@ bool CudaMoePool::regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* 
             const auto& pool = *active[i];
             if (!budget || !pool.readonly_cache || pool.prefill_active || pool.prefetch_slots > 0) return 0;
             const size_t before = pool.elastic_vram_bytes();
-            const int target = backed_slot_target(pool, pool.l1_slots, pool.max_l1_slots, before + budget);
+            const int eff = pool.effective_l1_slots();
+            const int target = backed_slot_target(pool, eff, pool.max_l1_slots, before + budget);
             const size_t after = backing_for_slots(pool, target);
             return after > before ? after - before : 0;
         });
@@ -477,8 +634,10 @@ bool CudaMoePool::regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* 
         if (!plan.pool_grow_bytes[i]) continue;
         const size_t budget = std::min(plan.pool_grow_bytes[i], remaining);
         const int old_slots = active[i]->l1_slots;
-        const size_t added = active[i]->regrow_elastic_vram(ctx, plan.pool_kv_reserved[i], budget);
-        changed |= active[i]->l1_slots != old_slots;
+        const int old_deferred = active[i]->deferred_l1_slots;
+        const size_t added = active[i]->regrow_elastic_vram(ctx, plan.pool_kv_reserved[i], budget,
+                                                            reserve_graph, defer_uploads);
+        changed |= (active[i]->l1_slots != old_slots || active[i]->deferred_l1_slots != old_deferred);
         remaining -= std::min(remaining, added);
     }
     return changed;

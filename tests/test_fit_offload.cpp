@@ -1277,6 +1277,88 @@ void pin_l2_host_budget_and_eviction_recovery() {
     }
 }
 
+void unified_recovery_and_l2_policies() {
+    // 1. Tiered upload strict bandwidth priority: PinnedL2 -> PageableL2 -> Store.
+    require(fusionrt::select_expert_upload_tier(/*has_l2_slot=*/true, /*l2_pinned=*/true) ==
+                fusionrt::ExpertUploadTier::PinnedL2,
+            "Pinned L2 must be selected first");
+    require(fusionrt::select_expert_upload_tier(/*has_l2_slot=*/true, /*l2_pinned=*/false) ==
+                fusionrt::ExpertUploadTier::PageableL2,
+            "Pageable CPU-L2 must be selected before falling back to storage");
+    require(fusionrt::select_expert_upload_tier(/*has_l2_slot=*/false, /*l2_pinned=*/false) ==
+                fusionrt::ExpertUploadTier::Store,
+            "Storage must be last resort only when expert is absent from L2");
+
+    // 2. Value-ordered L2 slab eviction: replicas first, then lowest heat (never hottest evicted-L1).
+    {
+        const std::array<fusionrt::PinL2SlabHeat, 3> cold_slabs{{
+            {0, 0.15, /*is_replica=*/false, /*is_pinned=*/true, 128},   // coldest startup tail
+            {1, 0.50, /*is_replica=*/false, /*is_pinned=*/true, 128},   // warm
+            {2, 2.50, /*is_replica=*/false, /*is_pinned=*/false, 128},  // hottest newly evicted L1
+        }};
+        require(fusionrt::pick_coldest_pin_l2_slab(cold_slabs, /*prefer_pageable=*/false) == 0,
+                "Value-ordered L2 trim must evict coldest slab (0), not newest hottest tail (2)");
+        require(fusionrt::pick_coldest_pin_l2_slab(cold_slabs, /*prefer_pageable=*/true) == 2,
+                "When prefer_pageable is set, pageable slab should be released before pinned");
+
+        const std::array<fusionrt::PinL2SlabHeat, 3> with_replica{{
+            {0, 0.10, /*is_replica=*/false, /*is_pinned=*/true, 128},
+            {1, 5.00, /*is_replica=*/true, /*is_pinned=*/true, 128},    // L1 replica (still in VRAM)
+            {2, 1.00, /*is_replica=*/false, /*is_pinned=*/true, 128},
+        }};
+        require(fusionrt::pick_coldest_pin_l2_slab(with_replica, /*prefer_pageable=*/false) == 1,
+                "L1 replicas must be evicted before true cold experts");
+
+        require(fusionrt::should_replace_cold_pin_l2_slab(0.80, 0.20, 1.25),
+                "Hotter evicted-L1 batch must replace colder resident slab");
+        require(!fusionrt::should_replace_cold_pin_l2_slab(0.24, 0.20, 1.25),
+                "Hysteresis must block marginal replacement churn");
+        require(!fusionrt::should_replace_cold_pin_l2_slab(0.0, 0.0, 1.25),
+                "Zero-heat batch must not replace resident slab");
+    }
+
+    // 3. Multi-pool trim_epoch prevents sibling trims from clearing Pool A's eviction_guard.
+    {
+        constexpr size_t GiB = 1024ull * MiB;
+        const size_t floor = 4 * GiB;
+        const size_t guard = 256 * MiB;
+        const size_t hysteresis = 64 * MiB;
+        size_t post_trim = 3 * GiB + 512 * MiB;
+        uint64_t seen_epoch = 1;
+
+        // Sibling Pool B trims and pushes available RAM above Pool A's old post_trim + guard.
+        const size_t sibling_bump_avail = post_trim + 512 * MiB;
+        require(!fusionrt::pin_l2_eviction_guard_recovered_with_epoch(
+                    sibling_bump_avail, floor, post_trim, guard, hysteresis, /*current_epoch=*/2, seen_epoch),
+                "Sibling pool trim_epoch advance must not clear Pool A's eviction_guard");
+        require(seen_epoch == 2 && post_trim == sibling_bump_avail,
+                "Sibling trim must advance seen_epoch and re-baseline post_trim_avail");
+
+        // Same epoch with no further recovery still holds guard.
+        require(!fusionrt::pin_l2_eviction_guard_recovered_with_epoch(
+                    sibling_bump_avail + 32 * MiB, floor, post_trim, guard, hysteresis, /*current_epoch=*/2, seen_epoch),
+                "Small bump after sibling re-baseline must keep eviction_guard held");
+
+        // Independent recovery well above re-baselined post_trim clears guard.
+        require(fusionrt::pin_l2_eviction_guard_recovered_with_epoch(
+                    sibling_bump_avail + guard + 1, floor, post_trim, guard, hysteresis, /*current_epoch=*/2, seen_epoch),
+                "True independent recovery in same trim_epoch must clear eviction_guard");
+    }
+
+    // 4. Foreground prefill / storage-read pause blocks background Direct I/O contention.
+    {
+        constexpr int64_t kCooldown = 2000LL * 1000LL * 1000LL;
+        require(fusionrt::should_pause_l2_background_io(/*prefill_active=*/true, 100, 0, kCooldown),
+                "Background L2 I/O must pause while foreground prefill is active");
+        require(fusionrt::should_pause_l2_background_io(/*prefill_active=*/false, 5000, 4000, kCooldown),
+                "Background L2 I/O must pause during foreground storage-read cooldown");
+        require(!fusionrt::should_pause_l2_background_io(/*prefill_active=*/false, 4000 + kCooldown, 4000, kCooldown),
+                "Background L2 I/O may resume once cooldown expires and prefill is idle");
+        require(!fusionrt::should_pause_l2_background_io(/*prefill_active=*/false, 4000, 0, kCooldown),
+                "Background L2 I/O must not pause when no foreground storage read occurred");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1295,7 +1377,8 @@ int main() {
         unified_cost_planner_tests();
         direct_io_l2_reader_and_parity();
         pin_l2_host_budget_and_eviction_recovery();
-        std::cout << "Fit planner: 10 CPU test groups passed\n";
+        unified_recovery_and_l2_policies();
+        std::cout << "Fit planner: 11 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';

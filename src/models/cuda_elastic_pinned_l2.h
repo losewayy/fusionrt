@@ -16,8 +16,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fusionrt {
@@ -211,6 +213,90 @@ inline bool pin_l2_eviction_guard_recovered(size_t available,
     return available >= recover_floor || available > recover_post;
 }
 
+// Multi-pool trim_epoch gate: when a sibling pool trims, available RAM rises
+// from that sibling's release rather than independent OS recovery. Re-baseline
+// post_trim_avail and keep this pool's eviction_guard intact until an epoch-stable
+// sample actually clears the recovery hysteresis.
+inline bool pin_l2_eviction_guard_recovered_with_epoch(size_t available,
+                                                       size_t floor_bytes,
+                                                       size_t& post_trim_avail,
+                                                       size_t eviction_guard,
+                                                       size_t min_hysteresis,
+                                                       uint64_t current_epoch,
+                                                       uint64_t& last_seen_epoch) noexcept {
+    if (current_epoch != last_seen_epoch) {
+        last_seen_epoch = current_epoch;
+        if (available > post_trim_avail) post_trim_avail = available;
+        return false;
+    }
+    return pin_l2_eviction_guard_recovered(available, floor_bytes, post_trim_avail,
+                                           eviction_guard, min_hysteresis);
+}
+
+// Strict bandwidth ordering for expert uploads across L2 tiers and storage.
+enum class ExpertUploadTier { PinnedL2, PageableL2, Store };
+
+inline ExpertUploadTier select_expert_upload_tier(bool has_l2_slot, bool l2_pinned) noexcept {
+    if (has_l2_slot && l2_pinned) return ExpertUploadTier::PinnedL2;
+    if (has_l2_slot) return ExpertUploadTier::PageableL2;
+    return ExpertUploadTier::Store;
+}
+
+// Value metadata for eviction-aware L2 slab trimming and replacement.
+struct PinL2SlabHeat {
+    size_t index = 0;
+    double heat = 0.0;
+    bool is_replica = false;
+    bool is_pinned = false;
+    int count = 0;
+};
+
+// Select the lowest-value slab to evict under RAM pressure:
+//   1. Prefer L1 replicas over true cold experts (replicas still live in VRAM).
+//   2. When prefer_pageable is set, prefer pageable slabs only if no replica
+//      needs dropping first (or within same replica class).
+//   3. Prefer strictly lowest average heat.
+//   4. Tie-break highest index (tail-first).
+inline size_t pick_coldest_pin_l2_slab(std::span<const PinL2SlabHeat> slabs,
+                                       bool prefer_pageable) noexcept {
+    if (slabs.empty()) return std::numeric_limits<size_t>::max();
+    size_t best = 0;
+    const auto key = [prefer_pageable](const PinL2SlabHeat& s) noexcept {
+        // Smaller tuple = better eviction victim.
+        const int replica_rank = s.is_replica ? 0 : 1;
+        const int pin_rank = prefer_pageable ? (s.is_pinned ? 1 : 0) : 0;
+        return std::tuple{replica_rank, pin_rank, s.heat, -static_cast<ptrdiff_t>(s.index)};
+    };
+    auto best_key = key(slabs[0]);
+    for (size_t i = 1; i < slabs.size(); ++i) {
+        const auto cur_key = key(slabs[i]);
+        if (cur_key < best_key) {
+            best_key = cur_key;
+            best = i;
+        }
+    }
+    return slabs[best].index;
+}
+
+inline bool should_replace_cold_pin_l2_slab(double incoming_heat,
+                                            double resident_slab_heat,
+                                            double hysteresis = 1.25) noexcept {
+    return incoming_heat > 0.0 && incoming_heat > resident_slab_heat * hysteresis;
+}
+
+// Pause background L2 Direct I/O while foreground prefill runs or foreground
+// recently hit NVMe storage, avoiding bandwidth contention with user TTFT/decode.
+inline bool should_pause_l2_background_io(bool prefill_active,
+                                          int64_t now_ns,
+                                          int64_t last_fg_io_ns,
+                                          int64_t cooldown_ns) noexcept {
+    if (prefill_active) return true;
+    if (last_fg_io_ns > 0 && now_ns >= last_fg_io_ns && (now_ns - last_fg_io_ns) < cooldown_ns) {
+        return true;
+    }
+    return false;
+}
+
 // Each slab plane is a separate CUDA host allocation. Adjacent virtual
 // addresses alone cannot establish that a single DMA covers both slots.
 struct PinnedL2Run {
@@ -231,6 +317,9 @@ struct PinL2HostBudget {
     // One OS free-memory reading includes overshoot from every pool's last
     // eviction. It cannot be spent again by any sibling on the next check.
     std::atomic<size_t> eviction_slack{0};
+    // Incremented whenever any pool trims slabs so siblings re-baseline their
+    // post_trim_avail_ instead of mistaking a sibling's trim for external RAM.
+    std::atomic<uint64_t> trim_epoch{0};
     std::atomic<size_t> observed_tail{0};
     std::atomic<int> workers{0};
     std::mutex admission;
@@ -283,6 +372,8 @@ public:
         int slot_begin = 0;
         int count = 0;
         size_t allocation_bytes = 0;
+        double avg_heat = 0.0;
+        bool has_replica = false;
         // One allocation, three non-owning plane views. Keep registration
         // with the allocation so a move or a failed unpin cannot separate them.
         enum class Kind { cuda, pageable, registered };
@@ -328,6 +419,9 @@ public:
     bool packing() const noexcept { return packing_.load(std::memory_order_acquire); }
     void begin_foreground() noexcept { foreground_busy_.fetch_add(1, std::memory_order_release); }
     void end_foreground() noexcept { foreground_busy_.fetch_sub(1, std::memory_order_release); }
+    void begin_foreground_prefill() noexcept { foreground_prefill_busy_.fetch_add(1, std::memory_order_release); }
+    void end_foreground_prefill() noexcept { foreground_prefill_busy_.fetch_sub(1, std::memory_order_release); }
+    void note_foreground_storage_read() noexcept;
 
     // Re-ranks remaining unpacked L2 candidates using freshly observed prefill
     // route heat (e.g., zero-.fprof first launch) so the hottest cold experts
@@ -454,11 +548,29 @@ public:
     // need an upload fence; each slab is published only after registration.
     bool try_repin();
     bool refill(std::vector<PinL2Candidate> candidates);
+    bool replace_cold_with_hot(std::vector<PinL2Candidate> candidates);
 
 private:
+    struct SlotRange {
+        int begin = 0;
+        int count = 0;
+    };
+    struct ReplacementJob {
+        int slot_begin = 0;
+        int count = 0;
+        size_t slab_index = 0;
+        std::vector<PinL2Candidate> cands;
+    };
     void stop_worker();
-    bool launch(std::vector<PinL2Candidate> candidates, Slab* upgrade = nullptr);
+    bool launch(std::vector<PinL2Candidate> candidates, Slab* upgrade = nullptr,
+                std::optional<ReplacementJob> replace = std::nullopt);
     void register_slab(Slab& slab);
+    void pack_replacement_slab(std::stop_token stop, ReplacementJob job);
+    size_t victim_slab_index_locked(bool prefer_pageable) const noexcept;
+    bool slab_busy_locked(const Slab& slab) const noexcept;
+    void add_free_range_locked(int begin, int count);
+    int take_free_range_locked(int& max_slots) noexcept;
+    bool has_pageable_slab_locked() const noexcept;
     bool pin_room(size_t bytes) const;
     size_t refill_bytes(size_t available) const;
     void install_spares(Slab spare_slab);
@@ -498,11 +610,16 @@ private:
     size_t pin_failures_ = 0, pin_skip_ = 0;
     mutable size_t eviction_guard_ = 0;
     mutable size_t post_trim_avail_ = 0;
+    mutable uint64_t last_seen_trim_epoch_ = 0;
     size_t resident_bytes_ = 0;  // includes plane padding and the swap allocation
+    int slot_cursor_ = 0;        // bump allocator high-water mark inside [0, capacity_slots_)
+    std::vector<SlotRange> free_ranges_;
 
     std::atomic<bool> active_{false};
     std::atomic<bool> packing_{false};
     std::atomic<int> foreground_busy_{0};
+    std::atomic<int> foreground_prefill_busy_{0};
+    std::atomic<int64_t> last_fg_io_ns_{0};
     std::atomic<int> ready_slots_{0};
     std::unique_ptr<std::atomic<int32_t>[]> map_;
     size_t map_size_ = 0;

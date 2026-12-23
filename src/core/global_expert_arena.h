@@ -47,6 +47,10 @@ public:
         // displaces it. Together with the recent gate this keeps the resident
         // set at the true hot working set instead of a recency cache.
         double swap_margin = 2.0;
+        // Minimum fraction of normalized prior/baseline heat (from .fprof or
+        // set_heat) retained relative to current peak placement heat so a single
+        // long homogeneous prompt cannot wipe out the baseline working set.
+        double prior_heat_floor_ratio = 0.25;
     };
 
     struct SwapOp {
@@ -155,6 +159,8 @@ private:
     int recent_sightings(int32_t gid) const;
     bool assign_residents(std::span<const int32_t> gids);
     void rebuild_l2_indices();
+    void capture_baseline_from(std::span<const double> values);
+    void refresh_baseline_norm();
 
     Config config_{};
     bool initialized_ = false;
@@ -164,6 +170,8 @@ private:
     std::vector<int32_t> l2_index_;       // gid -> dense host index or -1
     std::vector<double> heat_;            // gid -> decayed routing heat
     std::vector<double> placement_heat_;  // gid -> slow estimate for swap planning
+    std::vector<double> baseline_norm_;   // gid -> normalized [0, 1] prior baseline heat
+    double baseline_peak_ = 0.0;          // original peak of baseline heat (0 if unset)
     std::vector<int32_t> batch_;          // gids observed in the current tick
     std::vector<int32_t> ring_;           // recent observation ring
     std::vector<int32_t> recent_counts_;  // gid -> sightings inside `ring_`

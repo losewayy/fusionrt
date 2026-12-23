@@ -250,6 +250,7 @@ struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
     double prefill_ms = 0.0;
+    double prefix_prepare_ms = 0.0;
     double decode_ms = 0.0;
     double prefill_tok_per_s = 0.0;
     double decode_tok_per_s = 0.0;

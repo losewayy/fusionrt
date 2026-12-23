@@ -1336,11 +1336,16 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
+    sessions_.set_last_prefix_prepare_ms(0.0);
     try {
         using Output = CudaSessionManager::PrefixOutput;
+        const auto prep_t0 = std::chrono::steady_clock::now();
         auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused,
             trace || op_trace ? Output::recompute_logits : Output::cached_logits,
             work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr, false, images);
+        const double prep_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prep_t0).count();
+        sessions_.set_last_prefix_prepare_ms(prep_ms);
         safe_prefix = prefix;
         if (prefix > 0 && capture_mtp_hidden_) {
             try {
@@ -1359,6 +1364,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         }
         std::vector<float> logits;
         if (prefix == length) {
+            sessions_.materialize_deferred_regrow(ctx);
             if (!capture_mtp_hidden_) ensure_kv(ctx, length, length);
             auto saved_logits = ctx.download(work_.logits);
             logits.assign(saved_logits.data<float>(), saved_logits.data<float>() + weights_.config().vocab_size);
@@ -1370,6 +1376,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,
                                        trace, op_trace, checkpoint_pages, suffix.spans, cancel, !draft,
                                        prefix_anchor_tokens, suffix.rope_offset, draft, progress);
+            sessions_.materialize_deferred_regrow(ctx);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
             const bool canonical = weights_.config().qwen4exp.enabled() &&
@@ -1385,12 +1392,15 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         if (prefilled_tokens) *prefilled_tokens = length - prefix;
         return logits;
     } catch (const CudaPrefillCancelled&) {
+        sessions_.discard_deferred_regrow(ctx);
         const int rollback_limit = sessions_.gdn().empty() ? safe_prefix : length;
         sessions_.rollback_to_prefix(ctx, prompt, rollback_limit, fused, images);
         throw;
     } catch (...) {
+        sessions_.discard_deferred_regrow(ctx);
         sessions_.clear_cuda_history();
         sessions_.truncate(0);
+        sessions_.trim_active_qsa_backing(ctx, 0);
         throw;
     }
 }

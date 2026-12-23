@@ -1230,7 +1230,8 @@ bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& acti
     if (!use_fused || row_tile < minimum || rows <= row_tile ||
         (rows % row_tile && rows % row_tile < minimum) || route_pos >= 0 || ctx.moe_timing ||
         !pool || !pool->shared_prefill || !pool->prefill_covers_layer(pool_layer_index) ||
-        pool->prefill_restore_failed || pool->l1_slots <= 0 || cfg.gpu_resident_experts <= 0 ||
+        pool->prefill_restore_failed || pool->l1_slots <= 0 ||
+        (cfg.gpu_resident_experts <= 0 && !pool->has_elastic_vmm()) ||
         norm_w.data || router_scale.data || gate_scale.data || up_scale.data || borrowed_gate_up_w.data ||
         moe_expert_options(*this).active() || cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype) ||
         !supports_grouped_moe(gpu_gate_up_w) || !supports_grouped_moe(gpu_down_w) ||

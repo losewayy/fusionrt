@@ -3,6 +3,7 @@
 #include "../src/models/cuda_executor.h"
 #include "../src/models/cuda_graph_prefix.h"
 #include "../src/models/cuda_memory_budget.h"
+#include "../src/models/cuda_moe_pool.h"
 #include "../src/models/cuda_session.h"
 #include "../src/models/cuda_weights.h"
 #include "../src/models/multimodal_positions.h"
@@ -285,6 +286,70 @@ void CudaReviewTestAccess::verify_checkpoint_lease_credit(FusionModel& model) {
             throw std::runtime_error("Required checkpoint failed with free RAM and no host KV pins");
     }
     if (credit.used()) throw std::runtime_error("Pageable snapshot charge did not retire");
+    // R315 Review #3: failed rollover reservation must preserve the existing intermediate checkpoint.
+    {
+        auto& active_slot = manager.active();
+        const auto saved_checkpoints = std::exchange(active_slot.checkpoints, {});
+        const auto saved_target = credit.target;
+        const auto saved_spare = credit.pageable_spare;
+        credit.target = 4;
+        credit.pageable_spare = 0;
+        set_kv_available_bytes(model, std::numeric_limits<size_t>::max());
+        auto existing = std::make_shared<CudaSessionManager::GdnSnapshot>();
+        existing->ssm_bytes = 4;
+        if (!manager.allocate_host_checkpoint(*existing, &active_slot, 0))
+            throw std::runtime_error("Failed to seed intermediate checkpoint for rollover test");
+        active_slot.checkpoints.push_back({10, std::move(existing), false, CudaSessionManager::CheckpointKind::intermediate});
+        CudaSessionManager::GdnSnapshot oversized;
+        oversized.ssm_bytes = 5;  // exceeds limit (4) even after rolling victim (4)
+        if (manager.allocate_host_checkpoint(oversized, &active_slot, 20))
+            throw std::runtime_error("Oversized replacement checkpoint must fail rollover");
+        if (active_slot.checkpoints.size() != 1 || active_slot.checkpoints.front().tokens != 10 ||
+            !active_slot.checkpoints.front().snapshot->on_host())
+            throw std::runtime_error("Failed rollover must preserve existing intermediate checkpoint intact");
+        // Fitting replacement rolls the intermediate checkpoint cleanly after reserve+alloc succeed.
+        CudaSessionManager::GdnSnapshot fitting;
+        fitting.ssm_bytes = 4;
+        if (!manager.allocate_host_checkpoint(fitting, &active_slot, 20))
+            throw std::runtime_error("Fitting prompt replacement must roll intermediate checkpoint");
+        if (!active_slot.checkpoints.empty())
+            throw std::runtime_error("Successful prompt rollover must erase the rolled intermediate checkpoint");
+        active_slot.checkpoints = saved_checkpoints;
+        credit.target = saved_target;
+        credit.pageable_spare = saved_spare;
+    }
+    // GlobalExpertArena dual-timescale baseline protection against homogeneous prompt pollution.
+    {
+        GlobalExpertArena::Config cfg{};
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 4;
+        cfg.l1_slots = 2;
+        cfg.swap_decay = 0.99;
+        cfg.prior_heat_floor_ratio = 0.25;
+        GlobalExpertArena arena(cfg);
+        const std::array<double, 4> prior{10.0, 8.0, 0.0, 0.0};
+        arena.set_heat(0, prior);
+        const std::array<int32_t, 1> mono{2};
+        for (int step = 0; step < 500; ++step) {
+            arena.observe_step_decay();
+            arena.observe_layer_routes(0, mono);
+        }
+        // Without baseline floor, 10.0 * 0.99^500 ~= 0.066 (< 0.1). With 0.25 floor
+        // relative to max(baseline_peak, online_peak), baseline experts stay protected.
+        if (arena.placement_heat(0) <= arena.placement_heat(3) * 10.0 ||
+            arena.placement_heat(0) < 0.25 * arena.placement_heat(2) * 0.95) {
+            throw std::runtime_error("GlobalExpertArena baseline heat floor failed under homogeneous prompt");
+        }
+    }
+    // R315 Review #5: demotion_tracked excludes persisting demotion from regrow_margin_.
+    {
+        constexpr size_t MiB = size_t{1} << 20;
+        constexpr size_t GiB = size_t{1} << 30;
+        if (ElasticRegrowPolicy::unplanned_pressure_margin(512 * MiB, 512 * MiB, 0, 0, 6 * GiB, true) != 0)
+            throw std::runtime_error("Tracked WDDM demotion must not be double-deducted in regrow_margin_");
+        if (ElasticRegrowPolicy::unplanned_pressure_margin(0, 256 * MiB, 600 * MiB, 100 * MiB, 0, true) != 256 * MiB)
+            throw std::runtime_error("Non-demotion external overrun must still latch in regrow_margin_");
+    }
     manager.set_kv_vram_budget_bytes(3 * page);
     manager.set_kv_host_budget_bytes(page + 1);
     credit.target = 1;

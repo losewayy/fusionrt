@@ -633,7 +633,7 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
         release_prefill_observed();
     }
     frontier_ += rows;
-    ring_start_ = std::max(ring_start_, frontier_ - g().window);
+    ring_start_ = std::max({ring_start_, position + skipped_rows_, frontier_ - g().window});
     note_shortlist_tokens(tokens);
     if (!tokens.empty() && static_cast<int>(tokens.size()) == rows &&
         static_cast<int>(committed_tokens_.size()) == position) {

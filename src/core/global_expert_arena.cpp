@@ -24,6 +24,8 @@ GlobalExpertArena::GlobalExpertArena(Config config) : config_(config) {
         throw std::invalid_argument("GlobalExpertArena recent window must be nonnegative");
     if (!(config_.swap_margin >= 1.0))
         throw std::invalid_argument("GlobalExpertArena swap_margin must be >= 1");
+    if (!(config_.prior_heat_floor_ratio >= 0.0 && config_.prior_heat_floor_ratio <= 1.0))
+        throw std::invalid_argument("GlobalExpertArena prior_heat_floor_ratio must be in [0, 1]");
     const int64_t total = static_cast<int64_t>(config_.num_layers) * config_.experts_per_layer;
     if (total > std::numeric_limits<int32_t>::max())
         throw std::invalid_argument("GlobalExpertArena global id space exceeds int32_t");
@@ -36,6 +38,8 @@ GlobalExpertArena::GlobalExpertArena(Config config) : config_(config) {
     l2_index_.assign(total_, -1);
     heat_.assign(total_, 0.0);
     placement_heat_.assign(total_, 0.0);
+    baseline_norm_.assign(total_, 0.0);
+    baseline_peak_ = 0.0;
     recent_counts_.assign(total_, 0);
     if (config_.recent_window > 0) ring_.reserve(static_cast<size_t>(config_.recent_window));
     initialized_ = true;
@@ -67,7 +71,21 @@ void GlobalExpertArena::observe_step_decay() {
         for (auto& value : heat_) value *= config_.decay;
     }
     ++observations_;
-    for (auto& value : placement_heat_) value *= config_.swap_decay;
+    double online_peak = 0.0;
+    for (auto& value : placement_heat_) {
+        value *= config_.swap_decay;
+        online_peak = std::max(online_peak, value);
+    }
+    if (baseline_peak_ > 0.0 && config_.prior_heat_floor_ratio > 0.0 &&
+        baseline_norm_.size() == static_cast<size_t>(total_)) {
+        const double floor_scale = config_.prior_heat_floor_ratio * std::max(baseline_peak_, online_peak);
+        for (int32_t gid = 0; gid < total_; ++gid) {
+            const double floor_val = floor_scale * baseline_norm_[static_cast<size_t>(gid)];
+            if (placement_heat_[static_cast<size_t>(gid)] < floor_val) {
+                placement_heat_[static_cast<size_t>(gid)] = floor_val;
+            }
+        }
+    }
 }
 
 void GlobalExpertArena::observe_layer_routes(int layer, std::span<const int32_t> experts) {
@@ -111,6 +129,9 @@ void GlobalExpertArena::normalize_prefill_heat(double max_heat) {
         const double scale = max_heat / peak;
         for (double& value : placement_heat_) value *= scale;
         for (double& value : heat_) value *= scale;
+    }
+    if (baseline_peak_ <= 0.0 && peak > 0.0) {
+        capture_baseline_from(placement_heat_);
     }
     std::fill(recent_counts_.begin(), recent_counts_.end(), 0);
     ring_.clear();
@@ -516,9 +537,29 @@ void GlobalExpertArena::set_heat(int layer, std::span<const double> per_expert) 
     if (static_cast<int>(per_expert.size()) != config_.experts_per_layer) return;
     const int base = layer * config_.experts_per_layer;
     for (int expert = 0; expert < config_.experts_per_layer; ++expert) {
-        heat_[base + expert] = std::max(0.0, per_expert[expert]);
-        placement_heat_[base + expert] = heat_[base + expert];
+        const double v = std::max(0.0, per_expert[expert]);
+        heat_[base + expert] = v;
+        placement_heat_[base + expert] = v;
     }
+    capture_baseline_from(placement_heat_);
+}
+
+void GlobalExpertArena::capture_baseline_from(std::span<const double> values) {
+    if (values.size() != static_cast<size_t>(total_)) return;
+    double peak = 0.0;
+    for (const double v : values) peak = std::max(peak, v);
+    baseline_peak_ = peak;
+    baseline_norm_.assign(static_cast<size_t>(total_), 0.0);
+    if (peak > 0.0) {
+        const double inv = 1.0 / peak;
+        for (int32_t gid = 0; gid < total_; ++gid) {
+            baseline_norm_[static_cast<size_t>(gid)] = std::max(0.0, values[static_cast<size_t>(gid)] * inv);
+        }
+    }
+}
+
+void GlobalExpertArena::refresh_baseline_norm() {
+    capture_baseline_from(heat_);
 }
 
 int32_t GlobalExpertArena::l1_slot(int32_t gid) const {
@@ -613,6 +654,7 @@ bool GlobalExpertArena::load_fprof(const std::filesystem::path& path) {
     std::fill(heat_.begin(), heat_.end(), 0.0);
     for (const auto& [gid, value] : rows) heat_[gid] = value;
     placement_heat_ = heat_;
+    capture_baseline_from(placement_heat_);
     observations_ = observations;
     return seed_from_heat();
 }

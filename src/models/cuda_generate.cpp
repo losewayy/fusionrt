@@ -259,10 +259,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (p) p->has_decoded_ = false;
         }
     }
-    sessions_->promote_cuda_expert_slabs(
-        ctx, sessions_->elastic_kv_lookahead_tokens(
-            start_pos + sessions_->elastic_prefill_rows(start_pos, prompt_len), requested_tokens),
-        weights_->borrowable_experts(), use_graph && max_new_tokens > 1);
+    if (!reuse || !sessions_->has_elastic_vmm_pools()) {
+        sessions_->promote_cuda_expert_slabs(
+            ctx, sessions_->elastic_kv_lookahead_tokens(
+                start_pos + sessions_->elastic_prefill_rows(start_pos, prompt_len), requested_tokens),
+            weights_->borrowable_experts(), use_graph && max_new_tokens > 1);
+    }
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) {
         route_trace->begin(&weights_->moe_layers());
@@ -319,6 +321,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     };
 
     CudaModelWeights::ScopedForeground fg_guard(weights_.get());
+    sessions_->set_last_prefix_prepare_ms(0.0);
     auto tp0 = std::chrono::high_resolution_clock::now();
     int prefilled = prompt_len;
     // Layered trunks emit decode events only. Passing an unused IR observer
@@ -379,7 +382,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         next_tok = greedy ? executor_->sample_gpu(ctx) : sample_cpu(logits.data(), max_new_tokens);
     }
     auto tp1 = std::chrono::high_resolution_clock::now();
-    double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    const double total_prefill_wall_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    const double prefix_prepare_ms = reuse ? sessions_->last_prefix_prepare_ms() : 0.0;
+    const double prefill_ms = std::max(0.0, total_prefill_wall_ms - std::min(prefix_prepare_ms, total_prefill_wall_ms));
     // Measure VRAM/PCIe/CPU routing hit rates over decode/verify only.
     const char* spec_prof_env = std::getenv("FUSIONRT_SPEC_PROFILE");
     const bool spec_prof = spec_prof_env && spec_prof_env[0] == '1' && spec_prof_env[1] == '\0';
@@ -1447,6 +1452,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->cancelled = cancelled();
         stats->json_complete = json && grammar.complete();
         stats->finish_speculation(speculative, sam_enabled);
+        stats->prefix_prepare_ms = prefix_prepare_ms;
         stats->prefill_ms = prefill_ms;
         stats->decode_ms = gen_count > 1 ? decode_ms : 0.0;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;

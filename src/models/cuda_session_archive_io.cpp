@@ -635,7 +635,11 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
         }
         std::vector<std::shared_ptr<GdnSnapshot>> created_snaps;
         for (auto& state : states) {
-            if (state.tokens > static_cast<uint32_t>(common)) continue;
+            if (state.tokens > static_cast<uint32_t>(common)) {
+                std::vector<uint8_t>{}.swap(state.payload);
+                state.host_ticket.reset();
+                continue;
+            }
             auto gdn = std::make_shared<GdnSnapshot>();
             gdn->ssm_bytes = static_cast<size_t>(state.ssm);
             gdn->logits_bytes = static_cast<size_t>(state.logits);
@@ -645,12 +649,20 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
                 gdn->qsa_tail_rope.push_back({tail.block, tail.offset, tail.explicit_positions != 0});
             const size_t nl = state.tail_rope.size();
             if (nl) {
-                if (!has_qsa || nl > slot.qwen4exp.qsa.size()) continue;
+                if (!has_qsa || nl > slot.qwen4exp.qsa.size()) {
+                    std::vector<uint8_t>{}.swap(state.payload);
+                    state.host_ticket.reset();
+                    continue;
+                }
                 const int tok = static_cast<int>(state.tokens);
                 const size_t pooled_len = static_cast<size_t>(tok / q4.qsa_block_tokens) * row_bytes;
                 const size_t tail_raw = static_cast<size_t>(tok % q4.qsa_block_tokens) * row_bytes;
                 const size_t tail_len = tail_raw + (tail_raw ? 4 * sizeof(int32_t) : 0);
-                if (static_cast<size_t>(state.qsa) != nl * (pooled_len + tail_len)) continue;
+                if (static_cast<size_t>(state.qsa) != nl * (pooled_len + tail_len)) {
+                    std::vector<uint8_t>{}.swap(state.payload);
+                    state.host_ticket.reset();
+                    continue;
+                }
                 const size_t qsa_off = static_cast<size_t>(state.ssm + state.logits + state.mtp);
                 gdn->qsa_bytes = nl * tail_len;
                 gdn->qsa_pooled_live = false;
@@ -668,6 +680,10 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
                                     tail_len, gdn->pageable_host.data() + qsa_off + layer * tail_len);
                     }
                 }
+                // Release the oversized raw payload and ticket progressively as soon as
+                // pooled/tail slices are extracted, avoiding ~2x peak host RAM during split.
+                std::vector<uint8_t>{}.swap(state.payload);
+                state.host_ticket.reset();
             } else {
                 gdn->qsa_bytes = static_cast<size_t>(state.qsa);
                 gdn->host_ticket = std::move(state.host_ticket);

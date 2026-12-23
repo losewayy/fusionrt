@@ -2,9 +2,9 @@
 
 #include "cuda_moe_window.h"
 #include "../core/global_expert_arena.h"
-#include "../cuda/matmul/moe_device_dispatch.cuh"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../cuda/matmul/moe_device_dispatch.cuh"
 #include "cuda_expert_cache.h"
 #include "cuda_elastic_pinned_l2.h"
 #include "../cuda/vmm_elastic_kv.h"
@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -48,11 +49,15 @@ struct CudaMoePrefillTile {
 struct ElasticRegrowPolicy {
     static size_t unplanned_pressure_margin(size_t displaced, size_t released,
                                             size_t yield_bytes, size_t pending_kv,
-                                            size_t recoverable_backing) noexcept {
+                                            size_t recoverable_backing,
+                                            bool demotion_tracked = false) noexcept {
         const size_t overrun = yield_bytes > pending_kv ? (yield_bytes - pending_kv) : 0;
         const size_t external_overrun = overrun > recoverable_backing ? (overrun - recoverable_backing) : 0;
         const size_t clamped_external = released < external_overrun ? released : external_overrun;
-        return displaced > clamped_external ? displaced : clamped_external;
+        // When account_demotion() tracks persisting WDDM demotion on every call,
+        // do not also copy displaced bytes into regrow_margin_ (avoid double-deduction).
+        return demotion_tracked ? clamped_external
+                                : (displaced > clamped_external ? displaced : clamped_external);
     }
 
     static size_t reduce_margin_on_reclaim(size_t margin, size_t freed_backing) noexcept {
@@ -114,6 +119,28 @@ struct CudaMoePool {
     int max_l1_slots = 0;
     int min_l1_slots = 0;
     int prefill_floor_slots = 0;
+    // Unpopulated VMM backing target expanded ahead of a multi-token prefill:
+    // live arena/weights cover [0, l1_slots), while [l1_slots, deferred_l1_slots)
+    // is pure free VMM backing that prefill windows borrow without clobbering or
+    // double-uploading live experts. Populated once by commit_deferred_regrow().
+    int deferred_l1_slots = 0;
+    // Precomputed target assignment for deferred VMM regrow so shared single-sweep
+    // prefill can D2D-capture cold experts straight from its GPU double window into
+    // non-borrowed slots [l1_slots, deferred_capture_limit_) at HBM speed.
+    std::unique_ptr<GlobalExpertArena> deferred_arena_;
+    std::vector<std::pair<int32_t, int32_t>> deferred_added_;
+    std::vector<int32_t> deferred_slot_by_gid_;
+    mutable std::vector<uint8_t> deferred_captured_;
+    int deferred_capture_limit_ = 0;
+    void clear_deferred_plan() noexcept {
+        deferred_arena_.reset();
+        deferred_added_.clear();
+        deferred_slot_by_gid_.clear();
+        deferred_captured_.clear();
+        deferred_capture_limit_ = 0;
+    }
+    void prepare_deferred_capture(int capture_limit);
+    std::function<bool(CudaContext&, bool graph)> emergency_regrow_cb;
     // Lowest slot whose mapped value pages were left available for rotation.
     // Negative means that only the range restored by a sweep may rotate.
     int host_copy_begin = -1;
@@ -181,20 +208,31 @@ struct CudaMoePool {
                         size_t unit_g_override = 0, size_t unit_u_override = 0, size_t unit_d_override = 0);
     void release_vmm_banks();
     bool has_elastic_vmm() const { return vmm_gate != nullptr && max_l1_slots > min_l1_slots; }
+    bool has_deferred_regrow() const noexcept { return deferred_l1_slots > l1_slots; }
+    int effective_l1_slots() const noexcept { return has_deferred_regrow() ? deferred_l1_slots : l1_slots; }
     size_t elastic_vram_bytes() const;
     size_t elastic_shrinkable_bytes(bool allocation_failed, bool live_pressure = false) const;
     size_t reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, size_t retry_bytes);
     size_t yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live_pressure = false);
-    size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes);
+    size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes,
+                               bool reserve_graph = false, bool defer_uploads = false);
+    bool commit_deferred_regrow(CudaContext& ctx);
+    void discard_deferred_regrow(CudaContext& ctx);
     static bool reclaim_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
                                       size_t target_kv_bytes, size_t retry_bytes, size_t extra_state_bytes);
     static bool yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
                                     size_t bytes, bool live_pressure = false);
     static bool regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
-                                     size_t kv_reserved_bytes, size_t grow_bytes);
+                                     size_t kv_reserved_bytes, size_t grow_bytes,
+                                     bool reserve_graph = false, bool defer_uploads = false);
     size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }
     std::shared_ptr<CudaExpertCache> readonly_cache;
     void append_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&, int expert, int slot) const;
+    void upload_experts_tiered(std::span<const std::pair<int32_t, int32_t>> slot_gids,
+                               int capacity, cudaStream_t stream,
+                               ExpertUploadPhase phase,
+                               const CudaSharedExpertPrefill* shared = nullptr) const;
+    void sync_slot_maps(CudaContext& ctx, int new_slots);
 
     void on_layer_step_begin(int pool_layer, cudaStream_t stream);
     void drain_swaps(cudaStream_t stream);
@@ -325,6 +363,7 @@ struct CudaMoePool {
     // pending commit list until its DMA completion event has been recorded.
     bool decode_upload_queued_ = false;
     bool prefill_sync_pending_ = false;
+    bool pinned_l2_prefill_held_ = false;
     int restored_tail_begin_ = 0;
     bool decode_upload_submitted(bool wait);
     void issue_decode_upload();
