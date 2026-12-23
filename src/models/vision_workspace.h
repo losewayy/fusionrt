@@ -118,6 +118,17 @@ struct Requirements {
         }
         return best;
     }
+
+    // A score tile with head_dim queries uses exactly one image frame:
+    // head_dim * heads * keys floats. Reuse the same space for projections.
+    // Never evict experts or reduce the image budget for this optional tile.
+    Plan for_attention(size_t available, size_t budget, Plan minimum) const {
+        if (frames < attention_frames || temporary[attention_frames] >= frame_bytes) return minimum;
+        auto preferred = *this;
+        preferred.stage(attention_frames, frame_bytes);
+        const auto tiled = preferred.plan(available);
+        return tiled.extra_bytes <= budget ? tiled : minimum;
+    }
 };
 
 inline Requirements requirements(const auto& w, int gx, int gy) {

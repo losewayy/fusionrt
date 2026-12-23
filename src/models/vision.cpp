@@ -491,7 +491,7 @@ struct VisionMemoryShortfall : std::runtime_error {
     size_t deficit;
 };
 
-void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_reserve_bytes,
+size_t require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_reserve_bytes,
                            const char* allocation, bool tight_budget = false) {
     const auto memory = sample_cuda_memory(ctx, true);
     const size_t headroom = memory.headroom();
@@ -505,7 +505,7 @@ void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_res
         : headroom - std::min(headroom, margin);
     if (profile_headroom) available = std::min(available, *profile_headroom);
     const size_t usable = available - std::min(available, generation_reserve_bytes);
-    if (bytes <= usable) return;
+    if (bytes <= usable) return usable;
     // When usable is saturated at zero, the shortage also includes any
     // outstanding reserve and WDDM debt. Return that space before retrying.
     const size_t cushion = tight_budget && memory.nvml_free && !profile_headroom
@@ -937,7 +937,8 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     auto restore = scratch.scoped_rewind();
     namespace ws = vision_workspace;
     const auto need = ws::requirements(w, gx, gy);
-    const auto plan = need.plan(ws::remaining(scratch));
+    const auto available = ws::remaining(scratch);
+    const auto minimum = need.plan(available);
     CudaArena extra;
     CudaArena::BorrowedScope redirect;
     auto alloc = [&](int n, int d) { return scratch.alloc_tensor({n, d}, DType::F32); };
@@ -987,14 +988,15 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         throw std::overflow_error("DeepStack embedding size overflow");
     const auto output_bytes = feature_bytes * outputs;
     const bool reuse = cache && (cache_verified ? cache->matches_encoder(*this) : cache->matches(*this, image));
-    require_vision_memory(ctx, fit_offload::add(output_bytes, reuse ? 0 : plan.extra_bytes), generation_reserve_bytes,
-                          "Image embeddings and vision workspace", true);
+    const auto budget = require_vision_memory(ctx, fit_offload::add(output_bytes, reuse ? 0 : minimum.extra_bytes),
+        generation_reserve_bytes, "Image embeddings and vision workspace", true);
     output.storage->init(output_bytes);
     output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
     if (reuse) {
         cache->restore(ctx, output);
         return output;
     }
+    const auto plan = need.for_attention(available, budget - output_bytes, minimum);
     if (plan.extra_bytes) extra.init(plan.extra_bytes);
     auto& separate = plan.redirect_scratch ? scratch : extra;
     std::array<Tensor, ws::attention_frames> reserved;
