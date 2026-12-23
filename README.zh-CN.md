@@ -54,7 +54,7 @@ CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本
 
 生成中断后，请重新发送完整提示。CUDA 和 Vulkan 可以复用已缓存的文本前缀。若要续写部分回答，请把已收到的内容放回输入。详见[断开生成后重试](docs/CLI_GUIDE.md#断开生成后重试)。
 
-启动 `serve --slots 4` 后，查看 `GET /health` 的 `scheduler_slots` 确认实际并发上限。CUDA 请求日志中的 `fused_decode_steps` 大于零表示该请求参与过融合解码。Vulkan 的额外槽位用于缓存前缀。详见[多槽调度与前缀复用](docs/CLI_GUIDE.md#多槽调度与前缀复用)。
+启动 `serve --slots 4` 后，查看 `GET /health` 的 `scheduler_slots` 确认实际并发上限。CUDA 请求按需从共享 KV 池取页。空间不足时，后来的请求可能暂停，让较早的请求先完成。请求日志中的 `fused_decode_steps` 大于零表示该请求参与过融合解码。Vulkan 的额外槽位用于缓存前缀。详见[多槽调度与前缀复用](docs/CLI_GUIDE.md#多槽调度与前缀复用)。
 
 使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
 

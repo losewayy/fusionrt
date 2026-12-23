@@ -1850,15 +1850,19 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     // A failed unpin must not leave an address registered after freeing
     // its backing allocation, even on the full-slab eviction path.
     const auto pins_before_trim = cuda_pinned_host_usage().live_bytes;
-    budget->unregister_pages = [](void*) { return cudaErrorUnknown; };
-    available.store(0);
-    require(!l2.trim_if_pressured() && l2.ready_slots() == kCandExperts &&
+    int refused = 0;
+    budget->unregister_pages = [&](void*) {
+        ++refused;
+        return cudaErrorUnknown;
+    };
+    // A live zero means "unavailable reading". Explicit injection must
+    // reach the driver path even for a simulated zero available bytes.
+    require(!l2.trim_if_pressured(0, true) && refused == 1 && l2.ready_slots() == kCandExperts &&
             budget->resident.load() == resident && cuda_pinned_host_usage().live_bytes == pins_before_trim,
             "A refused unpin must retain the complete allocation and both memory charges");
     for (const auto& c : cands)
         require(l2.ptr(c.pl, c.e, 2, nullptr, true), "A refused unpin must keep DMA lookups valid");
     budget->unregister_pages = cuda_host_unregister;
-    available.store(recovered);
     if (floor > anon_floor) {
         available.store(floor - 1);
         require(l2.maintenance_due() && !l2.trim_if_pressured() &&
@@ -1867,6 +1871,9 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
                 "Moderate pressure must undo a registration without discarding expert data");
         available.store(recovered);
     }
+    require(l2.trim_if_pressured(0, true) > 0 &&
+            cuda_pinned_host_usage().live_bytes == live_pins,
+            "A retry must release the previously refused registrations");
     l2.release();
     require(!budget->workers.load() && !budget->resident.load() &&
             cuda_pinned_host_usage().live_bytes == live_pins, "Pageable recovery leaked its budget");

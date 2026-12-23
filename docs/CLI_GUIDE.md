@@ -18,7 +18,7 @@ FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过�
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启。CUDA 下热专家可借用空闲显存；KV 和稀疏注意力索引增长时按实际映射页归还。WDDM 下普通解码和投机验证都检查显存压力 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
-| **弹性主机二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；双层弹性主机 L2（不可分页 DMA 锁页 slab + 仅用于补齐真实冷专家的可分页 CPU-L2 层）按实时可用内存分配并走 Direct I/O，配合 L1↔L2 换出回收；两层均受 `--ram-reserve-mib` 下限约束，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
+| **弹性主机二级缓存（`--pin-l2`）** | CUDA 混合 MoE 默认 `auto`。冷专家优先放入可供 DMA 读取的锁页内存，其余可用普通内存补足。只读专家池会在内存紧张时回收缓存，也会在后续请求或解码过程中尝试补回 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
 | **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
@@ -83,6 +83,8 @@ Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler
 例如，重复发送同一条提示时，若 `cached_tokens == prompt_tokens` 且 `prefilled_tokens == 0`，说明无需重新预填。恢复状态仍可能花费时间，已完成请求此时会省略 `prefill_tok_s`。只追加少量词元时，固定开销对预填速率影响很大；比较续聊体验时请在相同历史和相同追加内容下看首词耗时。
 
 CUDA 多槽共用一个 KV 池。`--max-seq` 限制每条会话的长度，`--kv-vram-mb` 限制整个池的显存用量。预算自动且权重全部驻留时，引擎可用放置权重后剩余的显存增加池容量，最多为每槽容纳一条完整上下文。启动日志的 `pool_budget_bytes` 是上限，实际按需分配。用 `/health` 的 `kv_vram_budget_bytes` 和 `kv_reserved_bytes` 分别查看当前池的预算与已分配量。预算为零表示没有单独设限或模型尚未加载。
+
+多个请求不必各自预留整条上下文。CUDA 随生成进度按页扩容。空间不足时，较早的请求优先推进；后来的请求可能暂停。引擎会先为无法重算的状态留出后备页，必要时用已有词元重建可回放的文本状态，不会再次采样或向客户端重复发送已生成的内容。并发请求可能轮流推进，只有 `fused_decode_steps` 才能确认共享了解码计算。
 
 即使提示完全命中，切换会话时也可能需要把页搬回显存。`host_kv_pages` 和 `nvme_kv_pages` 是当前页数。要判断期间是否发生换页，可比较同一池两次 `/health` 中的 `kv_page_ins` 和 `kv_page_outs`。两者累计成功换入和换出显存的物理页数，共享页换出一次只计一页，双向交换各计一次。计数在池释放时归零，不统计持久化前缀导入。
 
@@ -225,7 +227,7 @@ Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮�
 | `--elastic-vram` / `--no-elastic-vram` | 开启 | CUDA 按实际映射页在多个专家池间分配可借显存。WDDM 下在请求边界、首次解码、跨入新 KV 页及图捕获前检查余量。出现本地显存降级时，优先归还有主机副本的专家占用，避免立即借回刚释放的空间。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
 | `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
-| `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用。`serve` 未显式传 `--host-kv-mb` 时按空闲内存自适应：扣除 CPU 常驻权重与安全余量 `max(4 GiB, 15% 总内存)` 后，取剩余的一半（上限 12 GiB）作主机缓存，按 75%/25% 分给 KV 溢出与递归状态检查点；锁页内存不超过可用内存的 25%，超出部分回落为可分页内存。显式 `--host-kv-mb` 优先级最高，完全绕过自适应 |
+| `--kv-vram-mb` / `--host-kv-mb` | 默认自动（CUDA `serve`） | 显存 KV 池 / 主机 KV 分页的预算，单位 MiB | 省略 `--host-kv-mb` 时，按权重加载方式、可用内存、预留量、上下文和锁页余量规划。递归状态按快照需求分配，必要快照可以借用未占用的自动 KV 预算。显式传值固定主机 KV 预算，`--host-kv-mb 0` 关闭主机 KV 分页，不会关闭前缀缓存 |
 | `--gdn-state-dtype` | `fp32` | GDN 递归状态存储精度：`fp32`、`bf16` | 仅 CUDA。`bf16` 把递归状态显存砍半（多槽并发收益翻倍）；内部递推仍严格 FP32 累加，仅写回时单次 RNE 舍入。BF16 状态下预填走逐 token 通用路径（chunked 快路径与 r1 寄存器路径自动禁用），与 `--block-diffusion` 互斥。长程数值质量建议先用 `kernprobe quality-diff` 对拍后再启用 |
 
 #### 按需加载和空闲释放（CUDA serve）
@@ -316,7 +318,7 @@ HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `a
 
 | 要确认的问题 | 读取方式 |
 |---|---|
-| 处理这条请求时还在预热吗？ | CUDA 启用锁页 L2 时，`warmup_at_start` 在请求出队、模型加载完成后、处理图像和预填前记录一次。`pinned_l2_active` 为真表示当时仍在预热。用 `pinned_l2_slots` 和 `pinned_l2_target_slots` 查看已填槽位和目标槽位。`progress` 表示预热进度，专家命中率需另查。请求结束后可在 `/v1/telemetry` 的 `recent` 中查看同一快照。 |
+| 处理这条请求时还在预热吗？ | CUDA 启用锁页 L2 时，`warmup_at_start` 在请求出队、模型加载完成后、处理图像和预填前记录一次。`pinned_l2_active` 为真表示当时仍有后台任务在填充缓存或注册锁页。启动时没有空间的只读专家池，后续也能尝试补齐；预热完成后槽位数仍可能变化。用 `pinned_l2_slots` 和 `pinned_l2_target_slots` 查看已填槽位和目标槽位。`progress` 表示预热进度，专家命中率需另查。请求结束后可在 `/v1/telemetry` 的 `recent` 中查看同一快照。 |
 | 草稿实际提出了多少候选？ | 查看 `spec_proposed`。大于 0 时才可用 `spec_accepted / spec_proposed` 计算接受率。短请求即使显示 `speculative_active: true`，也可能没有提案。 |
 | N-gram 已配置，为什么没有加速？ | 非流式响应的 `fusionrt_diagnostics.speculative_disabled_reason` 为 `no_proposals` 时，后端已启用 N-gram，但本次没有提出候选。若 `spec_proposed` 大于 0 且 `spec_accepted` 为 0，则候选全部被拒绝。 |
 | 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀。Vulkan 在首个输出后预填完整草稿提示，剩余输出空间不足两个词元时跳过这一步。 |
@@ -333,7 +335,7 @@ Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非�
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
 | `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
-| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的双层弹性主机 L2 缓存（不可分页 DMA 锁页 slab + 面向冷专家的可分页 CPU-L2 层，Direct I/O 直读权重，配合 L1↔L2 换出回收，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收，两层均受 `--ram-reserve-mib` 预留下限约束 |
+| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的主机专家缓存。支持 Direct I/O；普通内存可以供 CPU 读取，锁页后可直接传给 GPU | `0` 或 `--no-pin-l2` 关闭。正数是各池共享的容量上限。两层都遵守 `--ram-reserve-mib`；在 WDDM 上，锁页还需为 KV、检查点及换页暂存区留出尚未兑现的额度 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
 | `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹，summary 行含路由熵 `H`、`unique_experts` 与 `expert_coverage` | 仅离线采样用，开启会关闭连续合批。采集热度表务必配合采样解码（`run` 传 `--temp 1.0`，`serve` 请求带 `temperature 1.0`）：默认 greedy（temp 0）会循环复读，制造假高命中率误导 `--moe-route-profile` 排布；temp 0 时 CLI 会打印提示 |
 
