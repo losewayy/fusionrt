@@ -29,6 +29,21 @@
 4. 等工作量下预填速度用实际预填量除以预填耗时；逐词解码从首词之后计，单输出不报解码速度。分别列首字、预填、解码、客户端总耗时和缓存情况。用总量除以总耗时汇总吞吐。不要用主频归一化、恢复比例、峰值或跨任务平均抵消退化。
 5. 逐项报告请求成功、所选路径、完整性、可见答案或工具调用、答案正确性、性能可比性。仅有思考或截断不能算任务正确。未评价写明，缺字段不可填零。新增复杂度的纯性能改动还须证明端到端收益稳定且至少为 3%；这不是退化容忍度。
 
+## 任务是否完成，花了多久？
+
+从实际客户端发出首个请求开始，计到取得可用结果为止，包括排队、思考、工具往返和重试。用预先约定的判据验收，例如代码通过指定测试、工具参数正确且执行成功、结构化结果完整且字段正确。保留日用采样、思考预算和缓存策略，报告所有尝试的成功数、总数及耗时。固定词元探针能测引擎吞吐，不能回答用户多久拿到结果。若探针截断，另开同题对照，给双方同样充足的预算并允许自然结束；保留原始记录，历史复现仍按原题原设置验收。
+
+有序 JSON 对象数组可直接离线复核。准备原始请求字节、按题意独立生成的完整答案（UTF-8 非空对象数组），以及每次运行目录中的非流式 `/v1/completions` 响应和 `evidence.json`：
+
+```sh
+python -B scripts/check_json_task.py --request build/items.request.json --expected build/items.expected.json build/A1/items.reply.json build/B1/items.reply.json build/B2/items.reply.json build/A2/items.reply.json
+python -B -m unittest discover -s tests -p test_json_task.py -v
+```
+
+每份证据含唯一 `run_id` 和 `rows`。用文件名中的任务名（例中为 `items`）及原始请求的 `body_sha256` 匹配唯一一行，核对请求 `id`、`phase=completed`、`status`（自然结束为 `completed`，触顶为 `length`）、`prompt_tokens`、`generated_tokens`，计时取客户端 `wall_ms`。建议采集时一并记录原始回复文件的 `reply_sha256`，旧记录缺此字段时无法证明回复文件未被替换。
+
+逐项检查顺序、键序、类型、数字写法和字符串值，忽略字符串外的 JSON 空白。仅完整匹配且自然结束才报 `completion_ms`。截断或违规时只数第一个错误前的完整正确对象，`prefix_objects_per_wall_s` 为该数量除以本次墙钟秒数，多次汇总用总量除以总时间。排版会改变同样词元预算能写多少对象；即使前缀全对，未闭合的数组仍不可交付。退出码 0 表示全部完成，1 表示有截断或错误，2 表示证据不合规。该检查不验证 ABBA 可比性，也不替代下方固定基线检查。
+
 ## 固定工作量的离线检查
 
 安装带 `request-replay` 的 [kernprobe](https://github.com/losewayy/kernprobe)，或将其源码根目录加入当前进程的 `PYTHONPATH`。在仓库根目录运行：
