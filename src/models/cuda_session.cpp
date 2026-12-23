@@ -7,7 +7,7 @@
 #include "../core/moe_residency.h"
 #include "../core/moe_elastic_budget.h"
 #include "fusionrt/cost_model.h"
-#include "../core/spec_cost.h"
+#include "../core/prefix_cost.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -592,7 +592,9 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool 
     const auto& hw = ctx.cost_hardware();
     const auto bytes = pages * page_bytes + snapshot_bytes;
     const auto copies = pages + (snapshot_bytes != 0);
-    const double transfer = prefix_copy_ms(bytes, copies, ctx.device_profile().pcie_d2h_gbps, hw.pcie_latency_us) +
+    const auto& profile = ctx.device_profile();
+    const double d2h_us = profile.pcie_d2h_latency_us > 0 ? profile.pcie_d2h_latency_us : hw.pcie_latency_us;
+    const double transfer = prefix_copy_ms(bytes, copies, profile.pcie_d2h_gbps, d2h_us) +
                             prefix_copy_ms(bytes, copies, hw.pcie_h2d_gbps, hw.pcie_latency_us);
     // An edit wholly inside the shared tail page has no private suffix
     // pages to save. Without timings, use a complete page as the unit of work.

@@ -18,7 +18,7 @@
 #include "../core/moe_residency.h"
 #include "../core/moe_elastic_budget.h"
 #include "../core/moe_route_trace.h"
-#include "../core/spec_cost.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/sampler.h"
 #include "fusionrt/vision.h"
 

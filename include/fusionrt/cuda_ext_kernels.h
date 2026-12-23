@@ -1,7 +1,8 @@
 #pragma once
 
 #ifdef FUSIONRT_ENABLE_CUDA
-#include "fusionrt/cuda_context.h"
+#include <cuda_runtime.h>
+#include "fusionrt/cuda/kv_view.h"
 #include "fusionrt/tensor.h"
 #include <cstdint>
 

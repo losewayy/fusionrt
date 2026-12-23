@@ -1,4 +1,5 @@
 #include "cuda_placement.h"
+#include "fusionrt/cost_model.h"
 #include "loop_plan.h"
 #include "cuda_weight_layout.h"
 #include "cuda_expert_cache.h"

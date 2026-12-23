@@ -1,4 +1,5 @@
 #include "cuda_shared_expert_prefill.h"
+#include "fusionrt/cost_model.h"
 
 #include "../core/moe_window_layout.h"
 #include "../core/elastic_working_set.h"

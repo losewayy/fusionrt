@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "fusionrt/cost_model.h"
 #include "cuda_memory_budget.h"
 #include "cuda_dma_coalesce.h"
 #include "cuda_moe_async_dispatcher.h"

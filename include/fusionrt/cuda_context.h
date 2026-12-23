@@ -1,7 +1,7 @@
 #pragma once
 
 #include "fusionrt/arena_mark.h"
-#include "fusionrt/cost_model.h"
+#include "fusionrt/cost_hardware.h"
 #include "fusionrt/cuda/check.h"
 #include "fusionrt/cuda/kv_view.h"
 #include "fusionrt/cuda_host_memory.h"

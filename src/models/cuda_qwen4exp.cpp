@@ -1,4 +1,5 @@
 #include "cuda_qwen4exp.h"
+#include "fusionrt/cost_model.h"
 #include "cuda_deepseek_v4.h"
 #include "../cuda/matmul/prompt_panels.h"
 #include <climits>

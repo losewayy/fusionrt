@@ -1,4 +1,5 @@
 #include "fusionrt/bench.h"
+#include "fusionrt/cost_model.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_kernels.h"

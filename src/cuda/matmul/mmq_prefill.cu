@@ -1,4 +1,5 @@
 #include "../context_id.h"
+#include "fusionrt/cost_model.h"
 #include "weight_tiles.cuh"
 #include "matrix_grid.cuh"
 #include "mmq_stream_k.cuh"

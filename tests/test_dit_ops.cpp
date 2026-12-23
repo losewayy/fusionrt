@@ -1,6 +1,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 
 #include "fusionrt/dit_ops.h"
+#include "fusionrt/cost_model.h"
 
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/weight_codec.h"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fusionrt/cost_model.h"
+#include "fusionrt/cost_hardware.h"
 
 #include <cuda_runtime_api.h>
 

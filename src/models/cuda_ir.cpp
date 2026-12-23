@@ -1,4 +1,5 @@
 #include "cuda_ir.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_ext_kernels.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/epilogue/loop_ops.h"

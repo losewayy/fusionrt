@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fusionrt/cuda_context.h"
+#include <cuda_runtime.h>
 #include "fusionrt/quant_basis.h"
 #include "fusionrt/tensor.h"
 

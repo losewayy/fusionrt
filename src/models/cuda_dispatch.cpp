@@ -1,4 +1,5 @@
 #include "cuda_ir.h"
+#include "fusionrt/cost_model.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_profile.h"
 #include "fusionrt/model_types.h"

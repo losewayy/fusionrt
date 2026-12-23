@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_weights.h"
+#include "fusionrt/cost_model.h"
 #include "model_loader.h"
 #include "../core/global_expert_arena.h"
 #include "fusionrt/json.h"

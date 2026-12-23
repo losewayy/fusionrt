@@ -43,3 +43,40 @@ jobs:
           -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"
       - name: Build CUDA targets (sm_80..sm_120)
         run: cmake --build build-cuda -j 4
+
+  ops-only-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build cmake
+      - name: Configure ops-only build
+        run: >
+          cmake -S . -B build-ops -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DFUSIONRT_BUILD_OPS_ONLY=ON
+          -DFUSIONRT_ENABLE_CUDA=OFF
+          -DFUSIONRT_ENABLE_VULKAN=OFF
+          -DFUSIONRT_BUILD_CLI=OFF
+          -DFUSIONRT_BUILD_TESTS=OFF
+      - name: Build fusionrt_ops
+        run: cmake --build build-ops -j 4
+
+  vulkan-build-and-spirv-val:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan and shader validation tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev glslc spirv-tools
+      - name: Configure Vulkan build
+        run: >
+          cmake -S . -B build-vulkan -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DFUSIONRT_ENABLE_CUDA=OFF
+          -DFUSIONRT_ENABLE_VULKAN=ON
+      - name: Build Vulkan targets and shaders
+        run: cmake --build build-vulkan -j 4
+      - name: Verify SPIR-V shaders were built
+        run: test -n "$(find build-vulkan/shaders -name '*.spv' -print -quit)"
+      - name: Run CPU and SPIR-V validation tests
+        run: ctest --test-dir build-vulkan -L cpu --output-on-failure

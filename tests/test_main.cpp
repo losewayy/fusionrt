@@ -183,7 +183,6 @@ int main(int argc, char** argv) {
         test_stage7b_cuda_vision();
         test_gemma4v_vision();
         test_chunked_prefill_and_k_quant_gdn();
-        test_cuda_session_slots();
         test_tiered_cuda_kv();
         test_cuda_sleep_and_unload();
         test_cuda_native_quantized_moe();

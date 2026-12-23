@@ -1,6 +1,7 @@
 #pragma once
 
 #include "expert_store.h"
+#include "fusionrt/cost_model.h"
 #include "model_loader.h"
 #include "vulkan_weights.h"
 #include "fusionrt/vulkan_dispatch.h"

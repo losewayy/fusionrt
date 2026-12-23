@@ -132,6 +132,7 @@ add_library(fusionrt_ops STATIC
     src/core/cpu_moe_repack.cpp
     src/core/json.cpp
     src/core/device_profile.cpp
+    src/core/host_memory.cpp
     src/core/ngram_table.cpp
     src/core/sam_draft.cpp
     src/core/global_expert_arena.cpp
@@ -677,7 +678,7 @@ if(FUSIONRT_BUILD_TESTS)
         endforeach()
     endif()
     # Standalone planner tests never link a backend or initialize a device.
-    add_executable(fusionrt_fit_tests tests/test_fit_offload.cpp)
+    add_executable(fusionrt_fit_tests tests/test_fit_offload.cpp src/core/host_memory.cpp)
     target_include_directories(fusionrt_fit_tests PRIVATE include)
     add_test(NAME fusionrt_fit_cpu COMMAND fusionrt_fit_tests)
     set_tests_properties(fusionrt_fit_cpu PROPERTIES LABELS cpu)
@@ -773,6 +774,11 @@ if(FUSIONRT_BUILD_TESTS)
         )
     endif()
     add_test(NAME fusionrt_cpp_suite COMMAND fusionrt_tests)
+    if(FUSIONRT_ENABLE_CUDA OR FUSIONRT_ENABLE_VULKAN)
+        set_tests_properties(fusionrt_cpp_suite PROPERTIES LABELS gpu TIMEOUT 300)
+    else()
+        set_tests_properties(fusionrt_cpp_suite PROPERTIES LABELS cpu TIMEOUT 300)
+    endif()
     if(FUSIONRT_ENABLE_CUDA)
         add_test(NAME fusionrt_cuda_session_slots COMMAND fusionrt_tests --cuda-session-slots)
         set_tests_properties(fusionrt_cuda_session_slots PROPERTIES LABELS gpu TIMEOUT 180)
@@ -780,6 +786,8 @@ if(FUSIONRT_BUILD_TESTS)
         set_tests_properties(fusionrt_qwen4exp_ops PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
     endif()
     if(FUSIONRT_ENABLE_VULKAN)
+        add_test(NAME fusionrt_vulkan_q4k_int8 COMMAND fusionrt_tests --vulkan-q4k-int8)
+        set_tests_properties(fusionrt_vulkan_q4k_int8 PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
         add_test(NAME fusionrt_vulkan_moe_store COMMAND fusionrt_tests --vulkan-moe-store)
         set_tests_properties(fusionrt_vulkan_moe_store PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
         add_test(NAME fusionrt_vulkan_moe_prefill COMMAND fusionrt_tests --vulkan-moe-prefill)

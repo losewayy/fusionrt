@@ -1,8 +1,17 @@
 #include "flash_attention_impl.cuh"
+#include "fusionrt/cost_model.h"
 
 namespace fusionrt::cuda_ops {
 
 namespace {
+inline int gqa_effective_decode_splits(int visible, int kv_heads, int max_splits, bool fixed_splits,
+                                       int tile, int length) {
+    if (tile == 32) return select_decode_splits({}, visible, kv_heads, max_splits, true);
+    if (fixed_splits) return max_splits;
+    const int populated = visible > 0 ? (length - 1) / tile - (length - visible) / tile + 1 : 1;
+    return std::min(populated, select_decode_splits({}, visible, kv_heads, max_splits));
+}
+
 template <bool Quantized, bool Batched = false>
 __global__ void k_gqa_splitk_reduce(
     const float* __restrict__ partial_out,

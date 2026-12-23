@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include "fusionrt/model_types.h"
+#include "fusionrt/cost_model.h"
 #include "cuda_prefix.h"
 #include "kv_disk_cache.h"
 #include "fusionrt/nvme_blob_store.h"

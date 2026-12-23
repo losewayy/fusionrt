@@ -1,4 +1,5 @@
 #include "cuda_ple_upload.h"
+#include "fusionrt/cost_model.h"
 #include "expert_store.h"
 #include "cuda_weights.h"
 #include "fusionrt/elastic_host_memory.h"

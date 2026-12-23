@@ -1,4 +1,5 @@
 #include "expert_store.h"
+#include "fusionrt/cost_model.h"
 #include "vulkan_weights.h"
 #include "vulkan_session.h"
 #include "vulkan_spec_moe.h"

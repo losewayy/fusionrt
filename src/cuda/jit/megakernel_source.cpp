@@ -1,6 +1,7 @@
 #include "megakernel_jit.h"
 #include "decode_primitives.h"
 #include "../sequence/flash_attention.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_context.h"
 
 #include <sstream>

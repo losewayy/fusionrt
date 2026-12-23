@@ -1,5 +1,6 @@
 #include "megakernel_jit.h"
 #include "nvrtc_jit_cache.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_context.h"
 
 #include <algorithm>

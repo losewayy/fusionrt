@@ -1,4 +1,5 @@
 #include "moe_grouped_mmq.cuh"
+#include "fusionrt/cost_model.h"
 #include "moe_window_mmq.h"
 #include "fusionrt/weight_codec.h"
 #include "nvfp4_sm120.cuh"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fusionrt/cost_hardware.h"
 #include "fusionrt/device_profile.h"
 #include "fusionrt/types.h"
 
@@ -11,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -21,16 +21,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 
 namespace fusionrt {
 
@@ -44,59 +34,6 @@ constexpr size_t wddm_model_available(size_t budget, size_t usage, size_t reclai
     usage -= std::min(usage, reclaimable);
     return resident_limit - std::min(resident_limit, usage);
 }
-
-// --- Adaptive host KV / checkpoint cache budget ---
-
-namespace cost_detail {
-
-inline size_t host_memory_bytes(bool available) {
-#if defined(_WIN32)
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) return 0;
-    return available ? static_cast<size_t>(status.ullAvailPhys) : static_cast<size_t>(status.ullTotalPhys);
-#elif defined(__linux__)
-    std::ifstream meminfo("/proc/meminfo");
-    const std::string key = available ? "MemAvailable:" : "MemTotal:";
-    std::string line;
-    while (std::getline(meminfo, line)) {
-        if (line.compare(0, key.size(), key) != 0) continue;
-        return static_cast<size_t>(std::strtoull(line.c_str() + key.size(), nullptr, 10)) * 1024;
-    }
-    return 0;
-#else
-    (void)available;
-    return 0;
-#endif
-}
-
-}  // namespace cost_detail
-
-inline size_t query_host_available_memory_bytes() { return cost_detail::host_memory_bytes(true); }
-inline size_t query_host_total_memory_bytes() { return cost_detail::host_memory_bytes(false); }
-
-struct HostCacheBudget {
-    size_t kv_bytes = 0;
-    size_t checkpoint_bytes = 0;
-    size_t pinned_bytes = 0;  // Pinned ceiling; the remainder falls back to pageable memory.
-    size_t pageable_spare = 0;  // Unassigned cache space, never an additional pin reservation.
-};
-
-struct CostHardware {
-    int sm_count = 0;
-    double hbm_bw_gbps = 0;
-    double int8_tc_tflops = 0;
-    double fp16_tc_tflops = 0;
-    size_t l2_bytes = 0;
-    double cpu_q4_gemv_gbps = 0;
-    double pcie_h2d_gbps = 0;
-    double pcie_latency_us = 0;
-    double l2_bw_gbps = 0;
-    double sm_clock_ghz = 0;
-    int shared_bytes_per_sm = 100 * 1024;
-    int shared_bytes_per_block = 96 * 1024;
-    std::vector<MmqMeasurement> mmq_measurements{};
-};
 
 struct CudaGemvTuning {
     int warps, rows_per_warp, mmq_crossover_m;

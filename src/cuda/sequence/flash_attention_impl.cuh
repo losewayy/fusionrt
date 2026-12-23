@@ -1,7 +1,6 @@
 #pragma once
 
 #include "flash_attention.h"
-#include "fusionrt/cost_model.h"
 #include "attention_mma.cuh"
 #include "flash_attention_decode.cuh"
 
@@ -430,14 +429,6 @@ inline int gqa_decode_warps(int group, int hd) {
 inline int gqa_decode_tile(int group, int hd, int visible, int cap, DType dtype, CudaKvView cache) {
     if (gqa_long_paged_f16(group, hd, visible, cap, dtype, cache)) return 32;
     return hd == 512 ? 8 : 16;
-}
-
-inline int gqa_effective_decode_splits(int visible, int kv_heads, int max_splits, bool fixed_splits,
-                                int tile, int length) {
-    if (tile == 32) return select_decode_splits({}, visible, kv_heads, max_splits, true);
-    if (fixed_splits) return max_splits;
-    const int populated = visible > 0 ? (length - 1) / tile - (length - visible) / tile + 1 : 1;
-    return std::min(populated, select_decode_splits({}, visible, kv_heads, max_splits));
 }
 
 

@@ -1,3 +1,4 @@
+#include "fusionrt/cost_model.h"
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
 #include "fusionrt/host_checkpoint_budget.h"

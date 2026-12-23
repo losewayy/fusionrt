@@ -1,4 +1,5 @@
 #include "cuda_moe_window.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_host_memory.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
