@@ -1,184 +1,196 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="1160" viewBox="0 0 1040 1160" role="img" aria-labelledby="title desc">
-<title id="title">13-Model Short-Prompt Prefill vs llama.cpp b13467 (pp512)</title>
-<desc id="desc">bench-model / llama-bench · pp512 / tg192 · Median/mean tok/s · Higher is better</desc>
-<rect width="1040" height="1160" rx="16" fill="#0f172a"/>
-<g font-family="Segoe UI, Inter, Arial, sans-serif" fill="#f8fafc">
-<text x="36" y="44" font-size="24" font-weight="700">13-Model Short-Prompt Prefill vs llama.cpp b13467 (pp512)</text>
-<text x="36" y="70" font-size="14" fill="#94a3b8">bench-model / llama-bench · pp512 / tg192 · Windows 11 (140 W, hybrid display) · Higher is better</text>
-<rect x="36" y="88" width="12" height="12" rx="3" fill="#38bdf8"/>
-<text x="54" y="99" font-size="13" fill="#f8fafc">FusionRT CUDA</text>
-<rect x="179.4" y="88" width="12" height="12" rx="3" fill="#f59e0b"/>
-<text x="197.4" y="99" font-size="13" fill="#f8fafc">llama.cpp b13467 CUDA</text>
-<rect x="372.0" y="88" width="12" height="12" rx="3" fill="#2dd4bf"/>
-<text x="390.0" y="99" font-size="13" fill="#f8fafc">FusionRT Vulkan</text>
-<rect x="531.0" y="88" width="12" height="12" rx="3" fill="#fb923c"/>
-<text x="549.0" y="99" font-size="13" fill="#f8fafc">llama.cpp b13467 Vulkan</text>
-<rect x="36" y="116" width="968" height="1" fill="#293850"/>
-<text x="36" y="140" font-size="17" font-weight="650">Dense &amp; Hybrid Models (0.6B – 4B)</text>
-<text x="1004" y="140" font-size="13" fill="#94a3b8" text-anchor="end">Scale: 0 – 28,000 tok/s</text>
-<text x="36" y="171" font-size="14" font-weight="600">Qwen3-0.6B</text>
-<text x="36" y="188" font-size="12" fill="#94a3b8">Q4_K_M</text>
-<rect x="290" y="158" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="158" width="551.63" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="168" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">25,959.28</text>
-<rect x="290" y="173" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="173" width="422.85" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="183" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">19,898.85</text>
-<rect x="290" y="188" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="188" width="295.75" height="11" rx="3" fill="#2dd4bf"/>
-<text x="1004" y="198" font-size="12" font-weight="600" fill="#2dd4bf" text-anchor="end">13,917.43</text>
-<rect x="290" y="203" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="203" width="458.67" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="213" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">21,584.28</text>
-<text x="36" y="245" font-size="14" font-weight="600">Qwen3-0.6B</text>
-<text x="36" y="262" font-size="12" fill="#94a3b8">Q6_K</text>
-<rect x="290" y="232" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="232" width="467.68" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="242" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">22,008.44</text>
-<rect x="290" y="247" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="247" width="384.46" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="257" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">18,092.34</text>
-<rect x="290" y="262" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="262" width="279.64" height="11" rx="3" fill="#2dd4bf"/>
-<text x="1004" y="272" font-size="12" font-weight="600" fill="#2dd4bf" text-anchor="end">13,159.62</text>
-<rect x="290" y="277" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="277" width="438.79" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="287" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">20,649.12</text>
-<text x="36" y="319" font-size="14" font-weight="600">Gemma 4 E2B IT</text>
-<text x="36" y="336" font-size="12" fill="#94a3b8">Q4_K_M</text>
-<rect x="290" y="306" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="306" width="338.46" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="316" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">15,927.53</text>
-<rect x="290" y="321" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="321" width="340.02" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="331" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">16,000.74</text>
-<rect x="290" y="336" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="336" width="129.05" height="11" rx="3" fill="#2dd4bf"/>
-<text x="1004" y="346" font-size="12" font-weight="600" fill="#2dd4bf" text-anchor="end">6,072.86</text>
-<rect x="290" y="351" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="351" width="272.57" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="361" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">12,826.70</text>
-<text x="36" y="393" font-size="14" font-weight="600">Qwen3.5-2B</text>
-<text x="36" y="410" font-size="12" fill="#94a3b8">UD-Q4_K_XL</text>
-<rect x="290" y="380" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="380" width="226.42" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="390" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">10,655.26</text>
-<rect x="290" y="395" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="395" width="217.58" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="405" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">10,239.14</text>
-<rect x="290" y="410" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="420" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="425" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="425" width="210.90" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="435" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">9,924.78</text>
-<text x="36" y="467" font-size="14" font-weight="600">Qwen3.5-2B</text>
-<text x="36" y="484" font-size="12" fill="#94a3b8">Q4_K_M</text>
-<rect x="290" y="454" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="454" width="225.54" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="464" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">10,613.49</text>
-<rect x="290" y="469" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="469" width="207.42" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="479" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">9,761.08</text>
-<rect x="290" y="484" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="494" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="499" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="499" width="212.18" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="509" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">9,985.13</text>
-<text x="36" y="541" font-size="14" font-weight="600">Qwen3.5-2B</text>
-<text x="36" y="558" font-size="12" fill="#94a3b8">Q6_K</text>
-<rect x="290" y="528" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="528" width="197.86" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="538" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">9,310.97</text>
-<rect x="290" y="543" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="543" width="184.24" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="553" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">8,670.30</text>
-<rect x="290" y="558" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="568" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="573" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="573" width="204.50" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="583" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">9,623.73</text>
-<text x="36" y="615" font-size="14" font-weight="600">Gemma 4 E4B IT</text>
-<text x="36" y="632" font-size="12" fill="#94a3b8">Q4_K_M</text>
-<rect x="290" y="602" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="602" width="142.67" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="612" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">6,713.82</text>
-<rect x="290" y="617" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="617" width="134.19" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="627" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">6,315.02</text>
-<rect x="290" y="632" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="632" width="66.61" height="11" rx="3" fill="#2dd4bf"/>
-<text x="1004" y="642" font-size="12" font-weight="600" fill="#2dd4bf" text-anchor="end">3,134.79</text>
-<rect x="290" y="647" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="647" width="133.70" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="657" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">6,291.72</text>
-<text x="36" y="689" font-size="14" font-weight="600">Qwen3VL-4B Instruct</text>
-<text x="36" y="706" font-size="12" fill="#94a3b8">Q4_K_M</text>
-<rect x="290" y="676" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="676" width="103.75" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="686" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">4,882.57</text>
-<rect x="290" y="691" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="691" width="127.21" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="701" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">5,986.38</text>
-<rect x="290" y="706" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="716" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="721" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="721" width="91.82" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="731" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">4,321.12</text>
-<rect x="36" y="754" width="968" height="1" fill="#293850"/>
-<text x="36" y="782" font-size="17" font-weight="650">MoE &amp; Ultra-Low-Bit Models (27B – 35B)</text>
-<text x="1004" y="782" font-size="13" fill="#94a3b8" text-anchor="end">Scale: 0 – 1,500 tok/s</text>
-<text x="36" y="813" font-size="14" font-weight="600">Ternary Bonsai 2.5 27B</text>
-<text x="36" y="830" font-size="12" fill="#94a3b8">PTQ1_0-MTP</text>
-<rect x="290" y="800" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="800" width="520.20" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="810" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">1,311.43</text>
-<rect x="290" y="815" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="825" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<text x="36" y="865" font-size="14" font-weight="600">Qwen3.8-27B CRACK</text>
-<text x="36" y="882" font-size="12" fill="#94a3b8">IQ2_M</text>
-<rect x="290" y="852" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="852" width="385.28" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="862" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">971.30</text>
-<rect x="290" y="867" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="867" width="373.30" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="877" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">941.08</text>
-<rect x="290" y="882" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="892" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="897" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="897" width="365.09" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="907" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">920.40</text>
-<text x="36" y="939" font-size="14" font-weight="600">Qwen4-35B-A3B</text>
-<text x="36" y="956" font-size="12" fill="#94a3b8">NVFP4 (cold)</text>
-<rect x="290" y="926" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="926" width="309.42" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="936" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">780.05</text>
-<rect x="290" y="941" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="951" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<text x="36" y="991" font-size="14" font-weight="600">Clover-35B-A3B</text>
-<text x="36" y="1008" font-size="12" fill="#94a3b8">AD-IQ3_S/XXS</text>
-<rect x="290" y="978" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="978" width="231.17" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="988" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">582.77</text>
-<rect x="290" y="993" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="993" width="395.62" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="1003" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">997.35</text>
-<rect x="290" y="1008" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="1018" font-size="11.5" fill="#94a3b8" text-anchor="end">OOM</text>
-<rect x="290" y="1023" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="1023" width="271.53" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="1033" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">684.53</text>
-<text x="36" y="1065" font-size="14" font-weight="600">Qwen4-35B-A3B</text>
-<text x="36" y="1082" font-size="12" fill="#94a3b8">UD-Q4_K_M (cold)</text>
-<rect x="290" y="1052" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="1052" width="61.10" height="11" rx="3" fill="#38bdf8"/>
-<text x="1004" y="1062" font-size="12" font-weight="600" fill="#38bdf8" text-anchor="end">154.04</text>
-<rect x="290" y="1067" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="1067" width="149.46" height="11" rx="3" fill="#f59e0b"/>
-<text x="1004" y="1077" font-size="12" font-weight="600" fill="#f59e0b" text-anchor="end">376.80</text>
-<rect x="290" y="1082" width="595" height="11" rx="3" fill="#23324a"/>
-<text x="1004" y="1092" font-size="11.5" fill="#94a3b8" text-anchor="end">Unsupported</text>
-<rect x="290" y="1097" width="595" height="11" rx="3" fill="#23324a"/>
-<rect x="290" y="1097" width="96.62" height="11" rx="3" fill="#fb923c"/>
-<text x="1004" y="1107" font-size="12" font-weight="600" fill="#fb923c" text-anchor="end">243.57</text>
-<text x="36" y="1142" font-size="12" fill="#94a3b8">RTX 5070 Ti Laptop 12 GB · Vulkan pinned to nv-vk64.json (dGPU) · Each panel uses its own horizontal scale.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1152 1211" width="1152" height="1211" role="img" aria-labelledby="title desc">
+<title id="title">Prefill throughput   /   512 input tokens</title><desc id="desc">Direct benchmarks    ·    No external draft    ·    llama.cpp b13683    ·    See the server tests for tuned MoE caching</desc>
+<rect x="0" y="0" width="1152.0" height="1211" rx="18" fill="#f8fafb"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="30" y="36" text-anchor="start" font-size="16" font-weight="650" fill="#455e71">FUSIONRT     /     RTX 5070 Ti LAPTOP     ·     12 GB     ·     WINDOWS 11     /     DEC 2026</text>
+<text x="30" y="81" text-anchor="start" font-size="32" font-weight="700" fill="#142e3b">Prefill throughput   /   512 input tokens</text>
+<text x="30" y="113" text-anchor="start" font-size="18" font-weight="500" fill="#455e71">Direct benchmarks    ·    No external draft    ·    llama.cpp b13683    ·    See the server tests for tuned MoE caching</text>
+<rect x="285" y="139" width="5.0" height="19" rx="2" fill="#047761"/>
+<text x="296" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#047761">FusionRT CUDA</text>
+<rect x="497" y="139" width="5.0" height="19" rx="2" fill="#2e5db1"/>
+<text x="508" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#2e5db1">llama.cpp CUDA</text>
+<rect x="708" y="139" width="5.0" height="19" rx="2" fill="#7650ad"/>
+<text x="719" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#7650ad">FusionRT Vulkan</text>
+<rect x="920" y="139" width="5.0" height="19" rx="2" fill="#ad4c21"/>
+<text x="931" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#ad4c21">llama.cpp Vulkan</text>
+<rect x="14" y="171" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="198" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Clover 35B A3B</text>
+<text x="30" y="220" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">AD-IQ3_S / IQ3_XXS</text>
+<text x="285" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#047761">448.3</text>
+<rect x="285" y="213" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="213" width="96.4" height="9" rx="4" fill="#047761"/>
+<text x="497" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">854.6</text>
+<rect x="497" y="213" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="213" width="183.8" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">346.5</text>
+<rect x="920" y="213" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="213" width="74.5" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="268" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Gemma 4 E2B IT</text>
+<text x="30" y="290" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q4_K_M</text>
+<text x="285" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#047761">22,926.6</text>
+<rect x="285" y="283" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="283" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">21,036.4</text>
+<rect x="497" y="283" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="283" width="168.6" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">5,935.7</text>
+<rect x="708" y="283" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="283" width="47.6" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">21,707.8</text>
+<rect x="920" y="283" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="283" width="174.0" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="311" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="338" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Gemma 4 E4B IT</text>
+<text x="30" y="360" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q4_K_M</text>
+<text x="285" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#047761">9,951.0</text>
+<rect x="285" y="353" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="353" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">9,298.8</text>
+<rect x="497" y="353" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="353" width="171.7" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">3,797.1</text>
+<rect x="708" y="353" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="353" width="70.1" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">9,629.0</text>
+<rect x="920" y="353" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="353" width="177.8" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="408" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3 0.6B</text>
+<text x="30" y="430" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q4_K_M</text>
+<text x="285" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#047761">42,652.4</text>
+<rect x="285" y="423" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="423" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">30,669.0</text>
+<rect x="497" y="423" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="423" width="132.1" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">21,221.7</text>
+<rect x="708" y="423" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="423" width="91.4" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">31,464.6</text>
+<rect x="920" y="423" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="423" width="135.6" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="451" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="478" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3 0.6B</text>
+<text x="30" y="500" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q6_K</text>
+<text x="285" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#047761">35,359.5</text>
+<rect x="285" y="493" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="493" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">28,401.2</text>
+<rect x="497" y="493" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="493" width="147.6" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">19,275.6</text>
+<rect x="708" y="493" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="493" width="100.2" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">30,161.5</text>
+<rect x="920" y="493" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="493" width="156.7" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="548" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3.5 2B</text>
+<text x="30" y="570" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q4_K_M</text>
+<text x="285" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#047761">16,674.6</text>
+<rect x="285" y="563" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="563" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">16,235.2</text>
+<rect x="497" y="563" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="563" width="178.9" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">11,055.9</text>
+<rect x="708" y="563" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="563" width="121.8" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">16,155.6</text>
+<rect x="920" y="563" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="563" width="178.0" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="591" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="618" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3.5 2B</text>
+<text x="30" y="640" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q6_K</text>
+<text x="285" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#047761">13,976.6</text>
+<rect x="285" y="633" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="633" width="178.0" height="9" rx="4" fill="#047761"/>
+<text x="497" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">14,205.6</text>
+<rect x="497" y="633" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="633" width="180.9" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">9,769.1</text>
+<rect x="708" y="633" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="633" width="124.4" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">14,428.5</text>
+<rect x="920" y="633" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="633" width="183.8" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="688" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3.5 2B</text>
+<text x="30" y="710" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">UD-Q4_K_XL</text>
+<text x="285" y="689" text-anchor="start" font-size="20" font-weight="640" fill="#047761">16,091.8</text>
+<rect x="285" y="703" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="703" width="181.4" height="9" rx="4" fill="#047761"/>
+<text x="497" y="689" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">16,303.0</text>
+<rect x="497" y="703" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="703" width="183.8" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="689" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">7,288.6</text>
+<rect x="708" y="703" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="703" width="82.1" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="689" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">15,162.0</text>
+<rect x="920" y="703" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="703" width="170.9" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="731" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="758" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3.8 27B CRACK</text>
+<text x="30" y="780" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">IQ2_M</text>
+<text x="285" y="759" text-anchor="start" font-size="20" font-weight="640" fill="#047761">1,001.8</text>
+<rect x="285" y="773" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="773" width="144.6" height="9" rx="4" fill="#047761"/>
+<text x="497" y="759" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">1,272.8</text>
+<rect x="497" y="773" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="773" width="183.8" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="759" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="759" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">449.6</text>
+<rect x="920" y="773" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="773" width="64.9" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="828" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen3 VL 4B</text>
+<text x="30" y="850" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Q4_K_M</text>
+<text x="285" y="829" text-anchor="start" font-size="20" font-weight="640" fill="#047761">7,316.3</text>
+<rect x="285" y="843" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="843" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="829" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">7,031.1</text>
+<rect x="497" y="843" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="843" width="176.6" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="829" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="829" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">6,865.3</text>
+<rect x="920" y="843" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="843" width="172.4" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="871" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="898" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen4 35B A3B</text>
+<text x="30" y="920" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">UD-Q4_K_M</text>
+<text x="285" y="899" text-anchor="start" font-size="20" font-weight="640" fill="#047761">157.1</text>
+<rect x="285" y="913" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="913" width="76.2" height="9" rx="4" fill="#047761"/>
+<text x="497" y="899" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">378.7</text>
+<rect x="497" y="913" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="497" y="913" width="183.8" height="9" rx="4" fill="#2e5db1"/>
+<text x="708" y="899" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="899" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">261.9</text>
+<rect x="920" y="913" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="920" y="913" width="127.1" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="968" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen4 35B A3B</text>
+<text x="30" y="990" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">RadixArk NVFP4</text>
+<text x="285" y="969" text-anchor="start" font-size="20" font-weight="640" fill="#047761">714.2</text>
+<rect x="285" y="983" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="983" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="969" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="708" y="969" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="969" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<rect x="14" y="1011" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="1038" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Qwen4 ThinkingCap</text>
+<text x="30" y="1060" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">NVFP4</text>
+<text x="285" y="1039" text-anchor="start" font-size="20" font-weight="640" fill="#047761">677.8</text>
+<rect x="285" y="1053" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="1053" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="1039" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="708" y="1039" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="920" y="1039" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="30" y="1108" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Bonsai 2.5 27B</text>
+<text x="30" y="1130" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">PTQ1_0</text>
+<text x="285" y="1109" text-anchor="start" font-size="20" font-weight="640" fill="#047761">1,474.3</text>
+<rect x="285" y="1123" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="285" y="1123" width="183.8" height="9" rx="4" fill="#047761"/>
+<text x="497" y="1109" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="708" y="1109" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">125.0</text>
+<rect x="708" y="1123" width="183.8" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="708" y="1123" width="15.6" height="9" rx="4" fill="#7650ad"/>
+<text x="920" y="1109" text-anchor="start" font-size="20" font-weight="640" fill="#455e71">—</text>
+<text x="30" y="1189" text-anchor="start" font-size="16" font-weight="500" fill="#455e71">Tokens/s    ·    Higher is faster    ·    Bars scaled within each row    ·    —  No comparable result</text>
 </g></svg>

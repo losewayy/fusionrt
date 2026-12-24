@@ -1,145 +1,142 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="1021" viewBox="0 0 1040 1021" role="img" aria-labelledby="title desc">
-<title id="title">Qwen4-35B-A3B 4-Engine Performance Comparison</title>
-<desc id="desc">Long-context prefill and 3-domain decode throughput on RTX 5070 Ti Laptop 12 GB in tokens per second.</desc>
-<rect width="1040" height="1021" rx="16" fill="#0f172a"/>
-<g font-family="Segoe UI, Inter, Arial, sans-serif" fill="#f8fafc">
-<text x="36" y="44" font-size="24" font-weight="700">Qwen4-35B-A3B · 4-Engine Comparison (CUDA, 12 GB VRAM)</text>
-<text x="36" y="70" font-size="14" fill="#94a3b8">RTX 5070 Ti Laptop GPU (140 W) · Windows 11 · Zero prefix cache reuse · Higher is better (tok/s)</text>
-<rect x="36.0" y="88" width="12" height="12" rx="3" fill="#38bdf8"/>
-<text x="54.0" y="99" font-size="12.2" fill="#f8fafc">FusionRT (NVFP4+DF2)</text>
-<rect x="208.0" y="88" width="12" height="12" rx="3" fill="#2dd4bf"/>
-<text x="226.0" y="99" font-size="12.2" fill="#f8fafc">FusionRT (Q4_K_M AR)</text>
-<rect x="380.0" y="88" width="12" height="12" rx="3" fill="#f59e0b"/>
-<text x="398.0" y="99" font-size="12.2" fill="#f8fafc">llama.cpp b13467 (Q4)</text>
-<rect x="558.9" y="88" width="12" height="12" rx="3" fill="#a78bfa"/>
-<text x="576.9" y="99" font-size="12.2" fill="#f8fafc">Basalt v0.9.0 (.basalt)</text>
-<rect x="751.6" y="88" width="12" height="12" rx="3" fill="#f472b6"/>
-<text x="769.6" y="99" font-size="12.2" fill="#f8fafc">Strata 0.1.84 (Q4+DF2)</text>
-<rect x="36" y="116" width="968" height="1" fill="#293850"/>
-<text x="36" y="138" font-size="17" font-weight="650">Long-Context Prefill Scaling (16K – 256K)</text>
-<text x="996" y="138" font-size="13" fill="#94a3b8" text-anchor="end">Scale: 0 – 8,000 tok/s</text>
-<line x1="360.5" y1="156" x2="360.5" y2="578" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="533.0" y1="156" x2="533.0" y2="578" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="705.5" y1="156" x2="705.5" y2="578" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="878.0" y1="156" x2="878.0" y2="578" stroke="#26364f" stroke-dasharray="3 4"/>
-<text x="36" y="198" font-size="14.5" font-weight="600">256K Prefill</text>
-<rect x="188" y="156" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="156" width="571.69" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="167" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">6,628.3</text>
-<rect x="188" y="175" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="175" width="365.17" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="186" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">4,233.9</text>
-<rect x="188" y="194" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="194" width="109.29" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="205" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">1,267.1</text>
-<rect x="188" y="213" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="213" width="550.27" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="224" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">6,380.0</text>
-<rect x="188" y="232" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="232" width="200.35" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="243" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">2,322.8</text>
-<text x="36" y="309" font-size="14.5" font-weight="600">128K Prefill</text>
-<rect x="188" y="267" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="267" width="611.87" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="278" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">7,094.1</text>
-<rect x="188" y="286" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="286" width="351.93" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="297" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">4,080.3</text>
-<rect x="188" y="305" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="305" width="124.04" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="316" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">1,438.1</text>
-<rect x="188" y="324" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="324" width="580.55" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="335" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">6,731.0</text>
-<rect x="188" y="343" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="343" width="225.55" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="354" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">2,615.0</text>
-<text x="36" y="420" font-size="14.5" font-weight="600">64K Prefill</text>
-<rect x="188" y="378" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="378" width="625.19" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="389" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">7,248.6</text>
-<rect x="188" y="397" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="397" width="330.74" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="408" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">3,834.7</text>
-<rect x="188" y="416" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="416" width="123.84" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="427" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">1,435.8</text>
-<rect x="188" y="435" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="435" width="597.71" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="446" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">6,930.0</text>
-<rect x="188" y="454" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="454" width="239.89" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="465" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">2,781.4</text>
-<text x="36" y="531" font-size="14.5" font-weight="600">16K Prefill</text>
-<rect x="188" y="489" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="489" width="584.26" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="500" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">6,774.0</text>
-<rect x="188" y="508" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="508" width="243.96" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="519" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">2,828.5</text>
-<rect x="188" y="527" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="527" width="118.21" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="538" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">1,370.5</text>
-<rect x="188" y="546" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="546" width="497.32" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="557" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">5,766.0</text>
-<rect x="188" y="565" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="565" width="231.16" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="576" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">2,680.1</text>
-<rect x="36" y="606" width="968" height="1" fill="#293850"/>
-<text x="36" y="634" font-size="17" font-weight="650">3-Domain Decode (Basalt conv / struct / prose fixtures)</text>
-<text x="996" y="634" font-size="13" fill="#94a3b8" text-anchor="end">Scale: 0 – 420 tok/s</text>
-<line x1="360.5" y1="652" x2="360.5" y2="963" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="533.0" y1="652" x2="533.0" y2="963" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="705.5" y1="652" x2="705.5" y2="963" stroke="#26364f" stroke-dasharray="3 4"/>
-<line x1="878.0" y1="652" x2="878.0" y2="963" stroke="#26364f" stroke-dasharray="3 4"/>
-<text x="36" y="694" font-size="14.5" font-weight="600">Conv (1.2K tok)</text>
-<rect x="188" y="652" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="652" width="192.71" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="663" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">117.3</text>
-<rect x="188" y="671" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="671" width="104.65" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="682" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">63.7</text>
-<rect x="188" y="690" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="690" width="64.89" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="701" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">39.5</text>
-<rect x="188" y="709" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="709" width="193.86" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="720" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">118.0</text>
-<rect x="188" y="728" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="728" width="147.48" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="739" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">89.8</text>
-<text x="36" y="805" font-size="14.5" font-weight="600">Struct (7.2K tok)</text>
-<rect x="188" y="763" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="763" width="624.12" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="774" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">379.9</text>
-<rect x="188" y="782" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="782" width="105.47" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="793" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">64.2</text>
-<rect x="188" y="801" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="801" width="64.89" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="812" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">39.5</text>
-<rect x="188" y="820" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="820" width="623.14" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="831" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">379.3</text>
-<rect x="188" y="839" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="839" width="354.51" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="850" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">215.8</text>
-<text x="36" y="916" font-size="14.5" font-weight="600">Prose (1.2K tok)</text>
-<rect x="188" y="874" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="874" width="164.94" height="13" rx="3" fill="#38bdf8"/>
-<text x="996" y="885" font-size="12.5" font-weight="600" fill="#38bdf8" text-anchor="end">100.4</text>
-<rect x="188" y="893" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="893" width="106.29" height="13" rx="3" fill="#2dd4bf"/>
-<text x="996" y="904" font-size="12.5" font-weight="600" fill="#2dd4bf" text-anchor="end">64.7</text>
-<rect x="188" y="912" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="912" width="64.89" height="13" rx="3" fill="#f59e0b"/>
-<text x="996" y="923" font-size="12.5" font-weight="600" fill="#f59e0b" text-anchor="end">39.5</text>
-<rect x="188" y="931" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="931" width="232.63" height="13" rx="3" fill="#a78bfa"/>
-<text x="996" y="942" font-size="12.5" font-weight="600" fill="#a78bfa" text-anchor="end">141.6</text>
-<rect x="188" y="950" width="690" height="13" rx="3" fill="#23324a"/>
-<rect x="188" y="950" width="146.81" height="13" rx="3" fill="#f472b6"/>
-<text x="996" y="961" font-size="12.5" font-weight="600" fill="#f472b6" text-anchor="end">89.4</text>
-<text x="36" y="997" font-size="11.8" fill="#94a3b8">Note: FusionRT loads stock HF NVFP4 (+DFlash 2) / UD-Q4_K_M directly (NVFP4 KV, zero offline pack). Basalt uses 23.9 GiB .basalt (+DF2); Strata uses split/pack (+DF2); llama.cpp uses tg192 AR.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1152 721" width="1152" height="721" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4-35B-A3B   /   256K window</title><desc id="desc">FRT = FusionRT     ·     DFlash 2 for generation     ·     Engine-specific KV formats     ·     One request at a time</desc>
+<rect x="0" y="0" width="1152.0" height="721" rx="18" fill="#f8fafb"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="30" y="36" text-anchor="start" font-size="16" font-weight="650" fill="#455e71">FUSIONRT     /     RTX 5070 Ti LAPTOP     ·     12 GB     ·     WINDOWS 11     /     DEC 2026</text>
+<text x="30" y="81" text-anchor="start" font-size="32" font-weight="700" fill="#142e3b">Qwen4-35B-A3B   /   256K window</text>
+<text x="30" y="113" text-anchor="start" font-size="18" font-weight="500" fill="#455e71">FRT = FusionRT     ·     DFlash 2 for generation     ·     Engine-specific KV formats     ·     One request at a time</text>
+<rect x="240" y="139" width="5.0" height="19" rx="2" fill="#047761"/>
+<text x="251" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#047761">FRT · NVFP4</text>
+<rect x="418" y="139" width="5.0" height="19" rx="2" fill="#137a90"/>
+<text x="429" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#137a90">FRT · GGUF</text>
+<rect x="597" y="139" width="5.0" height="19" rx="2" fill="#2e5db1"/>
+<text x="608" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#2e5db1">llama.cpp</text>
+<rect x="775" y="139" width="5.0" height="19" rx="2" fill="#7650ad"/>
+<text x="786" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#7650ad">Basalt</text>
+<rect x="954" y="139" width="5.0" height="19" rx="2" fill="#ad4c21"/>
+<text x="965" y="155" text-anchor="start" font-size="17" font-weight="650" fill="#ad4c21">Strata</text>
+<rect x="14" y="171" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="198" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Prefill · 16K</text>
+<text x="30" y="220" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Input tokens</text>
+<text x="240" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#047761">5,042.8</text>
+<rect x="240" y="213" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="213" width="133.2" height="9" rx="4" fill="#047761"/>
+<text x="418" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">3,678.1</text>
+<rect x="418" y="213" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="213" width="97.2" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">1,420.9</text>
+<rect x="597" y="213" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="213" width="37.5" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">5,693.0</text>
+<rect x="775" y="213" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="213" width="150.4" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="199" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">3,419.5</text>
+<rect x="954" y="213" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="213" width="90.3" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="268" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Prefill · 64K</text>
+<text x="30" y="290" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Input tokens</text>
+<text x="240" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#047761">6,546.1</text>
+<rect x="240" y="283" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="283" width="135.9" height="9" rx="4" fill="#047761"/>
+<text x="418" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">4,477.3</text>
+<rect x="418" y="283" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="283" width="92.9" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">1,488.0</text>
+<rect x="597" y="283" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="283" width="30.9" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">7,245.0</text>
+<rect x="775" y="283" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="283" width="150.4" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="269" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">4,534.3</text>
+<rect x="954" y="283" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="283" width="94.1" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="311" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="338" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Prefill · 128K</text>
+<text x="30" y="360" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Input tokens</text>
+<text x="240" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#047761">6,423.0</text>
+<rect x="240" y="353" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="353" width="135.6" height="9" rx="4" fill="#047761"/>
+<text x="418" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">4,465.9</text>
+<rect x="418" y="353" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="353" width="94.3" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">1,458.2</text>
+<rect x="597" y="353" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="353" width="30.8" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">7,123.0</text>
+<rect x="775" y="353" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="353" width="150.4" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="339" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">4,332.6</text>
+<rect x="954" y="353" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="353" width="91.5" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="408" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Prefill · ~256K</text>
+<text x="30" y="430" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Input tokens</text>
+<text x="240" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#047761">6,136.0</text>
+<rect x="240" y="423" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="423" width="137.1" height="9" rx="4" fill="#047761"/>
+<text x="418" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">4,206.3</text>
+<rect x="418" y="423" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="423" width="94.0" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">1,382.3</text>
+<rect x="597" y="423" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="423" width="30.9" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">6,730.0</text>
+<rect x="775" y="423" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="423" width="150.4" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="409" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">3,913.5</text>
+<rect x="954" y="423" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="423" width="87.5" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="451" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="478" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">Conversation</text>
+<text x="30" y="500" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Generated tokens</text>
+<text x="240" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#047761">179.3</text>
+<rect x="240" y="493" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="493" width="150.4" height="9" rx="4" fill="#047761"/>
+<text x="418" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">110.3</text>
+<rect x="418" y="493" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="493" width="92.5" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">48.5</text>
+<rect x="597" y="493" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="493" width="40.7" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">150.9</text>
+<rect x="775" y="493" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="493" width="126.6" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="479" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">102.9</text>
+<rect x="954" y="493" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="493" width="86.3" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="548" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">JSON array</text>
+<text x="30" y="570" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Generated tokens</text>
+<text x="240" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#047761">450.5</text>
+<rect x="240" y="563" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="563" width="150.4" height="9" rx="4" fill="#047761"/>
+<text x="418" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">245.3</text>
+<rect x="418" y="563" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="563" width="81.9" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">112.4</text>
+<rect x="597" y="563" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="563" width="37.5" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">411.4</text>
+<rect x="775" y="563" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="563" width="137.3" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="549" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">239.2</text>
+<rect x="954" y="563" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="563" width="79.9" height="9" rx="4" fill="#ad4c21"/>
+<rect x="14" y="591" width="1124.0" height="70" rx="6" fill="#eaf0f4"/>
+<text x="30" y="618" text-anchor="start" font-size="19" font-weight="640" fill="#142e3b">English prose</text>
+<text x="30" y="640" text-anchor="start" font-size="15" font-weight="500" fill="#455e71">Generated tokens</text>
+<text x="240" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#047761">143.0</text>
+<rect x="240" y="633" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="240" y="633" width="140.2" height="9" rx="4" fill="#047761"/>
+<text x="418" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#137a90">102.1</text>
+<rect x="418" y="633" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="418" y="633" width="100.1" height="9" rx="4" fill="#137a90"/>
+<text x="597" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#2e5db1">43.2</text>
+<rect x="597" y="633" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="597" y="633" width="42.3" height="9" rx="4" fill="#2e5db1"/>
+<text x="775" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#7650ad">153.4</text>
+<rect x="775" y="633" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="775" y="633" width="150.4" height="9" rx="4" fill="#7650ad"/>
+<text x="954" y="619" text-anchor="start" font-size="20" font-weight="640" fill="#ad4c21">104.6</text>
+<rect x="954" y="633" width="150.4" height="9" rx="4" fill="#d5e0e8"/>
+<rect x="954" y="633" width="102.5" height="9" rx="4" fill="#ad4c21"/>
+<text x="30" y="699" text-anchor="start" font-size="16" font-weight="500" fill="#455e71">Tokens/s    ·    Higher is faster    ·    Bars scaled within each row    ·    —  No comparable result</text>
 </g></svg>

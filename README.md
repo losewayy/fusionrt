@@ -38,7 +38,7 @@ OpenAI / Anthropic compatible server (NVFP4 KV on Blackwell, auto pinned L2 expe
 ./build/fusionrt serve --model /path/to/model-dir-or.gguf --kv-dtype nvfp4 --max-seq 262144
 ```
 
-For Qwen4-35B-A3B, [use a matching DFlash 2 draft with either split GGUF or RadixArk NVFP4 Safetensors](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2). The GGUF row in the four-engine benchmark used autoregressive decoding.
+For Qwen4-35B-A3B, [use a matching DFlash 2 draft with either split GGUF or RadixArk NVFP4 Safetensors](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2).
 
 The [mixed NVFP4/FP8 Swift-Qwen4 checkpoint](docs/MODEL_COMPATIBILITY.md#swift-qwen4) loads directly on CUDA using zero-bloat 128B-aligned planar `ChannelFp8` experts across fused Gate+Up+activation / BF16 down-projection Tensor Core prefill, packed-row PLE `PrefetchVirtualMemory` deduplication, hardware FP8 CUDA decode with M=2..8 verify dedup, zero-copy AVX-512/AVX2 CPU cold-expert execution, and L1/L2 caches. Text, vision, tool calls, and RadixArk DFlash 2 (faster than AR on short and 14K contexts) passed; full 256K long-context quality and head-to-head comparisons against original Qwen4 remain unverified. The Qwen4 benchmark numbers below apply to different weights.
 
@@ -72,75 +72,96 @@ Clover preview GGUF uses autoregressive decoding by default. Add `--block-diffus
 
 ## Benchmarks
 
-These historical numbers use the workloads below. For regression testing, follow the [fixed reference and ABBA protocol](docs/BENCHMARK.md). A 16K context limit for decoding and a 16K prompt in a 256K window are different tests.
+December 24, 2026 · Windows 11 · RTX 5070 Ti Laptop 12 GB · driver 621.47 · Ryzen 9 8945HX · 32 GB DDR5. Engines ran sequentially on one machine, one request at a time. All rates are measured **tokens/s** without clock normalization. Prefill counts new input tokens. Decode counts generated tokens. Rates exclude loading and offline conversion.
 
-Measured on a single RTX 5070 Ti Laptop GPU (12 GB, 140 W performance profile, hybrid display mode), Ryzen 9 8945HX, 32 GB DDR5-5600, Windows 11, driver `621.47`. All runs are single-process with zero prefix cache reuse against `llama.cpp` (`b13467`), `Basalt` (`v0.9.0`), and `Strata` (`0.1.84` / `v0.2.34`).
+FusionRT [c5cc238](https://github.com/losewayy/fusionrt/commit/c5cc23830355742aa587b5291fba310059a7de40) vs the official Windows releases available at the start of testing: [llama.cpp b13683](https://github.com/ggml-org/llama.cpp/releases/tag/b13683), [Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0) and [Strata v0.2.41](https://github.com/Niko1221/Strata/releases/tag/v0.2.41) (q4-lite 0.1.93). The [historical results](https://github.com/losewayy/fusionrt/blob/2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01/README.md#benchmarks) and [regression reference](docs/BENCHMARK.md) remain pinned to 2ad7e6c. Desktop VRAM use differed between runs, so comparing these tables across dates cannot establish a regression.
 
-### Qwen4-35B-A3B (256K context)
+### Qwen4-35B-A3B: long prompts and generation
 
-![Qwen4-35B-A3B 4-engine benchmark comparison](docs/benchmarks_qwen4_engines.svg)
+![Prefill and decode throughput across four engines, scaled by row](docs/benchmarks_qwen4_engines.svg)
 
-Each engine ran under its own optimal configuration at 256K context (`--max-seq 262144`) using the same Basalt decode fixtures (`conv` 1.2K tok at `T=0.7`, `struct` 7.2K tok JSON greedy, `prose` 1.2K tok at `T=0.7`):
+**Prefill** with a 262,144-token window. Columns show actual input tokens. Each test processes fresh input from a repeated document with minor differences in prefix and slicing.
 
-- **FusionRT**: Loads upstream RadixArk `Qwen4-35B-A3B-NVFP4` (`--kv-dtype nvfp4`, `--dflash2`, warm `pinned_l2`) and split `UD-Q4_K_M` GGUF (`--kv-dtype nvfp4`, pure AR, warm `pinned_l2`) directly from disk (0 s offline conversion).
-- **llama.cpp (`b13467`)**: Same `UD-Q4_K_M` GGUF (`-fa 1 -ctk q8_0 -ctv q8_0 -ngl 99 -ncmoe 26..34 -b 2048 -ub 2048`, pure AR; decode from `llama-bench tg192` at `-ncmoe 26`).
-- **Basalt (`v0.9.0`, `e013a79b3a`)**: Prepacked 23.9 GiB `NVFP4.basalt` (291 s offline conversion), `--kv nvfp4 --drafter dflash2`, `basalt-bench -r 2` mean.
-- **Strata (`q4-lite 0.1.84`, `v0.2.34`)**: Split and repacked `UD-Q4_K_M` + Q4_0 DFlash 2 pack (101 s offline conversion), `qwen4_strp_ranks.bin`, `--ple-io direct --expert-cache auto --kv-grow --prefill 4096 --kv int8 --draft dflash2 --spec 7`.
+| Engine / weights | 16,384 | 65,536 | 131,072 | ≈256K |
+| --- | ---: | ---: | ---: | ---: |
+| FusionRT · RadixArk NVFP4 | 5,042.8 | 6,546.1 | 6,423.0 | 6,136.0 |
+| FusionRT · GGUF | 3,678.1 | 4,477.3 | 4,465.9 | 4,206.3 |
+| llama.cpp · GGUF | 1,420.9 | 1,488.0 | 1,458.2 | 1,382.3 |
+| Basalt · RadixArk pack | 5,693.0 | 7,245.0 | 7,123.0 | 6,730.0 |
+| Strata · GGUF | 3,419.5 | 4,534.3 | 4,332.6 | 3,913.5 |
+| FusionRT · ThinkingCap NVFP4 | 5,261.1 | 6,519.8 | 6,434.2 | 6,124.1 |
 
-Because weight formats and quantization paths differ across engines, these numbers reflect each engine's best practical setup rather than iso-precision kernels.
+**Decode** on a conversation, a 200-object JSON array and English prose. Window denotes capacity. The prompts contain 38, 98 and 19 tokens respectively. ThinkingCap is a separate fine-tune.
+
+| Engine / weights | Window | Conversation | JSON | Prose |
+| --- | ---: | ---: | ---: | ---: |
+| FusionRT · RadixArk NVFP4 · DFlash 2 | 256K | 179.3 | 450.5 | 143.0 |
+| FusionRT · GGUF · DFlash 2 | 256K | 110.3 | 245.3 | 102.1 |
+| llama.cpp · GGUF · DFlash 2 | 256K | 48.5 | 112.4 | 43.2 |
+| Basalt · RadixArk pack · DFlash 2 | 256K | 150.9 | 411.4 | 153.4 |
+| Strata · GGUF · DFlash 2 | 256K | 102.9 | 239.2 | 104.6 |
+| FusionRT · ThinkingCap NVFP4 · DFlash 2 | 256K | 158.4 | 420.7 | 157.4 |
+| llama.cpp · GGUF · AR | 16K | 58.4 | 65.7 | 64.0 |
+| llama.cpp · GGUF · MTP | 16K | 52.9 | 62.8 | 47.2 |
+| llama.cpp · GGUF · DFlash 2 | 16K | 49.3 | 121.1 | 44.1 |
+
+The last prefill column is approximate: 262,143 tokens for FusionRT and llama.cpp, 262,110 for Basalt and 262,108 for Strata. JSON lengths differ even for correct answers. The first RadixArk run stopped at the 8,192-token cap. The completed retry used a 12,288-token cap and generated 10,030 tokens, versus 7,230 for FusionRT GGUF and 7,630 for llama.cpp with the explicit cache. The HTTP responses in the table matched all 200 requested objects. Basalt and Strata report throughput only.
 
 <details>
-<summary>Exact Qwen4 256K numbers &amp; peak VRAM / host RSS</summary>
+<summary>Configuration, tuning and comparability</summary>
 
-| Engine | Offline Pack | 16K | 64K | 128K | 256K | Conv (1.2K) | Struct (7.2K) | Prose (1.2K) | Peak VRAM MiB | Peak RSS MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| FusionRT (`NVFP4` + DFlash 2) | 0 s | 6,774.0 | 7,248.6 | 7,094.1 | 6,628.3 | 117.3 | 379.9 | 100.4 | 10,995 | 15,295 |
-| FusionRT (`UD-Q4_K_M`, AR) | 0 s | 2,828.5 | 3,834.7 | 4,080.3 | 4,233.9 | 63.7 | 64.2 | 64.7 | 11,035 | 17,364 |
-| llama.cpp (`b13467`, `UD-Q4_K_M`, AR) | 0 s | 1,370.5 | 1,435.8 | 1,438.1 | 1,267.1 | 39.5\* | 39.5\* | 39.5\* | 11,804 | 23,802 |
-| Basalt (`v0.9.0`, `.basalt` + DFlash 2) | 291 s | 5,766.0 | 6,930.0 | 6,731.0 | 6,380.0 | 118.0 | 379.3 | 141.6 | 10,894 | 18,838 |
-| Strata (`0.1.84`, `UD-Q4_K_M` + DFlash 2) | 101 s | 2,680.1 | 2,781.4 | 2,615.0 | 2,322.9 | 89.8 | 215.8 | 89.4 | 10,149 | 19,848 |
-
-\* `llama.cpp b13467` decode is from `llama-bench -p 0 -n 192` at `-ncmoe 26`. Basalt RSS is peak WorkingSet of `basalt.exe`. FusionRT `Struct` ran `358.2 / 401.6 tok/s` across 2 reps (mean `379.9`).
+- FusionRT: direct RadixArk NVFP4, ThinkingCap NVFP4 or split UD-Q4_K_M, NVFP4 KV, CUDA Graphs, elastic VRAM, global expert placement and adaptive DFlash 2. The original and GGUF runs loaded existing expert profiles. ThinkingCap ran without a profile.
+- llama.cpp: the same UD-Q4_K_M, one slot, Flash Attention, direct I/O and (at 16K) explicit `--moe-cache-fit --moe-cache-cpu-share 0.95`. The 16K DFlash 2 run used `-ncmoe 32 -b 1024 -ub 1024 -fitt 900`, Q8_0 KV and up to seven draft tokens. The small-batch cache hit rate was 38.6%. AR and native MTP were measured separately since the fastest mode depends on the task.
+- llama.cpp at 256K: Q4_0 KV. Prefill used `-ncmoe 32 -b 2048 -ub 2048 -fitt 690` (295 MiB automatic cache). Generation used `-ncmoe 34 -b 1024 -ub 512 --moe-cache-mib 768` with DFlash 2. With automatic cache sizing and `-ub 1024`, no cache fit and rates were 43.6 / 96.2 / 36.7. At 16K, AR used the DFlash placement without a draft. MTP used `-ncmoe 28 -b 2048 -ub 1024` and three draft tokens; automatic sizing left no cache.
+- Basalt: converted RadixArk pack, `basalt-bench -r 1`, NVFP4 KV, direct PLE reads and DFlash 2. Strata: converted UD-Q4_K_M trunk, supplied expert profile, direct PLE reads, auto expert cache, INT8 KV, 4,096-token chunks and DFlash 2 with `--spec 7`. With `STRATA_KV_AUTO_RESIDENT=0` and `--kv-grow`, the expert arena fit in RAM (partially pinned). Automatic KV spilling left the arena 0.75 GiB short. The installed drafts did not include a Strata Q8_0 MTP sidecar.
+- Conversation and prose used temperature 0.6, top-p 0.95, top-k 20 and allowed 1,200 tokens each. JSON used greedy decoding. Each cell represents one measured run. Output lengths can differ. The two HTTP servers use tokens after the first divided by decode time. Other tools report engine rates. Quantization, KV precision, sampling and preprocessing vary. These results measure the listed configurations and do not score answer quality.
 
 </details>
 
-### Speculative decoding (CUDA)
+### FusionRT short tasks: speculative decoding on CUDA
 
-Stochastic rows use each model's recommended sampling parameters (`T=1.0, top_p=0.95, top_k=20`) with exact target rejection sampling. Setting `top_k=0` removes the candidate count limit and can change both the distribution and runtime. Keep it fixed across comparisons. See [full-vocabulary sampling](docs/CLI_GUIDE.md#全词表采样).
+16K window, up to 512 generated tokens. Code implements a C++ ring buffer. Sampled code uses temperature 1.0 and conversation uses 0.6, both with top-p 0.95 and top-k 20.
 
-| Model / Speculative Path | Workload | Greedy (tok/s) | Stochastic (tok/s) | Notes |
-|---|---|---:|---:|---|
-| **Qwen4-35B-A3B** · `NVFP4` + DFlash 2 | Code (512 tok) | 243.5 | 203.3 | Warm `pinned_l2`, `serve`, `16K` ctx |
-| **Qwen4-35B-A3B** · `NVFP4` + DFlash 2 | Thinking (512 tok) | 178.7 | 148.5 | Warm `pinned_l2`, `serve`, `16K` ctx |
-| **Ternary Bonsai 2.5 27B** · `PTQ1_0` + Native MTP | Code / Math / JSON (256 tok) | 90.0 / 98.1 / 95.4 | 76.7 / 84.5 / 87.0 | Conditional `WHILE` Graph, greedy AR==MTP exact |
-| **Qwen3.8-27B CRACK** · `IQ2_M` + FastMTP | Code / Math / JSON (256 tok) | 55.0 / 73.9 / 68.4 | 63.7 / 85.2 / 72.4 | `--mtp-model` sidecar (vs 43.2 AR) |
+| Model / draft | Code · greedy | Code · sampled | Conversation · sampled |
+| --- | ---: | ---: | ---: |
+| RadixArk · DFlash 2 | 180.1 | 181.5 | 145.6 |
+| ThinkingCap · DFlash 2 | 175.6 | 168.6 | 147.5 |
+| Bonsai 2.5 · MTP | 130.8 | 129.2 | 100.0 |
+| Qwen3.8 · FastMTP | 94.3 | 89.2 | 72.6 |
 
-### 13-model suite vs `llama.cpp b13467` (`pp512 / tg192`)
+All four drafts proposed tokens. FastMTP fell back to eager execution for some CUDA Graph steps due to low VRAM headroom. The code prompts share a prefix; only decoding is reported here.
 
-![13-model decode throughput](docs/benchmarks_decode.svg)
+Clover Preview, 32K window: 16K prefill / sampled code decode was **2,916.9 / 93.8** for FusionRT and **1,176.4 / 76.5** for llama.cpp (22 CPU MoE layers, 1,800 MiB expert cache). FusionRT block diffusion reached 24.9 on the same code prompt, so the comparison uses AR.
 
-![13-model short-prompt prefill throughput](docs/benchmarks_prefill_kv.svg)
+### 14 weight variants: short prompts and sustained generation
 
-Vulkan runs pin `nv-vk64.json` to select the discrete RTX 5070 Ti over the iGPU. Missing bars indicate unsupported formats or backend limits. Because `bench-model` starts a fresh process per model, `Qwen4-35B-A3B` rows here reflect cold startup without background `pinned_l2` warmup (see the 4-engine table above for warm `serve` numbers).
+Each cell shows **512-token prefill / 192-token decode**, averaged over three repetitions in separate `bench-model` and `llama-bench` processes without an external draft. FusionRT requests CUDA Graphs on CUDA. llama.cpp enables Flash Attention. Vulkan selects the discrete GPU. Short prompts are sensitive to initial weight transfers. This llama-bench build lacks the server's dynamic expert cache controls. See the server tables above for tuned MoE and long-input results.
+
+![Short prefill across 14 weight variants](docs/benchmarks_prefill_kv.svg)
+
+![Decode across 14 weight variants](docs/benchmarks_decode.svg)
 
 <details>
-<summary>Exact 13-model numbers (pp512 / tg192 / NVML peak MiB)</summary>
+<summary>Exact rates and missing measurements</summary>
 
-| Model / weights | FusionRT CUDA | FusionRT Vulkan | llama.cpp `b13467` CUDA | llama.cpp `b13467` Vulkan |
-|---|---:|---:|---:|---:|
-| Clover-35B-A3B · `AD-IQ3_S/XXS` | 582.77 / 84.16 / 10,715 | OOM | 997.35 / 59.43 / 10,858 | 684.53 / 40.28 / 11,706 |
-| Gemma 4 E2B IT · `Q4_K_M` | 15,927.53 / 242.46 / 3,964 | 6,072.86 / 91.21 / 4,017 | 16,000.74 / 222.46 / 2,318 | 12,826.70 / 156.87 / 2,136 |
-| Gemma 4 E4B IT · `Q4_K_M` | 6,713.82 / 148.84 / 5,438 | 3,134.79 / 76.22 / 5,492 | 6,315.02 / 121.10 / 3,800 | 6,291.72 / 125.83 / 3,625 |
-| Qwen3-0.6B · `Q4_K_M` | 25,959.28 / 509.92 / 1,123 | 13,917.43 / 283.22 / 1,070 | 19,898.85 / 427.82 / 987 | 21,584.28 / 379.14 / 861 |
-| Qwen3-0.6B · `Q6_K` | 22,008.44 / 434.04 / 1,237 | 13,159.62 / 286.19 / 1,160 | 18,092.34 / 371.60 / 1,057 | 20,649.12 / 418.57 / 950 |
-| Qwen3.5-2B · `Q4_K_M` | 10,613.49 / 287.90 / 1,936 | Unsupported | 9,761.08 / 238.53 / 1,987 | 9,985.13 / 246.29 / 1,883 |
-| Qwen3.5-2B · `Q6_K` | 9,310.97 / 279.06 / 2,274 | Unsupported | 8,670.30 / 261.03 / 2,267 | 9,623.73 / 186.15 / 2,157 |
-| Qwen3.5-2B · `UD-Q4_K_XL` | 10,655.26 / 293.94 / 2,021 | Unsupported | 10,239.14 / 228.90 / 2,143 | 9,924.78 / 191.61 / 1,938 |
-| Qwen3.8-27B CRACK · `IQ2_M` | 971.30 / 43.22 / 10,428 | Unsupported | 941.08 / 37.85 / 9,975 | 920.40 / 29.32 / 9,877 |
-| Qwen3VL-4B · `Q4_K_M` | 4,882.57 / 185.39 / 3,165 | Unsupported | 5,986.38 / 159.90 / 3,009 | 4,321.12 / 147.68 / 2,884 |
-| Qwen4-35B-A3B · `UD-Q4_K_M` | 154.04 / 50.64 / 10,818 | Unsupported | 376.80 / 39.45 / 11,804 | 243.57 / 22.08 / 11,585 |
-| Qwen4-35B-A3B · `NVFP4` | 780.05 / 85.51 / 10,715 | Unsupported | Unsupported | Unsupported |
-| Ternary Bonsai 2.5 27B · `PTQ1_0-MTP` | 1,311.43 / 74.61 / 7,432 | Unsupported | Unsupported | Unsupported |
+| Weights | FusionRT CUDA | llama.cpp CUDA | FusionRT Vulkan | llama.cpp Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| Clover 35B A3B · AD-IQ3_S / IQ3_XXS | 448.3 / 81.0 | 854.6 / 68.1 | — | 346.5 / 43.4 |
+| Gemma 4 E2B IT · Q4_K_M | 22,926.6 / 253.8 | 21,036.4 / 241.1 | 5,935.7 / 123.2 | 21,707.8 / 241.8 |
+| Gemma 4 E4B IT · Q4_K_M | 9,951.0 / 153.6 | 9,298.8 / 133.1 | 3,797.1 / 78.9 | 9,629.0 / 92.4 |
+| Qwen3 0.6B · Q4_K_M | 42,652.4 / 751.4 | 30,669.0 / 671.3 | 21,221.7 / 403.9 | 31,464.6 / 637.1 |
+| Qwen3 0.6B · Q6_K | 35,359.5 / 635.2 | 28,401.2 / 592.1 | 19,275.6 / 393.2 | 30,161.5 / 564.8 |
+| Qwen3.5 2B · Q4_K_M | 16,674.6 / 344.5 | 16,235.2 / 336.9 | 11,055.9 / 223.1 | 16,155.6 / 300.3 |
+| Qwen3.5 2B · Q6_K | 13,976.6 / 287.5 | 14,205.6 / 293.7 | 9,769.1 / 203.0 | 14,428.5 / 265.9 |
+| Qwen3.5 2B · UD-Q4_K_XL | 16,091.8 / 319.5 | 16,303.0 / 326.2 | 7,288.6 / 154.2 | 15,162.0 / 286.1 |
+| Qwen3.8 27B CRACK · IQ2_M | 1,001.8 / 40.5 | 1,272.8 / 38.0 | — | 449.6 / 5.8 |
+| Qwen3 VL 4B · Q4_K_M | 7,316.3 / 190.2 | 7,031.1 / 165.7 | — | 6,865.3 / 164.7 |
+| Qwen4 35B A3B · UD-Q4_K_M | 157.1 / 88.5 | 378.7 / 47.0 | — | 261.9 / 35.2 |
+| Qwen4 35B A3B · RadixArk NVFP4 | 714.2 / 125.1 | — | — | — |
+| Qwen4 ThinkingCap · NVFP4 | 677.8 / 133.0 | — | — | — |
+| Bonsai 2.5 27B · PTQ1_0 | 1,474.3 / 73.9 | — | 125.0 / 36.1 | — |
+
+An empty cell (—) means no comparable run. llama.cpp used GGUF. For PTQ1_0, both backends put only 100 MiB of weights on the GPU and fell back to CPU tensors, so the one-token probes are excluded. FusionRT Vulkan could not run Qwen4 or DeepStack, lacked memory for Qwen3.8 and timed out on Clover after reducing the batch. llama-bench used 99 GPU layers except Qwen3.8 Vulkan (54). CPU MoE layers for Clover and Qwen4 were 20 and 30 on CUDA, 30 and 30 on Vulkan. Where multiple placements completed, each pair uses the placement with faster decode.
 
 </details>
 
