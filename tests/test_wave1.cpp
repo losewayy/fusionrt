@@ -1398,13 +1398,13 @@ void test_cli_presets() {
     std::string log_msg;
     const std::vector<std::string> raw_override = {
         "fusionrt", "serve", "--preset", "qwen4", "--preset-file", cli::fs_path_to_utf8(presets_path),
-        "--port", "8080", "--no-dflash2-pin-graph"
+        "--port", "21494", "--no-dflash2-pin-graph"
     };
     const auto expanded = cli::expand_preset_args(raw_override, &log_msg);
     require(expanded.has_value() && expanded->size() == 13 &&
             (*expanded)[0] == "fusionrt" && (*expanded)[1] == "serve" &&
             (*expanded)[2] == "--model" && (*expanded)[9] == "21493" &&
-            (*expanded)[10] == "--port" && (*expanded)[11] == "8080" &&
+            (*expanded)[10] == "--port" && (*expanded)[11] == "21494" &&
             (*expanded)[12] == "--no-dflash2-pin-graph" &&
             log_msg.find("qwen4") != std::string::npos,
             "Preset expansion must place preset args before CLI overrides");

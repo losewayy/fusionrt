@@ -1,5 +1,7 @@
 # Screening CUDA decode GEMV kernels
 
+**English** · [简体中文](GEMV_SCREEN.zh-CN.md)
+
 Build the optional probe in a CUDA build with tests and NVRTC enabled.
 
 ```sh

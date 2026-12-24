@@ -1,184 +1,188 @@
-# FusionRT 参数与自动调度说明书
+# FusionRT CLI and automatic scheduling
 
-## 一、默认配置与适用条件
+**English** | [简体中文](CLI_GUIDE.zh-CN.md)
 
-日常启动只需要传 `--model`：
+## Defaults and when they apply
+
+A basic server needs only the model path. Substitute the path to your local weights:
 
 ```bash
 fusionrt serve --model /path/to/model.gguf
 ```
 
-使用标准分片 GGUF 时，把所有分片放在同一目录，保留原文件名，向 `--model` 传入第一片，例如 `model-00001-of-00003.gguf`。无需合并文件。即使第一片只含元数据，`fusionrt inspect --model` 也会统计所有分片的张量和参数。
+Without a preset or explicit overrides, the server listens only on `127.0.0.1:21493` and uses a 4,096-token window, even if the model advertises a larger context. Input (including templates, system instructions, history and tool definitions) shares the window with the generated reply. Input that fills the window returns HTTP 400 (`context_length_exceeded`). Choose `--max-seq` for your model and hardware, leaving room for a reply. If the port is busy, specify a free one with `--port` and update the client URL.
 
-FusionRT 根据硬件、权重和可用资源选择默认配置。可以通过下表中的参数手动覆盖。
+For standard split GGUF, keep all shards in one directory with their original filenames. Pass the first shard to `--model`, e.g. `model-00001-of-00003.gguf`. No merge is necessary. Even if the first shard contains only metadata, `fusionrt inspect --model` counts tensors and parameters across all shards.
 
-| 自动启用的能力 | 默认行为 | 如何手动关闭 / 覆盖 |
+FusionRT selects defaults based on hardware, weights and available resources. Use the following options to override them.
+
+| Feature | Default behavior | Disable or override |
 |---|---|---|
-| **硬件画像（`--profile`）** | 先查 `FUSIONRT_DEVICE_PROFILE`，未设置时依次查当前目录、可执行文件目录、`~/.fusionrt/`。每个目录优先选对应后端的 `device_profile.cuda.json` 或 `device_profile.vulkan.json`，缺少时再找 `device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
-| **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
-| **弹性显存（`--elastic-vram`）** | 默认开启。CUDA 下热专家可借用空闲显存；KV 和稀疏注意力索引增长时按实际映射页归还。WDDM 下普通解码和投机验证都检查显存压力；Vulkan 可按显存余量暂停或恢复动态专家缓存准入 | `--no-elastic-vram` |
-| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，加载时确定格式。前缀能否复用取决于历史和可恢复的状态。取消时若无法恢复检查点，服务会清空该槽位的历史。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
-| **弹性主机二级缓存（`--pin-l2`）** | CUDA 混合 MoE 默认 `auto`。冷专家优先放入可供 DMA 读取的锁页内存，其余可用普通内存补足。只读专家池会在内存紧张时回收缓存，也会在后续请求或解码过程中尝试补回 | `--pin-l2 GiB`、`--pin-l2 0`、`--no-pin-l2` 或 `--ram-reserve-mib MiB` |
-| **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
-| **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
-| **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
-| **采样参数与聊天模板** | 自动读取模型 `generation_config.json` / GGUF `general.sampling.*` 元数据与内置 Jinja2 / 家族模板；客户端未传参数时遵循模型官方推荐配置 | `--temp` / `--top-p` / `--top-k` / `--chat-template` / `--chat-template-file` |
-| **原生 MTP / FastMTP 投机解码** | 默认关闭。模型自带原生 MTP / NextN 权重可用 `--spec-mtp`（CUDA 12.4+ 自动启用设备侧 Conditional `WHILE` Graph 早停），也可通过 `--mtp-model GGUF` 挂载外部 FastMTP 权重 | `--draft-tokens N` 固定深度，`--draft-tokens auto` 自适应，`--mtp-draft-head auto\|native\|q4` |
-| **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 还可使用主模型内置的受支持视觉编码器 | `--mmproj PATH` 指定视觉来源，或 `--no-mmproj` 禁用 |
-| **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
+| **Device profile (`--profile`)** | Check `FUSIONRT_DEVICE_PROFILE` first. If unset, search the working directory, executable directory and `~/.fusionrt/` in order. In each directory prefer `device_profile.cuda.json` or `device_profile.vulkan.json` for the selected backend, then `device_profile.json`. CUDA matches the UUID and logs the reason for an auto-discovered mismatch. | `--profile FILE` requires a matching file. `--no-profile` disables the environment variable and discovery. |
+| **CUDA Graphs** | Follow the device profile. With `--fit`, eligible GPU-resident layer prefixes can replay. Unavailable on Vulkan. | `--graph` / `--no-graph` |
+| **Elastic VRAM (`--elastic-vram`)** | On. CUDA lets hot experts borrow free memory, reclaiming mapped pages as KV and sparse attention indices grow. On WDDM both ordinary decoding and speculative verification check memory pressure. Vulkan can pause or resume dynamic expert cache admission based on available VRAM. | `--no-elastic-vram` |
+| **KV cache precision (`--kv-dtype`)** | `auto` selects the format at load time. Prefix reuse depends on history and recoverable state. Cancellation clears the slot history if the checkpoint cannot be restored. CUDA also supports `nvfp4` (native 4-bit on Blackwell) and `tq3`. | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
+| **Elastic host L2 (`--pin-l2`)** | `auto` for hybrid CUDA MoE. Cold experts use DMA-accessible pinned memory first, then pageable RAM. The read-only expert pool evicts entries under pressure and tries to refill during subsequent requests or decoding. | `--pin-l2 GiB`, `--pin-l2 0`, `--no-pin-l2` or `--ram-reserve-mib MiB` |
+| **MoE popularity profile (`--moe-fprof`)** | Look beside the weights for `<model-name>.fprof` or in `~/.fusionrt/fprof/<model-name>.fprof`. If neither exists, reorder resident experts by usage during the first prefill. | `--moe-fprof FILE`, `--save-moe-fprof FILE` or `--no-moe-fprof` |
+| **Automatic layer offload (`--fit`)** | On for CUDA only. When the model fits, CUDA Graphs stay active with no offload overhead. Otherwise, stream overflow layers from RAM. | `--no-fit` rejects models that exceed VRAM. |
+| **Physical core affinity for hybrid MoE** | `auto` spreads CPU cold experts over physical cores to reduce sibling thread contention. Fully GPU-resident models start no CPU pool. | `--cpu-affinity none` or `--threads N` |
+| **Sampling and chat templates** | Read `generation_config.json` or GGUF `general.sampling.*` metadata and the embedded Jinja2 or model-family template. Use the model's recommended defaults when the client omits parameters. | `--temp` / `--top-p` / `--top-k` / `--chat-template` / `--chat-template-file` |
+| **Native MTP / FastMTP** | Off. For built-in MTP / NextN weights, use `--spec-mtp`. CUDA 12.4+ automatically supports device-side early exit via conditional `WHILE` graphs. Supply external FastMTP weights with `--mtp-model GGUF`. | `--draft-tokens N` fixes depth, `--draft-tokens auto` adapts it, `--mtp-draft-head auto\|native\|q4` |
+| **Vision projector (`--mmproj`)** | `serve` without block diffusion, `run --image` and `inspect --device-memory` scan adjacent `mmproj*.gguf` files for a matching model identity and output width. CUDA can also use a supported vision encoder embedded in the model. | `--mmproj PATH` selects a vision source; `--no-mmproj` disables it. |
+| **IR fusion and shared KV tail pruning** | Both enabled (`row-prune=last`). | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
 
-每次自动启用硬件画像或伴生 `mmproj` 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
+Each automatically selected device profile or companion `mmproj` gets an `auto-config:` entry in the startup log.
 
-### Qwen4-35B-A3B 在 Blackwell 上使用 DFlash 2
+### Qwen4-35B-A3B with DFlash 2 on Blackwell
 
-CUDA 下，`UD-Q4_K_M` 分片 GGUF 和 RadixArk NVFP4 Safetensors 都可以直接使用匹配的 DFlash 2 草稿目录。把示例路径换成本地路径，按权重格式选一条命令。下面的上下文长度和 KV 格式已在 RTX 5070 Ti Laptop 12 GB 上验证。
+On CUDA, both split `UD-Q4_K_M` GGUF and RadixArk NVFP4 Safetensors can use a matching DFlash 2 draft directory directly. Replace the paths and choose the command for your weights. The context size and KV format below were tested on an RTX 5070 Ti Laptop GPU with 12 GB of VRAM.
 
 ```sh
 fusionrt serve --model /models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --kv-dtype nvfp4 --max-seq 262144 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2
 fusionrt serve --model /models/Qwen4-35B-A3B-NVFP4 --kv-dtype nvfp4 --max-seq 262144 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2
 ```
 
-* 如果原来的启动命令带有 `--spec-ngram 7`，请用 `--dflash2 目录` 替换它。没有草稿权重时仍可单独使用 N-gram。
-* 在 `/health` 中确认 `speculative_mode` 为 `dflash2`。再检查单次请求的 `fusionrt_diagnostics.speculative_active`、`spec_proposed` 和 `spec_accepted`，确认实际验证和接受情况。
-* 用 `/health` 的 `warmup_state` 查看当前状态。对比首次请求和预热后的表现时，查每条请求自己的 `warmup_at_start`。启用懒加载时，`/v1/telemetry/stream` 会在模型加载、休眠和卸载时发布 `lifecycle`，即使期间没有请求完成。仪表盘据此刷新内存状态。
+* Replace `--spec-ngram 7` with `--dflash2 DIR`. N-gram speculation also works on its own without draft weights.
+* Check that `/health` reports `speculative_mode` as `dflash2`. Inspect `fusionrt_diagnostics.speculative_active`, `spec_proposed` and `spec_accepted` on each request for actual verification and acceptance.
+* Check `warmup_state` in `/health` for the current state. To compare first and warm requests, use each request's `warmup_at_start`. With lazy loading, `/v1/telemetry/stream` emits `lifecycle` when the model loads, sleeps or unloads, even without completed requests. The dashboard uses those events to update memory usage.
 
-### Swift-Qwen4 混合量化版
+### Swift-Qwen4 mixed quantization
 
-以下命令使用普通自回归解码；追加 `--dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2` 可启用投机解码。指定包含配置、分词器和全部分片的原始目录，`--kv-dtype nvfp4` 只指定 KV 缓存格式。专家层保留各自的 NVFP4 或 FP8 权重，其中 FP8 专家在 CPU、CUDA Tensor Core 与 L1/L2 缓存间统一采用零膨胀 128 B 对齐平面 `ChannelFp8` 布局，并配合双层弹性主机 L2 与 L1↔L2 换出回收。
+The following command uses autoregressive decoding. Append `--dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2` for speculation. Point to the original directory containing the configuration, tokenizer and all shards. `--kv-dtype nvfp4` sets only the KV cache format. Experts keep their NVFP4 or FP8 weights. FP8 experts use the same 128-byte-aligned planar `ChannelFp8` layout without expansion on CPU, CUDA Tensor Cores and in both cache levels, with elastic two-tier host L2 and L1↔L2 swap reclamation.
 
 ```sh
 fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --kv-dtype nvfp4 --max-seq 262144
 ```
 
-在 RTX 5070 Ti Laptop 12 GB 上验证了上述上下文配置。该路径已启用融合平面 `ChannelFp8` Gate+Up+激活 / BF16 down-projection Tensor Core 预填、紧致行 PLE `PrefetchVirtualMemory` 去重预取与硬件 FP8 解码加速，基础文本、视觉、工具调用及[多轮缓存回放](#多轮-agent-缓存回归)均已通过；配合 RadixArk DFlash 2 在短上下文与 14K 上下文下实测均快于自回归解码，但 256K 满长任务质量和与原版 Qwen4 的长任务对比尚未验证。详见[权重布局与限制](MODEL_COMPATIBILITY.md#swift-qwen4)。
+This configuration was tested on an RTX 5070 Ti Laptop GPU with 12 GB of VRAM. The path uses fused planar `ChannelFp8` gate/up/activation and BF16 down-projection Tensor Core prefill, deduplicated compact-row PLE prefetch via `PrefetchVirtualMemory` and hardware FP8 decoding. Basic text, vision, tool calls and [multi-turn cache replay](#multi-turn-agent-cache-regression) passed. RadixArk DFlash 2 outperformed autoregressive decoding on short and 14K contexts. Quality at a full 256K and comparisons with original Qwen4 on long tasks remain unverified. See [weight layout and limitations](MODEL_COMPATIBILITY.md#swift-qwen4).
 
 ---
 
-## 二、全参数速查表
+## Option reference
 
-### 1. 基础与服务入口
+### 1. Basic options and server endpoints
 
-| 参数 | 默认值 | 作用说明 | 边界与注意 |
+| Option | Default | Purpose | Limits and notes |
 |---|---|---|---|
-| `--model PATH` | 必填 | 主模型路径（`.gguf` 或 Safetensors 目录） | — |
-| `--backend cuda\|vulkan` | `cuda`（编译了 CUDA 时） | 选择计算后端 | Vulkan 不支持 `--fit`、`--cpu-affinity`、`--threads`、KV 字节预算和 `--block-diffusion` |
-| `--vk-device N` | `0` | 选择 Vulkan 设备编号 | 仅 `--backend vulkan` |
-| `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
-| `--dashboard-port` | 不额外监听 | 让 `serve` 在单独的本机端口提供只读仪表盘 | 需安装 `dashboard/`，选择与 API 不同的空闲端口 |
-| `--preset NAME` / `--preset-file PATH` | 不启用 | 从 `presets.json` 载入已保存参数并前置到命令行 | 默认依次查找 `FUSIONRT_PRESETS_FILE`、`./presets.json`、可执行文件目录、`~/.fusionrt/presets.json`。命令行后传参数覆盖预设；`fusionrt presets` 查看列表 |
-| `--max-seq N` | `4096` | 单条上下文最大长度上限 | 低于模型元数据 `context_length` 时启动日志会提示；跑 32K/256K 长上下文时按需调大并搭配压缩 KV |
-| `--slots N` | `1` | 请求的槽位数 | CUDA 可同时调度多个请求，Vulkan 用于多槽前缀缓存。开启多槽时不会自动启用单槽 `--spec-mtp` |
+| `--model PATH` | Required | Main model (`.gguf` or Safetensors directory) | |
+| `--backend cuda\|vulkan` | `cuda` when compiled in | Compute backend | Vulkan does not support `--fit`, `--cpu-affinity`, `--threads`, byte-based KV budgets or `--block-diffusion`. |
+| `--vk-device N` | `0` | Vulkan device index | `--backend vulkan` only |
+| `--host` / `--port` | `127.0.0.1` / `21493` | Bind address and port for `serve` | |
+| `--dashboard-port` | No extra listener | Run a read-only dashboard on a separate loopback port with `serve`. | Install `dashboard/` and choose a free port distinct from the API port. |
+| `--preset NAME` / `--preset-file PATH` | Off | Prepend arguments from `presets.json` to the command line. | Search `FUSIONRT_PRESETS_FILE`, `./presets.json`, the executable directory and `~/.fusionrt/presets.json` in order. Later arguments override the preset. List presets with `fusionrt presets`. |
+| `--max-seq N` | `4096` | Per-sequence context limit | Startup warns if below the model's `context_length`. For 32K/256K, increase as needed and use compressed KV. |
+| `--slots N` | `1` | Requested slot count | CUDA can schedule concurrent requests. Vulkan caches several prefixes. Multiple slots do not automatically enable single-slot `--spec-mtp`. |
 
-Vulkan 服务的 `GET /health` 用 `slots` 表示前缀缓存槽数，`scheduler_slots` 表示同时调度的请求数，目前为 1。`kv_dtype_requested` 保留启动选项，`kv_dtype` 显示加载时确定的格式。无论自动选择还是显式指定，显存压力和会话重置都不会改变已分配的 KV 布局。`kv_pages` 统计分配的物理页数，`kv_bytes` 和 `kv_reserved_bytes` 均为固定 KV 池的字节数，共享层只计一次。`ssm_bytes` 包含递归状态、回滚缓冲和各槽检查点。
+On Vulkan, `GET /health` reports prefix cache slots in `slots` and concurrent requests in `scheduler_slots` (currently 1). `kv_dtype_requested` records the startup setting; `kv_dtype` shows the format selected at load time. Memory pressure and session resets leave the allocated layout unchanged for both automatic and explicit settings. `kv_pages` counts physical pages. `kv_bytes` and `kv_reserved_bytes` both measure the fixed KV pool in bytes, counting shared layers once. `ssm_bytes` includes recurrent state, rollback buffers and per-slot checkpoints.
 
-#### 多槽调度与前缀复用
+#### Multi-slot scheduling and prefix reuse
 
-启动 `serve --slots 4` 后，用 `GET /health` 检查实际配置。
+After starting `serve --slots 4`, check the effective configuration with `GET /health`.
 
-| 要确认的行为 | 查看位置 |
+| Question | What to check |
 |---|---|
-| 能否同时推进多个请求 | `scheduler_slots` 是调度槽数，大于 1 时 `continuous_batching` 为真。CUDA 开启投机解码、块扩散或 MoE 路由追踪时，服务串行调度。 |
-| 哪些请求一起解码了 | `fused_decode_enabled` 表示已加载模型支持融合且服务已启用该路径。懒加载前为假。查看响应的 `fusionrt_diagnostics.fused_decode_steps` 或 `/v1/telemetry` 已完成请求的同名字段，大于 0 表示该请求参与过融合。只有一个请求就绪、带图输入或模型含 GDN 层时，都可能为 0。 |
-| 重试时复用了多少 | 对照每次的 `cached_tokens`、`prefilled_tokens` 和 `first_token_ms`。CUDA 在能恢复的前缀中比较节省的预填时间与从主机或磁盘回读的代价。非 MTP 路径优先复用能直接返回完整提示末尾 logits 的检查点。普通注意力模型每槽仅为最近的提示保留一行 logits，缺失时可重算最后一个词元。 |
+| Can multiple requests advance concurrently? | `scheduler_slots` counts scheduling slots. With more than one, `continuous_batching` is true. CUDA schedules serially during speculation, block diffusion or MoE route tracing. |
+| Which requests decoded together? | `fused_decode_enabled` indicates the loaded model supports fusion and the server enabled it. It is false before lazy loading. A positive `fusionrt_diagnostics.fused_decode_steps` in the response or the corresponding field of a completed request in `/v1/telemetry` confirms participation. The count may be zero with one ready request, image input or GDN layers. |
+| How much did a retry reuse? | Compare `cached_tokens`, `prefilled_tokens` and `first_token_ms` across attempts. CUDA weighs prefill savings against host or disk reads among recoverable prefixes. Without MTP it prefers checkpoints with final logits for the complete prompt. Standard attention retains one logit row per slot for the latest prompt and can recompute the final token if needed. |
 
-例如，重复发送同一条提示时，若 `cached_tokens == prompt_tokens` 且 `prefilled_tokens == 0`，说明无需重新预填。恢复状态仍可能花费时间，已完成请求此时会省略 `prefill_tok_s`。只追加少量词元时，固定开销对预填速率影响很大；比较续聊体验时请在相同历史和相同追加内容下看首词耗时。
+For example, `cached_tokens == prompt_tokens` and `prefilled_tokens == 0` on a repeated prompt indicate no new prefill. Restoring state may still take time. The completed request then omits `prefill_tok_s`. Fixed costs dominate the rate for very short additions. Compare time to first token for identical histories and additions.
 
-CUDA 多槽共用一个 KV 池。`--max-seq` 限制每条会话的长度，`--kv-vram-mb` 限制整个池的显存用量。预算自动且权重全部驻留时，引擎可用放置权重后剩余的显存增加池容量，最多为每槽容纳一条完整上下文。启动日志的 `pool_budget_bytes` 是上限，实际按需分配。用 `/health` 的 `kv_vram_budget_bytes` 和 `kv_reserved_bytes` 分别查看当前池的预算与已分配量。预算为零表示没有单独设限或模型尚未加载。
+CUDA slots share one KV pool. `--max-seq` limits each conversation; `--kv-vram-mb` limits the pool's VRAM. With an automatic budget and fully resident weights, remaining VRAM can increase capacity up to one full context per slot. The startup log gives the ceiling in `pool_budget_bytes`. Allocation is on demand. In `/health`, `kv_vram_budget_bytes` and `kv_reserved_bytes` show the current budget and allocation. A zero budget means no separate limit or a model that has yet to load.
 
-多个请求不必各自预留整条上下文。CUDA 随生成进度按页扩容。空间不足时，较早的请求优先推进；后来的请求可能暂停。引擎会先为无法重算的状态留出后备页，必要时用已有词元重建可回放的文本状态，不会再次采样或向客户端重复发送已生成的内容。并发请求可能轮流推进，只有 `fused_decode_steps` 才能确认共享了解码计算。
+Requests need not reserve full contexts. CUDA adds pages during generation. Under pressure, earlier requests take priority and later ones may pause. The engine reserves backing pages for states it cannot recompute. It can replay text from existing tokens without resampling or resending output. Concurrent requests may advance in turns. Check `fused_decode_steps` to confirm shared decode work.
 
-即使提示完全命中，切换会话时也可能需要把页搬回显存。`host_kv_pages` 和 `nvme_kv_pages` 是当前页数。要判断期间是否发生换页，可比较同一池两次 `/health` 中的 `kv_page_ins` 和 `kv_page_outs`。两者累计成功换入和换出显存的物理页数，共享页换出一次只计一页，双向交换各计一次。计数在池释放时归零，不统计持久化前缀导入。
+Switching conversations can require moving pages back to VRAM even with a complete prompt hit. `host_kv_pages` and `nvme_kv_pages` show current counts. Compare `kv_page_ins` and `kv_page_outs` across two `/health` snapshots of the same pool. These counters accumulate successful physical page transfers into and out of VRAM. Evicting a shared page counts once; a two-way swap counts once in each direction. Pool release resets them. Persistent prefix imports do not count.
 
-在含递归状态的 CUDA 模型上，回退一段再修改提示时，能复用多长取决于还保留着哪些检查点。引擎会在近期和较早的历史之间分配空间；QSA 稀疏索引的 `pooled_k` 留在实时缓冲区而不写入前沿检查点，并共享归档备份以减少重复占用。自动预算下，必要的检查点可使用剩余普通内存，再借用空闲的主机 KV 容量。其他请求确实需要这些页时，引擎可以释放独占的旧检查点。可用空间越少，回退时需要重算的部分可能越多。
+For recurrent CUDA models, reuse after editing an earlier prompt depends on retained checkpoints. The engine balances recent and older history. QSA sparse indices keep `pooled_k` in live buffers outside frontier checkpoints and share archive backups to save memory. With automatic budgets, required checkpoints use remaining pageable RAM and can borrow spare host KV capacity. When other requests need those pages the engine may release unshared older checkpoints. Less space can mean more recomputation after rollback.
 
-Vulkan 的所有槽共享一条上下文大小的 KV 页池，每页 128 个词元。增加 `--slots` 只增加可记录的会话数。若轮流重试时持续未命中，先看 `/health` 的 `kv_pages`。对没有共同前缀的会话，把每条已缓存历史（含生成部分）的词元数分别除以 128，向上取整后相加。共享的完整前缀页只需计一次。
+Vulkan slots share one context's worth of KV pages, 128 tokens each. Increasing `--slots` only increases the number of trackable conversations. If alternating retries keep missing, check `kv_pages` in `/health`. For unrelated conversations, divide each cached history length (including generation) by 128, round up separately and sum. Count shared full prefix pages once.
 
-例如，四条独立的 719 词元提示各生成 16 个词元，每条占 6 页，共需 24 页。`--max-seq 2048` 只有 16 页，依次访问四条会话可能每次都要重新预填。若显存和模型上下文允许，`--max-seq 4096` 提供 32 页，足以保留这组历史。
+For example, four unrelated 719-token prompts with 16 generated tokens each take six pages apiece, 24 total. `--max-seq 2048` provides only 16 pages, so cycling through all four may require prefill every time. Where VRAM and context allow, `--max-seq 4096` provides 32 pages and can retain all four histories.
 
-Vulkan 重试相同的纯文本提示时，优先复用原槽，新生成的内容会替换原回答。要沿用原回答，请在下一次请求里带上完整历史。下表说明如何从日志中的 `prefilled_tokens` 判断重算量。
+When retrying identical text on Vulkan, the original slot has priority and new output replaces the old answer. Send the full history to continue from the prior answer. Use `prefilled_tokens` in the log to interpret recomputation:
 
-| 重试条件 | 预填行为 |
+| Retry condition | Prefill behavior |
 |---|---|
-| 完整提示仍在，普通贪心模式不变 | 可直接复用首选词元 ID，重算 0 个词元。 |
-| 完整提示仍在，使用随机采样或 JSON 约束 | 这两种模式每槽最多在主机保存一行原始分数（词表大小 × 4 字节）。命中后按当前参数重新采样或施加约束，换种子也可以重算 0 个词元。 |
-| 在普通贪心与需要原始分数的模式之间切换 | 两种记录不能互换。即使全部提示词元相同，也需重算末行。 |
-| 模型含 GDN 状态或启用原生 MTP | 不复用上述末行输出。GDN 需要恢复匹配的状态检查点，可能要重算多个词元。 |
+| Complete prompt retained, still using ordinary greedy decoding | Reuse the preferred token ID with zero recomputation. |
+| Complete prompt retained, random sampling or JSON constraints | Store up to one raw score row per slot on the host (vocabulary size × 4 bytes). On a hit, resample or apply current constraints. Even a new seed may require zero recomputation. |
+| Switching between ordinary greedy and modes requiring raw scores | Records are incompatible. Recompute the final row even for identical prompt tokens. |
+| GDN state or native MTP | Neither final-row optimization applies. GDN needs a matching checkpoint and may recompute multiple tokens. |
 
-CUDA 融合解码时，各请求独立维护采样历史和随机数状态。同一批中有多个请求需要在 CPU 采样时（例如 `top_k=0` 的全词表随机采样），可并行处理这些行。GPU Top-K 和正在执行 JSON 约束的行走各自的路径。
+In CUDA fused decoding, each request has independent sampling history and RNG state. CPU sampling rows within one batch, such as full-vocabulary sampling with `top_k=0`, can run in parallel. GPU Top-K and JSON-constrained rows use separate paths.
 
-测并发吞吐时，用所有请求实际生成的词元总数除以从发出首个请求到收到最后一个完整响应的时间。各请求的 `decode_ms` 会重叠。复测时固定输入、采样参数和请求顺序，并记录实际 KV 格式、前缀命中长度和融合步数。命中长度改变后，预填批宽也可能改变。即使种子相同，甚至使用贪心解码，后续输出也可能不同。
+For concurrent throughput, divide total tokens generated by elapsed time from the first request sent to the last complete response received. Per-request `decode_ms` intervals overlap. Fix inputs, sampling and request order. Record the effective KV format, prefix hit length and fused steps. A change in prefix hits can change prefill batch width. Later output can differ even with the same seed or greedy decoding.
 
-#### 固定种子复测
+#### Repeating a test with a fixed seed
 
-`run`、`chat` 和 `bench-real` 接受 `--seed 42`。`serve` 启动时不接受这个选项。请在每个请求体中传 `"seed": 42`。省略 `seed` 或传 `null` 时，服务会为该请求生成新种子。
+`run`, `chat` and `bench-real` accept `--seed 42`. For `serve` pass `"seed": 42` in each request body instead of at startup. Omitting `seed` or sending `null` gives the request a fresh seed.
 
-`bench-real` 默认使用贪心解码（`--temp 0 --top-k 1`）。复测随机采样时需同时指定温度和候选范围。例如，复测 Qwen4-35B-A3B NVFP4 的生成配置可用 `--temp 1 --top-k 20 --top-p 0.95 --seed 42`。仅修改温度仍会保留一个候选。
+`bench-real` defaults to greedy decoding (`--temp 0 --top-k 1`). For stochastic tests specify both temperature and candidate range. For example, to reproduce Qwen4-35B-A3B NVFP4 generation settings use `--temp 1 --top-k 20 --top-p 0.95 --seed 42`. Changing temperature alone leaves just one candidate.
 
-即使固定种子，调度和计算路径也可能影响生成结果。排查时保持权重、输入词元、采样参数、输出长度和请求顺序一致，分别记录冷启动与前缀命中结果。
+Scheduling and compute paths can affect output with a fixed seed. Hold weights, input token IDs, sampling, output length and request order constant. Record cold starts and prefix hits separately.
 
-在笔记本上切换外接显示器后，先核对各次启动时的实际放置。独显驱动外屏时，桌面也会占用显存。对于 CUDA 稠密模型，查看 `/health` 的 `placement.gpu_resident_layers`、`total_layers` 和 `host_streamed_weight_bytes`。例如，52 层中有 25 层常驻时，前向计算需要分批传入其余 27 层的权重。对于 MoE，还要记录 `gpu_resident_experts` 和锁页缓存的预热状态。按显示配置和实际放置分组比较，避免把常驻层数的变化算作版本收益。
+When changing external displays on a laptop, check actual placement at each startup. A desktop on a discrete GPU consumes VRAM. For dense CUDA models inspect `placement.gpu_resident_layers`, `total_layers` and `host_streamed_weight_bytes` in `/health`. With 25 of 52 layers resident, for example, forward passes stream the other 27 layers in batches. For MoE record `gpu_resident_experts` and pinned cache warmup too. Group results by display configuration and placement to avoid crediting a version change for extra resident layers.
 
-复测预填时，分开记录服务就绪后的首次长请求、连续长请求和长解码后的长请求。即便三者均为零前缀命中，耗时也可能不同。比较相同输入的 `prefill_ms`，再查看客户端收到首个非空片段和首段正文的时间。若生成提前结束，保留实际输出长度，单独报告该条结果。
+Measure the first long request after readiness, consecutive long requests and a long request following extended decoding separately. Times can differ even with no prefix hits. Compare `prefill_ms` for identical inputs, then time to the first nonempty chunk and first visible answer text at the client. Record actual lengths and report early completions separately.
 
-[bench_regression_suite.py](../scripts/bench_regression_suite.py) 只做快筛。单次配对的 `PASS` 不能替代[固定版本串行 ABBA 验收](BENCHMARK.md)。先用固定对照程序加 `--output base.json` 保存结果，再用候选程序加 `--compare base.json --output candidate.json`。两次都要传 `--bin` 和相同的 `--models-root`，保持模型文件、筛选条件和 `--quick` 设置一致。旧报告若缺少 `args`，需用基线程序重新采集。脚本只比较本次选中的用例，仍需核对两次的用例清单和实际放置。
+[bench_regression_suite.py](../scripts/bench_regression_suite.py) provides a quick screen. A paired `PASS` cannot replace [serial ABBA against the fixed reference](BENCHMARK.md). Run the reference with `--output base.json`, then the candidate with `--compare base.json --output candidate.json`. Pass `--bin` and the same `--models-root` both times. Keep model files, filters and `--quick` identical. Regenerate old reports missing `args` with the reference binary. The script only compares selected cases. Check both case lists and actual placement.
 
-- `bench-model` 分别比较 `pp` 和 `tg` 的中位吞吐。快速模式跳过 28K 和 64K 用例。256K 长会话需另测。
-- `bench-real` 逐项比较各输入的首次预填吞吐，另比较各项热解码吞吐的平均值。查看 JSON 中的 `runs` 可核对具体输入长度和生成长度。
-- 排查 CUDA MoE 等待时，设置 `FUSIONRT_MOE_WAIT_PROFILE=1`，正常退出释放专家池后查看 `MoE async wait`。计数按单行和多行分组，累计各层 GPU 等待异步专家结果的纳秒数。它包含调度和计算等待，无法单独推算磁盘或 PCIe 耗时。正式计速前取消诊断变量。
+- `bench-model` compares median `pp` and `tg` throughput separately. Quick mode skips 28K and 64K. Test 256K sessions separately.
+- `bench-real` compares first-prefill throughput for each input and mean warm decode throughput across cases. Check `runs` in the JSON for actual input and output lengths.
+- To diagnose CUDA MoE waits, set `FUSIONRT_MOE_WAIT_PROFILE=1` and inspect `MoE async wait` after normal shutdown releases the expert pool. Single-row and multi-row counters accumulate nanoseconds of GPU waits for asynchronous experts across layers. They include scheduling and compute waits and cannot isolate disk or PCIe time. Unset the variable for formal timing.
 
-- **DFlash 2** 会根据实测耗时等信息选择验证宽度。宽度改变后，草稿提案和随机抽样的顺序可能变化。可加 `--no-adaptive-draft` 关闭宽度自适应，保留原采样参数，对比 `spec_proposed`、`spec_accepted` 和输出文本。两次文本不同本身不能证明采样分布有偏。
-- **动态 MoE** 即使关闭投机，专家在 CPU 和 GPU 上的计算也可能有数值差异。先比较两次普通解码，再比较投机解码。若普通解码已经分叉，用相同输入词元[对照冷热路径的 logits](MODEL_COMPATIBILITY.md#3-check-cuda-moe-placement)。
+- **DFlash 2** selects verification width using measured timings and other signals. Changes can reorder proposals and random draws. Try `--no-adaptive-draft` to fix width while preserving sampling parameters. Compare `spec_proposed`, `spec_accepted` and output text. Different text alone does not demonstrate sampling bias.
+- **Dynamic MoE** can give numerically different expert results on CPU and GPU even without speculation. Compare two ordinary decode runs before testing speculation. If they already diverge, [compare hot and cold logits](MODEL_COMPATIBILITY.md#3-check-cuda-moe-placement) on identical input token IDs.
 
-#### 断开生成后重试
+#### Retrying after a disconnect
 
-客户端在生成过程中断开连接后，重试时请重新发送完整提示。若想续写已经收到的部分回答，请把这段内容也放回输入。缓存命中只减少预填工作，每次请求仍按当前参数生成。
+Resend the complete prompt after a client disconnect during generation. Include any partial answer you want to continue. Cache hits reduce prefill work; generation still uses the current request settings.
 
-- CUDA 会尝试回退到可恢复的提示前缀。需要递归状态的模型依赖完整的检查点。
-- Vulkan 分页缓存可以保留已完成预填的纯文本提示，丢弃取消的生成后缀。含 GDN 的模型回退到预填检查点。例如 2428 个提示词元命中 2304 个时，还要重算 124 个。预填中途取消或带图请求不能依赖此行为。
+- CUDA tries to roll back to a recoverable prompt prefix. Recurrent models need complete checkpoints.
+- Vulkan paged caching can retain a fully prefilled text prompt and drop cancelled generation. GDN models roll back to the prefill checkpoint. For example, a hit on 2,304 of 2,428 prompt tokens leaves 124 to recompute. Do not rely on this for mid-prefill cancellation or image requests.
 
-排查时，先在 `GET /v1/telemetry` 的 `recent` 中确认原请求的 `phase` 为 `cancelled`，再查看重试请求的 `cached_tokens` 和 `prefilled_tokens`。如果客户端断开前服务端已经完成生成，记录可能是 `completed`。
+Check `recent` in `GET /v1/telemetry` for `phase` set to `cancelled` on the original request, then check `cached_tokens` and `prefilled_tokens` on the retry. The original may show `completed` if generation finished before disconnection.
 
-启动前设置 `FUSIONRT_TRACE_PREFIX=1` 可查看 CUDA 前缀选择。日志中 `longest_common` 是本次评估的候选里最长的公共前缀，`selected_common` 是选中候选的公共前缀，`restored` 是实际复用量。若公共前缀很长但恢复很短，可结合 `CUDA checkpoint` 日志检查主机预算淘汰、提示滚动替换和槽内数量限制。该诊断只记录长度、来源标志和原因，不记录词元内容。已淘汰的历史不参与比较。
+Set `FUSIONRT_TRACE_PREFIX=1` before startup to trace CUDA prefix selection. `longest_common` is the longest common prefix among evaluated candidates, `selected_common` the chosen candidate's common prefix and `restored` the actual reuse. If a long match restores little, check `CUDA checkpoint` logs for host budget eviction, rolling prompt replacement or per-slot limits. Logs include lengths, source flags and reasons only, never token contents. Evicted history is excluded.
 
-在 `active` 中看到 `phase=prefill` 时，`prefill_progress` 表示这次需要新计算的提示部分完成了多少。若同时有 `prefill_partial=true`，进度还计入了当前块已完成的层。即使进度大于零，`prefilled_tokens` 也可能仍为零。不要用这个百分比预测重试能命中多少词元。
+In `active` during `phase=prefill`, `prefill_progress` measures progress on the new portion of this prompt. With `prefill_partial=true` it includes completed layers of the current chunk. `prefilled_tokens` may still be zero with positive progress. The percentage does not predict reusable tokens on retry.
 
-Qwen4 的 CUDA 长提示逐层预填会在层边界检查取消。已经提交的 GPU 工作需要收尾，借用的专家显存也要恢复。以同一条 4155 词元提示为例，预填到约 2.48% 时断开，重试需重新处理全部提示。改在收到首批生成片段后断开，重试命中了全部 4155 个词元。两次都使用 Qwen4-35B-A3B NVFP4 与 DFlash 2，实际命中量还取决于保留的检查点。
+CUDA layer-wise prefill of long Qwen4 prompts checks cancellation at layer boundaries. Submitted GPU work must complete and borrowed expert VRAM must be restored. In a 4,155-token example, disconnecting at about 2.48% required a full retry. Disconnecting after the first generated chunks reused all 4,155 tokens. Both runs used Qwen4-35B-A3B NVFP4 with DFlash 2. Actual reuse depends on retained checkpoints.
 
-#### 全词表采样
+#### Full-vocabulary sampling
 
-温度大于零时，CLI 的 `--top-k 0` 或请求中的 `"top_k": 0` 取消候选数量限制。省略该参数时，模型或服务的默认设置仍可能限制候选数量。`top_p` 和 `min_p` 继续生效。例如 `top_k=20` 时，`top_p` 按前 20 个候选的总权重计算阈值。改为 `top_k=0` 后，阈值按所有可选词元的总权重计算。
+With positive temperature, `--top-k 0` in the CLI or `"top_k": 0` in a request removes the candidate limit. Omission may leave a model or service limit in effect. `top_p` and `min_p` still apply. With `top_k=20`, for example, `top_p` computes its threshold over the top 20 candidates' total weight. With `top_k=0` the threshold uses all eligible tokens.
 
-核对生效的参数时，Chat、Responses 和 Messages 可查看 `fusionrt_diagnostics.sampling`。使用 `/v1/completions` 时，请查看 `/v1/telemetry/stream` 中对应请求的 `sampling` 字段。
+For effective parameters check `fusionrt_diagnostics.sampling` in Chat, Responses and Messages. For `/v1/completions` check the request's `sampling` field in `/v1/telemetry/stream`.
 
-共享 CPU 采样器按分数区间分组，再按原始分数降序、同分词元 ID 升序排序。分组不舍弃候选。排序期间，每个并行处理的全词表行需要额外的主机临时空间。以 64 位 Windows 上 262144 个有效候选为例，候选副本约 4 MiB，分组偏移表约 108 KiB。估算峰值时要考虑同时处理的请求和投机验证行数。
+The shared CPU sampler groups scores into ranges, then sorts by descending raw score and ascending token ID for ties. Grouping drops no candidates. Each full-vocabulary row sorted in parallel needs temporary host memory. For 262,144 eligible candidates on 64-bit Windows, candidate copies take about 4 MiB and group offsets about 108 KiB. Account for simultaneous requests and speculative verification rows when estimating peak usage.
 
-#### Responses 多轮对话
+#### Multi-turn Responses
 
-调用 `/v1/responses` 或 `/v1/responses/input_tokens` 时，将要保留的历史消息、工具调用和工具结果按顺序放入 `input`，再追加本轮问题。使用托管模板的客户端需先展开模板，将指令和消息分别传入 `instructions` 和 `input`。本地 KV 缓存只能复用请求中已有的前缀。
+For `/v1/responses` and `/v1/responses/input_tokens`, place retained messages, tool calls and results in `input` in order, then append the current question. Clients using hosted templates must expand them first and pass instructions and messages in `instructions` and `input` respectively. Local KV can only reuse prefixes present in the request.
 
-服务无法通过 ID 查找外部会话、先前的响应或托管模板。给 `conversation`、`previous_response_id` 或 `prompt` 传入任何非 `null` 的值时，两个接口都会在推理前返回 HTTP 400。可省略这些字段或显式传入 `null`。
+The server cannot retrieve external conversations, prior responses or hosted templates by ID. Any value other than `null` for `conversation`, `previous_response_id` or `prompt` returns HTTP 400 on either endpoint before inference. Omit the fields or pass `null` explicitly.
 
-#### 生成前计算输入长度
+#### Counting input before generation
 
-将文本或图文请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`，读取响应顶层的 `input_tokens`。沿用生成时的系统提示、消息历史、工具定义和思考设置，服务会用本地模型的模板和分词器计算完整提示长度。超过当前上下文也能计数，方便客户端决定要裁掉多少历史。
+Send text or multimodal requests to `POST /v1/messages/count_tokens` or `POST /v1/responses/input_tokens` and read the top-level `input_tokens`. Use the same system prompt, history, tool definitions and reasoning settings as generation. The local template and tokenizer count the complete prompt even beyond the current window, so the client can decide how much history to trim.
 
-计数不进入推理队列，不会加载或唤醒模型。配置视觉编码器后，服务在 CPU 上解码图片，按生成时的缩放和合并规则计算图片及边界标记所占的词元，包含预置图片。未配置视觉编码器时，图片请求返回 400。计数包含可复用前缀。核对实际用量时，Responses 直接看 `usage.input_tokens`，Messages 要加上 `usage.cache_read_input_tokens`。
+Counting bypasses the inference queue and does not load or wake the model. With a vision encoder configured, CPU image decoding uses generation resize and merge rules to count image and boundary tokens, including preset images. Images without an encoder return 400. Counts include reusable prefixes. Compare against `usage.input_tokens` in Responses; in Messages add `usage.cache_read_input_tokens` to the input count.
 
-#### 判断输出是否截断
+#### Detecting truncated output
 
-如果工具调用已经完成，后续正文或思考却达到输出上限，流式和非流式响应都会保留该调用。此时 `/v1/chat/completions` 的 `finish_reason` 为 `length`，`/v1/messages` 的 `stop_reason` 为 `max_tokens`。如果最后一个输出块恰好是完整工具调用，这两个字段分别为 `tool_calls` 和 `tool_use`。
+Both streamed and non-streamed responses retain completed tool calls when later text or reasoning reaches the output limit. `/v1/chat/completions` returns `finish_reason` set to `length`; `/v1/messages` returns `stop_reason` set to `max_tokens`. If the last block is a complete tool call, these fields instead read `tool_calls` and `tool_use` respectively.
 
-当 `/v1/responses` 达到输出上限而文本或思考仍未结束时，响应和末尾输出项的 `status` 都是 `incomplete`，`incomplete_details.reason` 为 `max_output_tokens`。流式客户端收到 `response.output_item.done` 时也要检查 `item.status`。该事件表示此项不会再有增量。先前已完成的工具调用仍为 `completed`，截断的工具参数仅作为文本保留。
+When `/v1/responses` hits the limit during text or reasoning, `status` on both the response and final item is `incomplete` and `incomplete_details.reason` is `max_output_tokens`. On `response.output_item.done`, streaming clients must also check `item.status`. This event marks the end of deltas for that item. Earlier complete calls stay `completed`; truncated arguments survive only as text.
 
-回放工具调用时，Chat 的 `tool_calls[].function.arguments` 和 Responses 的 `function_call.arguments` 都可传 JSON 对象或编码该对象的字符串。仍需保留 Chat 的工具调用 `id` 或 Responses 的 `call_id`，用于匹配工具结果。服务返回的 `arguments` 仍为字符串。
+When replaying calls, Chat `tool_calls[].function.arguments` and Responses `function_call.arguments` accept a JSON object or a string encoding it. Retain Chat `id` or Responses `call_id` to match results. The server still returns `arguments` as a string.
 
-#### 并行工具结果的顺序
+#### Ordering parallel tool results
 
-并行工具可以按完成顺序回传结果。每条结果都要带上对应的调用 ID，即使多个调用使用同一个工具。原生模板会将连续的结果按调用顺序排列，图片和错误信息随对应结果一起移动。即使两次调用之间有推理摘要，或调用分属多条助手消息，仍按调用 ID 匹配原始顺序。中间有用户正文时不会跨正文重排。自定义 Jinja 模板收到原始消息顺序和调用 ID。
+Send parallel results in completion order, each with the matching call ID even for repeated calls to one tool. Native templates order consecutive results by call order, keeping images and errors with the corresponding result. IDs preserve ordering across reasoning summaries and assistant messages. Reordering never crosses user text. Custom Jinja templates receive the original message order and call IDs.
 
-在 Responses 流中，按 `item_id` 拼接 `response.function_call_arguments.delta`，它对应输出项的 `id`。用 `call_id` 回传执行结果。思考项也会占用 `output_index`，因此第一个函数调用可能从索引 1 开始。如果只需要完整参数，可以等 `response.completed` 后读取 `response.output`，避免重复执行增量和最终结果。
+In Responses streams, concatenate `response.function_call_arguments.delta` by `item_id`, which matches the output item's `id`. Return the result using `call_id`. Reasoning items also consume `output_index`, so the first function may start at index 1. If you only need complete arguments, wait for `response.completed` and read `response.output` to avoid executing both deltas and final results.
 
-例如，下面的 Python 代码从已完成的响应中提取两次 `lookup`，用本地示例数据模拟逆序完成。这里 `request` 是使用数组形式 `input` 的原请求，`response` 是完成事件中的 `response` 对象。将 `followup` 发送到 `/v1/responses` 即可继续对话。
+This Python example extracts two `lookup` calls from a completed response and simulates reverse completion with local data. `request` is the original request with array `input`. `response` is the completion event's `response` object. Send `followup` to `/v1/responses` to continue.
 
 ```python
 import json
@@ -198,319 +202,321 @@ followup = {**request, "tool_choice": "auto",
             "input": request["input"] + response["output"] + results}
 ```
 
-#### 工具名称与别名
+#### Tool names and aliases
 
-Chat 和 Responses 可通过 `tool_choice` 限制本轮可用的函数。先在 `tools` 中声明函数，再按接口传入以下对象之一。
+Chat and Responses can restrict functions for this turn with `tool_choice`. Declare functions in `tools`, then pass the appropriate object:
 
-- Chat 使用 `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup"}}]}}`。
-- Responses 使用 `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}`。
+- Chat: `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup"}}]}}`.
+- Responses: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}`.
 
-`auto` 允许直接回答，`required` 要求调用至少一个允许的函数。仅允许列表内的声明会传给模板，输出必须精确匹配函数名。改变列表可能影响前缀缓存命中。未声明的名称、非函数工具和空的必选列表会返回 400。
+`auto` permits a direct answer; `required` requires at least one allowed function. Only listed declarations reach the template. Output must match a function name exactly. Changing the list may affect prefix reuse. Undeclared names, non-function tools and empty required lists return 400.
 
-未设置 `allowed_tools` 时，解析模型输出先在请求声明的全部工具中查找精确名称。找不到时才尝试恢复别名，且必须唯一匹配。例如，同时声明 `mcp__fs__edit` 和 `mcp_fs_edit` 后，`mcp.fs.edit` 存在歧义，服务不会将它作为工具调用返回。即使 `tool_choice` 指定了前者，后者的参数也不会被转交给前者。
+Without `allowed_tools` the parser first checks exact names among all declared tools, then attempts unique alias recovery. For example, with `mcp__fs__edit` and `mcp_fs_edit` both declared, `mcp.fs.edit` is ambiguous and cannot become a tool call. Even if `tool_choice` selects the former, the latter's arguments cannot be redirected to it.
 
-#### 强制工具调用与停止串
+#### Forced calls and stop strings
 
-要求必须调用工具或指定工具名时，如果生成在首个有效调用完成前自然结束或命中停止串，非流式请求返回 HTTP 500，已开始的流式请求发送错误事件。客户端应检查流中的错误，避免将截断的参数交给工具执行。若触发的是输出词元上限，服务仍按各协议报告长度不足。
+When a tool is mandatory or named, natural termination or a stop string before the first valid call completes returns HTTP 500 for non-streaming and an error event for an open stream. Check streaming errors to avoid executing incomplete arguments. Token limits still use each protocol's length reporting.
 
-Qwen4 在 `tool_choice` 要求调用工具或指定函数名时会关闭该轮思考。检查 `fusionrt_diagnostics.reasoning`，即使 `requested_effort` 是 `high`，也可能看到 `effective_effort` 为 `off`、`source` 为 `forced_tool`。工具返回后若允许直接回答，将下一轮设为 `auto`。思考设置或工具前缀随之变化时，回传全部历史也可能出现零缓存命中。用 `usage.input_tokens_details.cached_tokens` 核对 Responses 的实际复用量。
+Qwen4 disables reasoning for a turn when `tool_choice` requires a tool or specifies a function. In `fusionrt_diagnostics.reasoning`, even with `requested_effort` set to `high`, `effective_effort` may be `off` with `source` set to `forced_tool`. After tool results, use `auto` on the next turn to allow direct answers. Changes to reasoning settings or tool prefixes can cause zero hits despite full history. Check `usage.input_tokens_details.cached_tokens` for actual Responses reuse.
 
-#### 每轮最多调用一个工具
+#### At most one call per turn
 
-默认允许模型在一轮里提出多个工具调用。需要按顺序执行时，在 `/v1/chat/completions` 或 `/v1/responses` 请求中设置 `"parallel_tool_calls": false`。`/v1/messages` 使用 `"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}`。
+By default a model can propose multiple calls per turn. For serial execution set `"parallel_tool_calls": false` on `/v1/chat/completions` or `/v1/responses`. For `/v1/messages` use `"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}`.
 
-流式和非流式响应都只返回第一个成功解析的调用。自动选择时也可以直接回答。客户端执行工具后，带上调用 ID 和结果继续请求，让模型决定下一步。此设置仅约束当前轮的输出，保留历史中的并行调用。
+Streaming and non-streaming responses return only the first successfully parsed call. Auto mode may answer directly. Execute the tool and send the call ID and result with the next request. This constraint applies only to the current output; parallel calls in history are preserved.
 
-### 2. 硬件画像、显存与 KV 调度
+### 2. Device profiles, VRAM and KV scheduling
 
-| 参数 | 默认值 | 作用说明 | 边界与注意 |
+| Option | Default | Purpose | Notes |
 |---|---|---|---|
-| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 可用 `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` 导出（目录需已存在）；`device_profile.v1` 支持 `heuristic_l2_bytes`、`l2_size_bytes` 回退、`pcie_d2h_latency_us`、`pcie_latency_source` 及可空的可选上限字段 |
-| `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
-| `--elastic-vram` / `--no-elastic-vram` | 开启 | CUDA 按实际映射页在多个专家池间分配可借显存。WDDM 下在请求边界、首次解码、跨入新 KV 页及图捕获前检查余量。出现本地显存降级时，优先归还有主机副本的专家占用，避免立即借回刚释放的空间。 | 关闭时保留保守的 WDDM 预留，停用降级反馈 |
-| `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
-| `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
-| `--kv-vram-mb` / `--host-kv-mb` | 默认自动（CUDA `serve`） | 显存 KV 池 / 主机 KV 分页的预算，单位 MiB | 省略 `--host-kv-mb` 时，按权重加载方式、可用内存、预留量、上下文和锁页余量规划。递归状态按快照需求分配，必要快照可以借用未占用的自动 KV 预算。显式传值固定主机 KV 预算，`--host-kv-mb 0` 关闭主机 KV 分页，不会关闭前缀缓存 |
-| `--nvme-kv-dir PATH` / `--nvme-kv-gb GiB` | 未指定目录 / 自动预算（CUDA） | 指定运行期间 KV 换页目录和整数 GiB 预算，显式传 0 禁用该池的 NVMe 换页 | 目录本身不保证会换页。用 `/health` 的 `nvme_kv_budget_bytes`、`nvme_kv_bytes` 和页计数核对；跨重启复用文本前缀另用 `--kv-cache-dir` |
-| `--gdn-state-dtype` | `fp32` | GDN 递归状态存储精度：`fp32`、`bf16` | 仅 CUDA。`bf16` 把递归状态显存砍半（多槽并发收益翻倍）；内部递推仍严格 FP32 累加，仅写回时单次 RNE 舍入。BF16 状态下预填走逐 token 通用路径（chunked 快路径与 r1 寄存器路径自动禁用），与 `--block-diffusion` 互斥。长程数值质量建议先用 `kernprobe quality-diff` 对拍后再启用 |
+| `--profile FILE` / `--no-profile` | Auto-detect | Load a hardware profile from `inferpeak` with measured GPU, CPU and PCIe bandwidth and a graph recommendation. | Export with `inferpeak --backend cuda --device 0 --calibrate --profile-dir ~/.fusionrt` (create the directory first). `device_profile.v1` supports `heuristic_l2_bytes` with `l2_size_bytes` as a fallback, `pcie_d2h_latency_us`, `pcie_latency_source` and nullable optional limits. |
+| `--graph` / `--no-graph` | Auto | Force CUDA Graph on or off. | Streaming `--fit` only replays eligible resident prefixes. Vulkan does not support this option. |
+| `--elastic-vram` / `--no-elastic-vram` | On | CUDA allocates spare VRAM across expert pools based on mapped pages. On WDDM it checks headroom at request boundaries, on the first decode step, when entering a new KV page and before graph capture. When WDDM demotes local memory, FusionRT releases space held by experts with host copies first and avoids immediately reclaiming it. | Turning this off keeps a conservative WDDM reserve and disables feedback from demotions. |
+| `--kv-dtype` | `auto` | KV cache format: `auto`, `f32`, `f16`, `bf16`, `fp8`, `q8_0`, `k8v4` or `k4v4`. CUDA also supports `nvfp4` and `tq3`. | Fixed at load time. For a 256K context on Blackwell, use `nvfp4`. For other GPUs, try `q8_0` or `k8v4`. |
+| `--fit` / `--no-fit` | On (CUDA) | Stream layers automatically when a dense model exceeds available VRAM. | No streaming uploads if the model fits. Streaming uses asynchronous double-buffered prefetch when the budget allows, otherwise a single buffer. |
+| `--kv-vram-mb` / `--host-kv-mb` | Auto (CUDA `serve`) | Set the GPU KV pool and host KV paging budgets in MiB. | Omit `--host-kv-mb` to plan host capacity based on weight loading, available RAM, reserves, context length and pinning headroom. Recurrent state is allocated as snapshots require it. Essential snapshots may borrow unused automatic KV capacity. An explicit value fixes the host budget. `--host-kv-mb 0` disables host KV paging but leaves prefix caching enabled. |
+| `--nvme-kv-dir PATH` / `--nvme-kv-gb GiB` | No directory / automatic budget (CUDA) | Set the directory and whole-GiB budget for runtime KV paging. Set the budget to 0 to disable NVMe paging for this pool. | A directory alone does not guarantee paging. Check `nvme_kv_budget_bytes`, `nvme_kv_bytes` and page counts in `/health`. Use `--kv-cache-dir` separately to reuse text prefixes across restarts. |
+| `--gdn-state-dtype` | `fp32` | GDN recurrent state storage: `fp32` or `bf16`. | CUDA only. `bf16` halves state memory per slot, doubling the savings with two slots. Recurrence still accumulates in FP32, rounding once to nearest even on writeback. BF16 state uses per-token prefill and disables the chunked fast path and r1 register path. It is incompatible with `--block-diffusion`. Check long-context quality with `kernprobe quality-diff` before enabling it. |
 
-#### 按需加载和空闲释放（CUDA serve）
+#### Load on demand and release memory when idle (CUDA serve)
 
 ```sh
 fusionrt serve --model ./model.gguf --lazy --idle-sleep 60 --idle-unload 300
 ```
 
-`--lazy` 启动时读取模型元数据，首个通过输入解析的推理请求触发权重加载。查询 `GET /health`、发送无效 JSON 或空消息列表都不会唤醒模型。实际可用上下文长度取决于加载后的内存分配，超长请求仍可能触发加载。
+`--lazy` reads model metadata at startup and loads weights on the first inference request that passes input parsing. `GET /health`, invalid JSON and empty message lists do not wake the model. Memory allocations at load time determine the usable context length, so even an oversized request can trigger a load.
 
-示例中，队列连续空闲 60 秒后休眠，空闲满 300 秒后卸载。两个计时器可单独使用，默认均为 0（关闭）。如果卸载时间早于或等于休眠时间，服务直接卸载。正在生成的请求不受空闲计时器限制。
+In this example, the model sleeps after 60 seconds with an idle queue and unloads after 300 seconds of total idle time. Both timers default to 0 (off) and work independently. If the unload timeout is shorter than or equal to the sleep timeout, the server unloads directly. Idle timers never interrupt generation.
 
-| `GET /health` 中的 `lifecycle` | `loaded` | `sleeping` | 下次推理 |
+| `lifecycle` in `GET /health` | `loaded` | `sleeping` | Next inference request |
 |---|---|---|---|
-| `unloaded` | false | false | 加载权重 |
-| `sleeping` | true | true | 唤醒已加载的模型 |
-| `ready` | true | false | 使用当前模型 |
+| `unloaded` | false | false | Load weights |
+| `sleeping` | true | true | Wake the loaded model |
+| `ready` | true | false | Use the current model |
 
-#### 健康检查与流式错误
+#### Health checks and streaming errors
 
-检查 `GET /health` 时，把 HTTP 状态码和 `lifecycle` 一起看。仅凭 `service_ready=false` 重启服务，会打断正常的按需加载流程。
+Check both the HTTP status and `lifecycle` in `GET /health`. Restarting the server solely because `service_ready=false` interrupts normal on-demand loading.
 
-| 观测结果 | 客户端处理 |
+| Observation | Client action |
 |---|---|
-| HTTP 200，`unloaded` 或 `sleeping` | 可直接提交推理请求。若使用 `--lazy`，一直轮询等待 `ready` 无法触发首次加载。 |
-| HTTP 200，`ready` | 可提交请求。即使 `warmup_state=warming`，服务也可以在后台预热锁页缓存期间推理。 |
-| HTTP 503，`fatal_gpu_error` | 停止向该进程发送推理请求，记录 `fatal_error` 并重启服务。触发故障的请求保留原始错误。新请求、排队请求和其他正在生成的非流式请求返回 503。其他已开始的流通过 SSE 报错。 |
+| HTTP 200, `unloaded` or `sleeping` | Send an inference request. With `--lazy`, polling until `ready` cannot trigger the first load. |
+| HTTP 200, `ready` | Send requests normally. Even with `warmup_state=warming`, inference can run while the pinned cache warms in the background. |
+| HTTP 503, `fatal_gpu_error` | Stop sending inference requests to this process, record `fatal_error` and restart the server. The triggering request retains its original error. New requests, queued requests and other active non-streaming requests return 503. Other streams already in progress report the error over SSE. |
 
-推理请求也可能因队列已满收到 503。此时先查 `/health` 确认原因。若 `stalled=true`，`GET /health` 会返回 HTTP 503（`status="stalled"`、`service_ready=false`），可用 `stall_phase`、`stall_detail` 和 `stall_seconds` 定位停滞阶段。停滞告警本身不会终止正在执行的生成。
+A full queue can also cause a 503 on inference. Check `/health` first. If `stalled=true`, `GET /health` returns HTTP 503 (`status="stalled"`, `service_ready=false`). Use `stall_phase`, `stall_detail` and `stall_seconds` to locate the stall. A stall warning alone does not stop active generation.
 
-SSE 已经开始后，HTTP 状态码无法反映后续推理失败。`/v1/completions` 和 `/v1/chat/completions` 的客户端应检查每个 JSON 数据帧的顶层 `error` 字段，收到错误后即使看到 `[DONE]` 也应将本次请求记为失败。`/v1/responses` 和 `/v1/messages` 的客户端应处理 `event: error`。
+Once SSE starts, the HTTP status cannot reflect later inference failures. Clients of `/v1/completions` and `/v1/chat/completions` should check the top-level `error` field of every JSON data frame. If an error arrives, mark the request as failed even if `[DONE]` follows. Clients of `/v1/responses` and `/v1/messages` should handle `event: error`.
 
-#### 跨进程复用文本前缀（CUDA）
+#### Reuse text prefixes across processes (CUDA)
 
-为 `serve` 或 `run` 指定 `--kv-cache-dir`，下次启动时指向同一目录。示例使用本机私有目录。
+Set `--kv-cache-dir` for `serve` or `run` and point it at the same directory on the next start. This example uses a private local directory.
 
 ```sh
 fusionrt serve --model /path/to/model.gguf --max-seq 65536 --kv-dtype nvfp4 --kv-cache-dir ./private-cache --idle-unload 60
 ```
 
-服务空闲卸载时会尝试写出可恢复的状态。等卸载完成后再结束进程，强制终止可能丢失尚未写完的快照。重启后仍需由客户端发送包含历史的完整请求。检查服务日志中的 `cached_tokens`、`prefilled_tokens` 和 `prefill_ms`，分别确认复用量、重算量和预填耗时。模型加载时间单独计算。
+The server tries to save recoverable state when unloading after an idle period. Wait for unloading to finish before stopping the process. A forced exit can lose unfinished snapshots. After a restart, the client must still send the full request including history. Check `cached_tokens`, `prefilled_tokens` and `prefill_ms` in the server logs for tokens reused, tokens recomputed and prefill time, respectively. Model loading is timed separately.
 
-部分稀疏注意力模型还需要 KV 页之外的索引或压缩窗口。当前磁盘快照不保存这些状态。使用 DSA 独立索引的模型只能在原会话槽内复用前缀，使用独立压缩窗口的模型会重新预填。两者都跳过磁盘前缀读写。如果目标或草稿使用无法回滚的压缩窗口，CUDA 会回退到普通解码，诊断原因是 `state_not_rewindable`。对其他模型，新写入的快照会清零主模型和原生 MTP 超出各自有效长度的 KV 行，已有文件不会自动重写。
+Some sparse attention models need indices or compression windows in addition to KV pages. Disk snapshots currently omit this state. Models with a separate DSA index can reuse prefixes only in the original session slot. Models with a separate compression window repeat prefill. Both skip disk prefix reads and writes. If either the target or the draft uses a compression window that cannot rewind, CUDA falls back to ordinary decoding with reason `state_not_rewindable`. For other models, new snapshots zero KV rows beyond the respective valid lengths of the main model and native MTP. Existing files are left unchanged.
 
-CUDA 服务加载模型后，可在请求前后对比 `GET /health` 的 `disk_prefix`。其中 `enabled` 表示当前模型是否启用持久化，`attempts` 统计匹配后实际尝试导入的次数，`hits` 和 `restored_tokens` 分别累计成功恢复的次数和复用的前缀长度。内存命中和未匹配的请求不增加计数。每尝试一份快照，`attempts` 增加一次。快照无法读取或校验失败时，服务会保留其他槽和内存归档中仍可用的前缀，只继续尝试能复用更长前缀的磁盘快照。回退到内存前缀不会增加磁盘命中计数。因此单次请求的 `attempts` 可能增加多次，`hits` 只统计成功恢复。计数随缓存重新配置而重置，模型未加载时显示关闭和零值。`nvme_kv_bytes` 仅统计临时换出的 KV 页。
+After the CUDA server loads a model, compare `disk_prefix` in `GET /health` before and after a request. `enabled` indicates whether persistence is enabled for this model. `attempts` counts actual import attempts after matching. `hits` counts successful restores and `restored_tokens` totals the prefix tokens restored. Memory hits and unmatched requests do not increment these counters. Each snapshot tried adds one to `attempts`. If a snapshot is unreadable or fails validation, the server retains usable prefixes in other slots and memory archives and only tries further disk snapshots that could restore a longer prefix. Falling back to memory does not count as a disk hit. A single request can therefore increment `attempts` several times, while `hits` tracks successful restores only. Reconfiguring the cache resets the counters. With no model loaded, persistence shows as disabled and counters read zero. `nvme_kv_bytes` counts only temporarily paged-out KV data.
 
-* 默认关闭。启用后，`--kv-cache-gb` 设定磁盘预算（默认 16 GiB，传 0 关闭），`--kv-cache-min-tokens` 设定写入快照和从磁盘恢复时的最短前缀（默认 4096）。恢复时按可直接复用的词元数判断，循环模型取可用检查点位置，稠密模型需要重算末词元时扣除该词元。低于下限时跳过磁盘读取，内存前缀复用不受此限制。
-* 复用取决于权重指纹、运行参数、实际 token 前缀与可用检查点。GGUF 与 Safetensors 按加载的文件清单识别，包含分片、外部 MTP 权重和 PLE 表。没有可用快照时回退到重新计算。包含图片的会话不写出。投机草稿的工作窗口可能需要重新积累。
-* 模型文件指纹使用文件大小、修改时间和首尾各 64 KiB 的内容。仅修改时间变化也会触发冷算。若替换权重时保留了大小、修改时间和文件首尾，请换用新的缓存目录，以免复用旧状态。升级到这套指纹规则后，旧快照将不再命中。
-* 快照含输入 token 和模型状态。只使用可信、访问受限的本地目录。更换同路径权重后建议清空对应缓存，文件指纹仅抽样读取。不要把快照放进仓库或与其他用户共享。
+* Disk prefix reuse is off by default. Once enabled, `--kv-cache-gb` sets the disk budget (16 GiB by default, 0 to disable). `--kv-cache-min-tokens` sets the minimum prefix length for both saving and restoring snapshots (default 4096). Restores count only directly reusable tokens. Recurrent models use the available checkpoint position. Dense models subtract the last token if it must be recomputed. Shorter prefixes skip disk reads. This limit does not apply to in-memory reuse.
+* Reuse depends on weight fingerprints, runtime parameters, the actual token prefix and available checkpoints. For GGUF and Safetensors the file list includes all loaded shards, external MTP weights and PLE tables. If no usable snapshot exists, FusionRT recomputes the prefix. Sessions containing images are never saved. The speculative draft may need to rebuild its working window.
+* Model file fingerprints include size, modification time and the first and last 64 KiB. Changing only the modification time forces a cold start. If replacement weights retain all these attributes, use a new cache directory to avoid restoring stale state. Snapshots from before this fingerprint scheme no longer match.
+* Snapshots contain input tokens and model state. Use a trusted local directory with restricted access. Clear the corresponding cache after replacing weights at the same path because fingerprints sample only part of each file. Keep snapshots out of repositories and do not share them with other users.
 
-#### 重启后多久能看到回答
+#### Measure time to first answer after a restart
 
-分别记录进程启动、`/health` 显示模型就绪、客户端发出请求、收到首个非空 `delta.reasoning_content` 和首个非空 `delta.content` 的时刻。只包含角色的首个 SSE 事件不计入两种输出时间。没有思考片段时只记录正文。对比时每次重启服务，保持模型、参数和请求相同，交替使用空目录和已有快照的目录。
+Record process start, model readiness in `/health`, client request time, first nonempty `delta.reasoning_content` and first nonempty `delta.content` separately. A role-only SSE event does not count toward either output time. If no reasoning arrives, record only the answer. Restart the server for each comparison with the same model, settings and request. Alternate between an empty directory and one containing snapshots.
 
-例如，在 RTX 5070 Ti Laptop 12 GB 上，`24b3b6f` 加载 Qwen4-35B-A3B UD-Q4_K_M，使用 CUDA、262144 上下文、NVFP4 KV、4041 个显存专家槽、同一专家热度文件和 N-gram 7。服务就绪后立即提交相同的 21542 词元标记召回请求，默认 high，温度 1，top-p 0.95，top-k 20，min-p 0，无惩罚，seed 42。按空、有、有、空顺序各启动一次，四次都按要求返回三个标记。两次磁盘命中各恢复 21504 个词元，重算 38 个。
+In one test, `24b3b6f` loaded Qwen4-35B-A3B UD-Q4_K_M on an RTX 5070 Ti Laptop 12 GB with CUDA, a 262144-token context, NVFP4 KV, 4041 GPU expert slots, the same expert frequency file and N-gram 7. Each run sent the same 21542-token marker recall request as soon as the server was ready, with the default high effort, temperature 1, top-p 0.95, top-k 20, min-p 0, no penalties and seed 42. The four starts used empty, populated, populated and empty directories, in that order. All four returned the three requested markers. Each disk hit restored 21504 tokens and recomputed 38.
 
-| 两次请求的平均等待时间 | 空目录 | 已有快照 |
+| Average wait over two requests | Empty directory | Existing snapshot |
 |---|---:|---:|
-| 发出请求到首段思考 | 16.42 秒 | 0.93 秒 |
-| 发出请求到首段正文 | 18.07 秒 | 2.70 秒 |
-| 启动进程到首段正文 | 28.30 秒 | 11.80 秒 |
+| Request to first reasoning text | 16.42 s | 0.93 s |
+| Request to first answer text | 18.07 s | 2.70 s |
+| Process start to first answer text | 28.30 s | 11.80 s |
 
-此例未计入上次写出快照的时间。恢复后仍要加载模型。排查 CUDA MoE 启动开销时，可在模型卸载日志中查看 `MoE readonly uploads: phase=load`。`mmap_pack_ns` 包含读取与打包，`slot_wait_ns` 记录等待可用上传槽的时间，`submit_ns` 记录主机提交传输的耗时。异步上传可与其他权重加载重叠，不能将这些时间再加到启动耗时上。
+This example excludes the previous snapshot write. A cache hit still requires model loading. To investigate CUDA MoE startup costs, look for `MoE readonly uploads: phase=load` in the unload log. `mmap_pack_ns` includes reading and packing, `slot_wait_ns` measures time waiting for an upload slot and `submit_ns` measures time the host spent submitting transfers. Asynchronous uploads may overlap with other weight loading, so do not add these times to startup time.
 
-#### 请求级前缀复用
+#### Request-level prefix reuse
 
-CUDA 服务完成一次前缀比较后，`fusionrt_diagnostics` 和 `/v1/telemetry` 的历史请求会报告 `prefix_common_tokens`（比较过的候选中最长的相同前缀）和 `prefix_restore_gap_tokens`（其中未能复用的部分）。例如，输入 1000、相同 990、缓存命中 800 时，有 10 个词元在匹配范围之外，另有 190 个相同词元需要重算。差额可以来自状态检查点、恢复代价或重算末行等因素，单凭它无法确定原因。未测量时省略字段。诊断无需保存提示词。
+After the CUDA server compares prefixes, `fusionrt_diagnostics` and request history in `/v1/telemetry` report `prefix_common_tokens` (the longest common prefix among candidates examined) and `prefix_restore_gap_tokens` (the portion of that prefix not reused). For example, with 1000 input tokens, 990 matching and 800 cached, 10 tokens fall outside the match and 190 matching tokens need recomputation. Checkpoint positions, restore costs or recomputing the last row can all contribute to this gap. It cannot identify the cause on its own. Unmeasured fields are omitted. These diagnostics do not require storing prompts.
 
-排查重试延迟时，分别核对主模型和草稿。例如，主模型日志显示 `prompt_tokens=411 cached_tokens=384`，表示仍需预填 27 个词元。若同时看到 `draft_prefilled_tokens=411`，草稿重算了整个提示。若 `spec_proposed=0` 且草稿预填和命中均为零，不能据此认定草稿完整命中。
+When investigating retry latency, check the main model and draft separately. A main model log of `prompt_tokens=411 cached_tokens=384` leaves 27 tokens to prefill. If you also see `draft_prefilled_tokens=411`, the draft recomputed the entire prompt. When `spec_proposed=0` and both draft prefill and cache hits are zero, do not infer a full draft cache hit.
 
-`/v1/completions` 的 `usage.prompt_tokens_details.cached_tokens` 表示本次请求的复用量，已包含在 `prompt_tokens` 中。流式请求同时设置 `"stream":true` 和 `"stream_options":{"include_usage":true}`，在结束原因之后、`[DONE]` 之前读取 `choices: []` 的用量事件。默认流不发送该事件。
+In `/v1/completions`, `usage.prompt_tokens_details.cached_tokens` counts tokens reused on this request. They are already included in `prompt_tokens`. For streaming, set both `"stream":true` and `"stream_options":{"include_usage":true}`. Read the usage event with `choices: []` after the finish reason and before `[DONE]`. Streams omit this event by default.
 
-`/health` 的 `graph_enabled` 表示服务配置。查看响应里的 `fusionrt_diagnostics.cuda_graph`，可确认主模型在本次生成中是否至少使用过一次 CUDA Graph。部分层或部分步骤使用图也会返回 `true`。只生成首个 token、使用其他后端或图捕获失败都可能返回 `false`。要确认捕获失败的原因，请查看服务日志。
+`graph_enabled` in `/health` reports the server configuration. Check `fusionrt_diagnostics.cuda_graph` in the response to see whether the main model used CUDA Graph at least once during generation. Even a subset of layers or steps counts as `true`. Generating only the first token, using another backend or failing graph capture can yield `false`. Check the server log for capture failure details.
 
-**多轮截图任务**。用同一组请求依次回放首张图、追加文本、再次加图、再追加文本。固定图片内容与顺序、消息历史、模型、采样和上下文配置。每轮记录以下数据。
+**Multi-turn screenshot tasks.** Replay the same sequence: an initial image, more text, another image, then more text. Hold image contents and order, message history, model, sampling and context settings constant. Record the following for each turn.
 
-| 要区分的情况 | 如何核对 |
+| What to distinguish | How to check |
 |---|---|
-| 新增输入和历史重算 | 同时记录 `prompt_tokens`、`cached_tokens` 和 `prefilled_tokens`。例如上一轮输入 1,046，本轮输入 3,763、命中 1,046，说明已复用上一轮全部输入。其余 2,717 个词元还可能包含上轮回复和模板标记。仅看命中百分比无法判断是否丢失历史。 |
-| 图片处理与预填 | 在 `/v1/telemetry` 对照 `queue_ms`、`prepare_ms`、`prefill_ms` 和 `first_token_ms`。准备阶段包含模板、分词和可能的视觉编码。首个生成词元可能属于思考或工具调用。追加很短的文本时优先比较首字延迟。 |
-| 专家权重传输 | CUDA 分层 MoE 在已有图片位置偏移时也可借用临时空间批量预填。日志中 `MoE single-sweep prefill` 表示已选用该路径。`window_calls` 是窗口调用次数，实际上传量看 `MoE readonly uploads` 中的 `phase=prefill` 和 `bytes`，注意统计范围。 |
-| 失败或取消 | 对已进入队列且最终为 `failed` 的请求，查看 `failure_phase` 和 `error_category`。客户端断开可能显示 `cancelled`。进行中的 `prefill_partial` 是部分进度标记，停机前的速度只能作为中间观测。 |
+| New input vs. recomputed history | Record `prompt_tokens`, `cached_tokens` and `prefilled_tokens` together. If the previous input had 1,046 tokens and the current request has 3,763 with 1,046 cached, all previous input was reused. The remaining 2,717 may include the previous answer and template tokens. Cache hit percentage alone cannot tell you whether history was lost. |
+| Image processing vs. prefill | Compare `queue_ms`, `prepare_ms`, `prefill_ms` and `first_token_ms` in `/v1/telemetry`. Preparation includes templating, tokenization and any vision encoding. The first generated token may belong to reasoning or a tool call. For short text additions, compare time to first token first. |
+| Expert weight transfers | CUDA tiered MoE can borrow scratch space for batched prefill even with existing image position offsets. The log entry `MoE single-sweep prefill` identifies this path. `window_calls` counts window calls. For actual upload volume, check `phase=prefill` and `bytes` in `MoE readonly uploads` and note the reporting interval. |
+| Failure vs. cancellation | For requests that entered the queue and ended as `failed`, inspect `failure_phase` and `error_category`. A disconnected client may appear as `cancelled`. During prefill, `prefill_partial` marks partial progress. Throughput observed before the run stops is provisional. |
 
-HTTP 响应可能先于遥测入账。自动化回放应按请求 `id` 匹配 `active` 和 `recent` 中的记录，避免直接读取 `recent[0]`。单客户端独占服务时，可以先记录已知请求编号，再等新编号进入 `recent`。若服务为闭合思考而内部续写，日志可能出现第二次预填，遥测仍按一次外部请求统计。比较总耗时前还要核对实际生成长度。
+HTTP responses can arrive before telemetry updates. Match by request `id` across `active` and `recent` in automated replays instead of assuming `recent[0]` is the right record. If one client has exclusive use of the server, record known request IDs and wait for a new ID in `recent`. If the server continues generation internally to close a reasoning block, logs may show a second prefill. Telemetry still counts one external request. Check actual output lengths before comparing total times.
 
-在 CUDA 分层主干上，历史图片留下非零旋转位置偏移时，普通解码和 DFlash 2 验证可分段回放 CUDA Graph。依赖图片位置的 QSA 注意力在图外按当前请求计算。显存余量不足时，某些验证宽度仍可能回退到即时执行。预填日志出现 `MoE single-sweep prefill` 并不保证解码使用 CUDA Graph。可同时核对 `cuda_graph` 和 `spec_proposed`，后者大于零说明草稿仍在提出候选。
+With the tiered CUDA backbone, a nonzero rotary position offset from earlier images allows segmented CUDA Graph replay for ordinary decoding and DFlash 2 verification. QSA attention that depends on image positions runs outside the graph for the current request. Limited VRAM headroom can still force eager execution at some verification widths. `MoE single-sweep prefill` in the prefill log does not guarantee graph replay during decoding. Check `cuda_graph` alongside `spec_proposed`. A positive proposal count confirms that the draft is still proposing candidates.
 
-投机解码时，查看响应顶层的 `fusionrt_diagnostics`。流式请求在带有 `finish_reason` 的事件中读取它，后面的用量事件不重复发送。主模型命中前缀后，草稿仍可能重算整个提示。
+For speculative decoding, check the top-level `fusionrt_diagnostics` field. In streams it appears in the event containing `finish_reason` and is omitted from the later usage event. The draft may recompute the whole prompt even on a main-model prefix hit.
 
-| 要确认的问题 | 读取方式 |
+| Question | What to check |
 |---|---|
-| 处理这条请求时还在预热吗？ | CUDA 启用锁页 L2 时，`warmup_at_start` 在请求出队、模型加载完成后、处理图像和预填前记录一次。`pinned_l2_active` 为真表示当时仍有后台任务在填充缓存或注册锁页。启动时没有空间的只读专家池，后续也能尝试补齐；预热完成后槽位数仍可能变化。用 `pinned_l2_slots` 和 `pinned_l2_target_slots` 查看已填槽位和目标槽位。`progress` 表示预热进度，专家命中率需另查。请求结束后可在 `/v1/telemetry` 的 `recent` 中查看同一快照。 |
-| 草稿实际提出了多少候选？ | 查看 `spec_proposed`。大于 0 时才可用 `spec_accepted / spec_proposed` 计算接受率。短请求即使显示 `speculative_active: true`，也可能没有提案。 |
-| N-gram 已配置，为什么没有加速？ | 非流式响应的 `fusionrt_diagnostics.speculative_disabled_reason` 为 `no_proposals` 时，后端已启用 N-gram，但本次没有提出候选。若 `spec_proposed` 大于 0 且 `spec_accepted` 为 0，则候选全部被拒绝。 |
-| 独立草稿重复算了多少？ | `--draft-model` 文本请求中，`draft_cached_tokens` 和 `draft_prefilled_tokens` 分别是草稿复用和新计算的提示词元数，`draft_prefill_ms` 是草稿预填耗时。CUDA 可复用草稿前缀，Vulkan 会预填完整草稿提示。独立草稿的 `--draft-tokens auto` 在每次请求中先测普通解码，有余量时再用下一步确认耗时，再按追赶、提议和验证的实测成本选择深度。输出空间不足以容纳首词元、校准（仅自动模式）、提议和额外词元时，跳过草稿预填。 |
-| DFlash 2 能看到多少历史？ | 预填结束时，`draft_window_tokens` 表示实际可见的词元数，`draft_window_expected_tokens` 取提示长度与滑动窗口大小的较小值。重启后草稿可能只看到重新预填的尾段，后续解码会逐步补充历史。遥测流的 `recent` 也记录这两个字段，未使用草稿窗口时省略。 |
+| Was warmup still running for this request? | With pinned L2 on CUDA, `warmup_at_start` records a snapshot after dequeue and model loading, before image processing and prefill. If `pinned_l2_active` is true, a background task was still populating the cache or registering pinned pages. Read-only expert pools that lacked space at startup may try again later, so slot counts can change even after warmup. Compare `pinned_l2_slots` with `pinned_l2_target_slots` for populated and target slots. `progress` measures warmup progress. Check expert hit rate separately. After completion, the same snapshot appears under `recent` in `/v1/telemetry`. |
+| How many candidates did the draft propose? | Check `spec_proposed`. Compute `spec_accepted / spec_proposed` only when proposals exceed zero. A short request can show `speculative_active: true` without any proposals. |
+| Why did N-gram give no speedup? | If `fusionrt_diagnostics.speculative_disabled_reason` in a non-streaming response is `no_proposals`, the backend enabled N-gram but this request had no proposals. A positive `spec_proposed` with zero `spec_accepted` means all candidates were rejected. |
+| How much work did a separate draft repeat? | For text requests with `--draft-model`, `draft_cached_tokens` and `draft_prefilled_tokens` count reused and newly computed prompt tokens, respectively. `draft_prefill_ms` measures draft prefill time. CUDA can reuse draft prefixes. Vulkan prefills the whole draft prompt. With a separate draft, `--draft-tokens auto` first times ordinary decoding for each request, confirms timing on the next step if space permits, then picks a depth based on measured catch-up, proposal and verification costs. Draft prefill is skipped if the output budget cannot fit the first token, calibration (auto only), proposals and the extra token. |
+| How much history can DFlash 2 see? | At the end of prefill, `draft_window_tokens` counts visible tokens and `draft_window_expected_tokens` is the smaller of the prompt length and sliding window size. After a restart, the draft may see only the recomputed tail and regain history as decoding progresses. Both fields also appear in `recent` in the telemetry stream. They are omitted when no draft window is in use. |
 
-检查图回放时，先按请求匹配遥测。部分版本在完成记录里提供以下可选字段，缺失不代表次数为零：
+When checking graph replay, match telemetry to the request first. Some versions include the following optional fields in completed records. Missing fields do not imply zero counts:
 
-- `cuda_graph_widths` 按验证宽度列出 `graph_steps`、`eager_steps`、`capture_failed`、`headroom_denied` 和 `recovered`。即使 `cuda_graph` 为真，也要查 `cuda_graph_partial_fallback` 和各宽度的执行次数。曾经回退后恢复与全程回放应分开报告。
-- `transition_profile` 记录有活动的状态转换，如 KV 写入 NVMe 的时间和写入字节。区分本次写入量、当前占用与预算。主机等待、复制和计算可能重叠，不能把分项相加当作请求总耗时。
-- 当投机接受率或速度异常时，对照同一输入的草稿可见窗口和实际提议数，再看 `cpu_fallback_routes` 与 `total_expert_routes`。只有对齐预热、缓存与输入后才按[性能验收](BENCHMARK.md)比较。
+- `cuda_graph_widths` lists `graph_steps`, `eager_steps`, `capture_failed`, `headroom_denied` and `recovered` by verification width. Even when `cuda_graph` is true, check `cuda_graph_partial_fallback` and the step counts at each width. Report recovery after fallback separately from uninterrupted replay.
+- `transition_profile` records active state transitions such as time and bytes spent writing KV to NVMe. Distinguish bytes written this time, current occupancy and budget. Host waits, copies and computation may overlap, so adding them does not give total request time.
+- For unusual acceptance rates or speeds, compare visible draft windows and actual proposal counts on identical inputs, then inspect `cpu_fallback_routes` and `total_expert_routes`. Match warmup, cache state and inputs before using the [benchmark guide](BENCHMARK.md).
 
-Vulkan 的 GDN 文本模型只能从已保存递归状态的位置恢复。非投机聊天可在系统提示内已有的预填批次边界保存一个共享检查点，短系统提示可能没有这样的边界。投机回滚会覆盖共享检查点。各槽仍保留自己的检查点，相同文本在 CUDA 和 Vulkan 上的复用量可能不同。
+Vulkan GDN text models can restore only at positions with saved recurrent state. Non-speculative chat can save a shared checkpoint at an existing prefill batch boundary within the system prompt. Short system prompts may have no such boundary. Speculative rollback overwrites the shared checkpoint. Each slot still keeps its own checkpoint, so CUDA and Vulkan may reuse different lengths of the same text.
 
-### 3. MoE 混合推理调度
+### 3. Hybrid MoE scheduling
 
-| 参数 | 默认值 | 作用说明 | 边界与注意 |
+| Option | Default | Purpose | Notes |
 |---|---|---|---|
-| `--threads N` | `0`（自动物理核数） | CPU 冷专家计算线程数 | 仅 CUDA 混合 MoE |
-| `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | Windows 为线程指定首选物理核，繁忙时允许系统调度到其他核；Linux 分散绑定物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
-| `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
-| `--moe-global-arena` / `--no-moe-global-arena` | 开启（CUDA） | 允许兼容的部分驻留 MoE 使用跨层专家池 | 是否启用取决于模型、权重布局和实际放置。比较时同时记录热度表、专家驻留、CPU 回退路数与请求耗时；关闭仅用于受控诊断 |
-| `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
-| `--moe-pcie-frac auto\|0..1` | `auto` | CUDA 分层专家窗口按本次未命中的专家数、可替换槽位、CPU 计算和上传成本决定搬几个专家。自动模式优先使用 inferpeak 的主机到显卡延迟；缺少方向数据时使用双向档案中的通用延迟 | 显式比例也受可替换槽位限制，0 关闭这一路上传；不控制全局专家池 |
-| `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
-| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的主机专家缓存。支持 Direct I/O；普通内存可以供 CPU 读取，锁页后可直接传给 GPU | `0` 或 `--no-pin-l2` 关闭。正数是各池共享的容量上限。两层都遵守 `--ram-reserve-mib`；在 WDDM 上，锁页还需为 KV、检查点及换页暂存区留出尚未兑现的额度 |
-| `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
-| `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹，summary 行含路由熵 `H`、`unique_experts` 与 `expert_coverage` | 仅离线采样用，开启会关闭连续合批。采集热度表务必配合采样解码（`run` 传 `--temp 1.0`，`serve` 请求带 `temperature 1.0`）：默认 greedy（temp 0）会循环复读，制造假高命中率误导 `--moe-route-profile` 排布；temp 0 时 CLI 会打印提示 |
+| `--threads N` | `0` (physical core count) | Set CPU threads for cold experts. | CUDA hybrid MoE only. |
+| `--cpu-affinity auto\|spread\|none` | `auto` (spread across physical cores) | Windows assigns preferred physical cores and permits rescheduling under load. Linux binds threads across physical cores. | `auto` and `spread` are equivalent. Leave the default for normal use. |
+| `--moe-gpu-experts N` | `-1` (automatic) | Set the number of GPU-resident hot experts per layer. | Usually best left to the planner. |
+| `--moe-global-arena` / `--no-moe-global-arena` | On (CUDA) | Allow compatible partially resident MoE models to share an expert pool across layers. | Activation depends on the model, weight layout and actual placement. Compare frequency profiles, expert residency, CPU fallback routes and request times together. Disable only for controlled diagnostics. |
+| `--moe-dynamic-cache` | Off | Swap cold experts into the GPU dynamically based on usage. | Without `--moe-route-profile`, allocation spreads evenly across layers instead of putting all experts of the first layers on GPU. Benchmark before enabling. |
+| `--moe-pcie-frac auto\|0..1` | `auto` | The CUDA tiered expert window chooses how many experts to transfer based on misses, replaceable slots, CPU compute and upload costs. Auto mode prefers host-to-device latency from inferpeak and falls back to generic latency in a bidirectional profile. | Explicit ratios are also limited by replaceable slots. Zero disables uploads on this path. This option does not control the global expert pool. |
+| `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | Auto-detect | Load or save a binary MoE frequency profile (`.fprof`) to place experts in GPU L1 and host L2 by frequency at startup. | Searches beside the model and in `~/.fusionrt/fprof/`. Mixed quantization buckets share the host pinned memory budget. |
+| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | Control the CUDA hybrid MoE host expert cache. Supports Direct I/O. The CPU can read ordinary memory and the GPU can receive direct transfers from pinned pages. | `0` or `--no-pin-l2` disables it. A positive value caps all pools together. Both tiers respect `--ram-reserve-mib`. WDDM pinning must also reserve pending allocations for KV, checkpoints and paging buffers. |
+| `--moe-route-profile FILE` | None | Load an offline routing frequency profile for expert placement. | Collect with `--trace-moe-routes`. |
+| `--trace-moe-routes FILE` | None | Export runtime MoE routing traces. Summary rows include routing entropy `H`, `unique_experts` and `expert_coverage`. | Offline sampling only. This disables continuous batching. Collect profiles with sampling enabled (`--temp 1.0` for `run`, `temperature 1.0` in `serve` requests). Default greedy decoding (temp 0) can repeat in a loop and inflate hit rates, skewing `--moe-route-profile` placement. The CLI warns at temp 0. |
 
-Windows 下，分配新锁页和保留已有缓存使用不同的判断条件。没有系统低内存警报时，短暂跌破锁页分配线会限制新增锁页，各专家池按同一条较低的保留线判断是否要丢弃数据。显式设置的 `--ram-reserve-mib` 始终优先。调试时请区分启动日志中预估的容量和加载后实际分配的锁页；文件映射不计入已锁页内存。
+Windows uses separate criteria for pinning new pages and retaining cached data. In the absence of a system low-memory warning, a brief dip below the pinning threshold limits new pins. All expert pools use the same lower retention threshold to decide when to evict. An explicit `--ram-reserve-mib` always takes precedence. Distinguish estimated startup capacity from pages actually pinned after loading. File mappings do not count as pinned memory.
 
-对于同一模型，所有 CUDA 专家池共享一份 `--pin-l2` 额度。加载器同时考虑物理内存预留量和可查询的 WDDM 共享内存预算。双层弹性主机 L2 分别设置预留下限：不可分页 DMA 锁页 slab 下限为总内存的 `1/6`（裁剪至 `3–6 GiB`），独立的可分页 CPU-L2 层下限为总内存的 `1/12`（裁剪至 `2–3 GiB`），仅用于按冷优先多池切分补齐真实冷专家；`--ram-reserve-mib` 同时作为这两层的预留下限。剩余额度为零时跳过专家 L2 缓存，模型仍可按需读取权重。
+All CUDA expert pools for a model share one `--pin-l2` budget. The loader checks physical RAM reserves and the WDDM shared memory budget when available. Elastic host L2 has two reserve floors. The nonpageable DMA slab reserves `1/6` of total RAM, clamped to `3–6 GiB`. The separate pageable CPU-L2 tier reserves `1/12`, clamped to `2–3 GiB`, and only fills in actual cold experts across pools in cold-first order. `--ram-reserve-mib` sets a minimum reserve for both tiers. With no remaining budget, FusionRT skips expert L2 and can still read weights on demand.
 
-CUDA 的 MoE 共享双窗口预填会预读未锁页的冷专家。当前专家池完成锁页预热后，如果可用物理内存扣除预留量仍够容纳一个完整窗口，后续层可直接复用文件映射中的原始权重。首层、需要转换编码的权重以及内存余量不足时沿用原上传路径。
+CUDA MoE shared double-window prefill reads unpinned cold experts ahead of time. After pinned warmup for the current pool, later layers can reuse raw memory-mapped weights directly if available physical RAM after reserves can hold a full window. The first layer, weights requiring conversion and low-memory cases use the original upload path.
 
-在 Windows 上启用锁页缓存后，CUDA 在恢复专家和解码过程中都可以复用已驻留的权重。锁页缓存未命中时，上传前会检查原始权重所在的映射页。整段都在进程工作集内时，直接复制内存中的数据。只要有一页缺失、无法查询驻留状态，或需要转换编码，就沿用原有的 Direct I/O 和映射回退路径。初次加载策略不变。
+With pinned caching enabled on Windows, CUDA can reuse resident weights during both expert restoration and decoding. On a pinned cache miss, CUDA checks the mapped pages of the source weights before uploading. If the entire range is in the process working set, it copies directly from memory. Any missing page, unavailable residency information or required conversion keeps the existing Direct I/O and mapping fallback path. Initial loading is unchanged.
 
-排查解码期间的磁盘读取时，先确认各专家池是否完成预热。预热完成只表示已填充计划中的锁页槽位，仍可能有专家未被覆盖。只读专家缓存释放时，`MoE readonly uploads` 日志会按阶段汇总非零传输量。可对照 `phase=decode` 的 `bytes`（经该上传路径传输的字节数）和 `direct_io_bytes`（其中通过 Direct I/O 读取的字节数）。两者的差值不代表整机减少的磁盘读取量。
+When diagnosing disk reads during decoding, check warmup for each expert pool first. A completed warmup means the planned pinned slots are full. Some experts may still be uncovered. When a read-only expert cache is released, `MoE readonly uploads` summarizes nonzero transfers by phase. Compare `bytes` (bytes transferred on this upload path) with `direct_io_bytes` (the subset read via Direct I/O) for `phase=decode`. Their difference does not measure system-wide disk reads saved.
 
-### 4. 多模态、投机解码与块扩散
+### 4. Multimodal input, speculative decoding and block diffusion
 
-| 参数 | 默认值 | 作用说明 | 边界与注意 |
+| Option | Default | Purpose | Notes |
 |---|---|---|---|
-| `--mmproj PATH` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 指定 GGUF 投影文件，CUDA 也接受匹配的 Safetensors 目录 | 与 `--block-diffusion` 互斥 |
-| `--image PATH` | 空 | 传入图片路径（可重复） | 各平台支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM。Windows 还可用 WIC 解码 JPEG、TIFF 等格式，具体取决于已安装的编解码器 |
-| `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 或外置 FastMTP 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批；可选 `--mtp-draft-head auto\|native\|q4`、`--mtp-draft-q2` |
-| `--draft-tokens N\|auto` | `run`、`serve` 和 `bench-real` 中，MTP 默认 `auto`，DFlash 2 默认上限 `7`，独立草稿模型默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
-| `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重（协同 ShadowSAM 后缀匹配） | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
-| `--adaptive-draft` / `--no-adaptive-draft` | 满足条件时自动启用 | 根据草稿置信度、接受率与实测耗时调整每轮验证宽度，支持贪心和随机采样 | 仅配合 `--dflash2` 使用。需要部分专家卸载、CUDA Graph、非流式权重加载和 2 至 7 个可用草稿位置。显式开启仍受这些条件约束 |
-| `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` / `--mtp-model` |
-| `--draft-model GGUF` / `--spec-ngram K` / `--spec-corpus PATH` | 关闭 | 外挂小模型草稿投机 / SAM 后缀匹配投机（可挂载静态语料目录） | 适用于无原生 MTP 的模型，`--spec-corpus` 默认配 `--spec-ngram 7` |
-| `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
+| `--mmproj PATH` / `--no-mmproj` | Auto-detect (`serve` and `run --image`) | Specify a GGUF projector file. CUDA also accepts a matching Safetensors directory. | Incompatible with `--block-diffusion`. |
+| `--image PATH` | None | Supply an image path. Repeat for multiple images. | All platforms support non-interlaced 8-bit PNG, uncompressed 24/32-bit BMP, PPM and PGM. Windows can also decode JPEG, TIFF and other formats via WIC depending on installed codecs. |
+| `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | Off | Enable native MTP / NextN or external FastMTP speculative decoding. | Incompatible with `--spec-ngram`, `--draft-model` and `--block-diffusion`. In `serve` it disables continuous batching with `--slots > 1`. Optional settings: `--mtp-draft-head auto\|native\|q4` and `--mtp-draft-q2`. |
+| `--draft-tokens N\|auto` | In `run`, `serve` and `bench-real`: MTP `auto`, DFlash 2 cap `7`, separate draft `4` | Set draft length. `auto` selects depth dynamically. | `auto` supports `--spec-mtp`, `--mtp-model` and `--draft-model`. |
+| `--dflash2 HF_DIR` | Off | Load matching DFlash 2 weights for a CUDA target that can export draft features. Works with ShadowSAM suffix matching. | Supports `run`, `serve` and `bench-real`. Mutually exclusive with other speculative modes. |
+| `--adaptive-draft` / `--no-adaptive-draft` | Auto when eligible | Adjust verification width each round using draft confidence, acceptance and measured time. Supports greedy decoding and sampling. | `--dflash2` only. Requires partial expert offload, CUDA Graph, non-streaming weight loading and 2 to 7 available draft positions. Explicit activation still requires these conditions. |
+| `--spec-p-min F` | `0.1` | MTP draft probability cutoff (0 to 1). | Only with `--spec-mtp` / `--mtp-model`. |
+| `--draft-model GGUF` / `--spec-ngram K` / `--spec-corpus PATH` | Off | Use a smaller draft model or SAM suffix matching with an optional static corpus directory. | Useful for models without native MTP. `--spec-corpus` defaults to `--spec-ngram 7`. |
+| `--block-diffusion` | Off | Enable block diffusion decoding for Clover preview GGUF. | CUDA and Clover only. Incompatible with `--mmproj`, speculative decoding, route tracing and continuous batching. |
 
-Clover 预览版默认使用自回归解码。CUDA `run` 或 `serve` 加 `--block-diffusion` 后，模型先补全整块，再按顺序输出。请为最后一块留足上下文。此模式要求 FP32 GDN 状态，不复用请求前缀，不支持 JSON 语法约束和显式思考预算。可在 `GET /health` 确认 `block_diffusion`。使用 `run` 时，`diffusion_rounds` 是预览次数，`diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms` 已计入 `decode_ms`，无需重复相加。
+Clover preview defaults to autoregressive decoding. With `--block-diffusion` in CUDA `run` or `serve`, the model completes an entire block before emitting tokens in order. Leave room in the context for the final block. This mode requires FP32 GDN state, skips request prefix reuse and does not support JSON grammar constraints or explicit reasoning budgets. Check `block_diffusion` in `GET /health`. In `run`, `diffusion_rounds` counts preview passes. `diffusion_preview_ms`, `diffusion_sampling_ms` and `diffusion_replay_ms` are already included in `decode_ms`.
 
-Responses 的 `function_call_output.output` 可以是字符串，也可以是按顺序排列的 `input_text` 和 `input_image` 数组。图片用 `{"type":"input_image","image_url":"data:image/png;base64,..."}`，Chat 的工具消息则用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。需要已配置的视觉编码器，不下载远程图片，也不解析托管文件 ID。Gemma 4、DeepSeek 和 Mistral 的专用工具结果格式暂不支持图片，遇到带图结果会返回 400。
+In Responses, `function_call_output.output` accepts a string or an ordered array of `input_text` and `input_image` items. Use `{"type":"input_image","image_url":"data:image/png;base64,..."}` for images and `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` for images in Chat tool messages. A vision encoder must be configured. The server does not fetch remote images or resolve hosted file IDs. The specialized Gemma 4, DeepSeek and Mistral tool-result formats do not yet support images and return 400 for results containing them.
 
-在 `serve` 中，自定义 Jinja 模板通过字符串 `message.content` 接收图文内容。模板须按原顺序保留每张图片的位置，漏掉、重复或重排图片会返回 400。正文中的字面量 `<image>` 仍按文本处理。预置的 `--image` 放在第一条用户消息开头，带预置图的聊天请求必须包含用户消息。
+In `serve`, custom Jinja templates receive text and images through the `message.content` string. Preserve every image position in order. Omitting, duplicating or reordering images returns 400. A literal `<image>` in the text remains text. A preset `--image` goes at the start of the first user message, so chat requests with a preset image must include a user message.
 
-同一张图在不同模型上可能占用不同数量的词元。Qwen 系列按处理器的像素预算和模型的空间合并尺寸确定网格。排查高清截图的首字延迟时，先对齐网格和图片顺序，再分开看 `prepare_ms`（含读图）和 `prefill_ms`（提示预填充）。CUDA 在显存允许时按查询行分批计算注意力，每行仍能看到完整的键范围。
+The same image can use different token counts across models. Qwen derives its grid from the processor pixel budget and model spatial merge size. When diagnosing time to first token for high-resolution screenshots, match the grid and image order first. Then compare `prepare_ms` (including image loading) and `prefill_ms` (prompt prefill) separately. CUDA batches attention by query row as VRAM allows. Each row still sees the full key range.
 
-Windows 的 WIC 解码路径会按 JPEG 和 TIFF 的 EXIF 方向标记旋转或镜像图像。CUDA 服务在主机内存允许时保留最近一次带图请求的视觉特征。调整附件顺序或删掉一张图片后，同一编码器下尺寸和 RGB 完全相同的图片仍可复用特征。文本 KV 则要求前缀顺序一致，`cached_tokens` 不反映视觉编码是否省略。
+On Windows, WIC rotates or mirrors JPEG and TIFF images according to EXIF orientation. When host RAM permits, the CUDA server retains vision features from the latest request containing images. After reordering attachments or dropping an image, the same encoder can reuse features for images with identical dimensions and RGB values. Text KV requires matching prefix order. `cached_tokens` does not indicate whether vision encoding was skipped.
 
-CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。CUDA 的 `serve` 和 `run --image` 都可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。两者共用视觉权重放置逻辑。全局专家池只容纳部分专家时，视觉编码器按层上传，保留 GPU 专家槽位。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在服务端带图请求中停用，`run --image` 会拒绝这些组合。
+The CUDA server can reuse prompt prefixes containing identical images. Replacing an image invalidates cached tokens from that image onward. Both CUDA `serve` and `run --image` can continue with native MTP or matching DFlash 2 after image prefill. They share vision weight placement. When only some experts fit in the global pool, FusionRT uploads the vision encoder layer by layer to preserve GPU expert slots. DFlash 2 uses features from the main model after image processing. The main model verifies every candidate. Image-dependent positions can be handled directly without capturing a CUDA Graph for each image size. The server disables separate text drafts (`--draft-model`) and N-gram for requests with images. `run --image` rejects those combinations.
 
-多槽 CUDA 服务按完整图片划分调度边界。长文本与图片交替输入时，其他请求可以在分段之间继续生成。单张图片本身仍可能占用一个较长的时间片。排查截图后的延迟时，请同时查看新增词元数、预填耗时和首词耗时。
+The multi-slot CUDA server schedules around whole images. When long text alternates with images, other requests can keep generating between segments. A single image can still occupy a long time slice. To investigate latency after a screenshot, compare new token counts, prefill time and time to first token together.
 
-Qwen 视觉模型会按处理器配置或 GGUF 投影文件中的像素预算缩放图片，再对齐到模型的分块与合并网格。高清截图可能占用更多上下文。发送多图长对话前，可用同一请求体调用 `POST /v1/responses/input_tokens` 估算输入总量；计数包含历史图片，实际需要预填的部分取决于缓存命中。
+Qwen vision models resize images according to the pixel budget in the processor configuration or GGUF projector and align them to the model's patch and merge grid. High-resolution screenshots can consume more context. Before a long multi-image conversation, estimate total input with `POST /v1/responses/input_tokens` and the same request body. This count includes images from history. Cache hits determine how much actually needs prefill.
 
-#### Qwen4-35B-A3B 的 GGUF 主模型搭配内置视觉权重
+#### Qwen4-35B-A3B GGUF with embedded vision weights
 
-如果已经有同款模型的完整 NVFP4 Safetensors 目录，CUDA 可从中读取视觉权重，语言模型继续使用 GGUF。将下面的路径换成本机路径，分片 GGUF 指向第一片。
+If you already have the full NVFP4 Safetensors directory for the same model, CUDA can read vision weights there while the language model uses GGUF. Substitute local paths below. For sharded GGUF, point to the first shard.
 
 ```sh
 fusionrt run --backend cuda --chatml --model /models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj /models/Qwen4-35B-A3B-NVFP4 --dflash2 /models/RadixArk-Qwen4-35B-A3B-Dflash2 --image red.ppm --image blue.ppm --prompt "Name the solid colors of the two images in order. Reply with only two uppercase English words separated by a comma." --seed 42
 ```
 
-在两张 448 × 448 的纯色图上，按红蓝和蓝红两种顺序运行，分别得到 `RED, BLUE` 和 `BLUE, RED`，两次都报告 `image_tokens=392`。检查 `spec_proposed` 和 `spec_accepted` 可以确认草稿是否提出候选以及主模型接受了多少。启动 `serve` 时也可用相同的 `--model`、`--mmproj` 和 `--dflash2`，由客户端随请求发送图片。使用 NVFP4 目录本身作为主模型时，可省略 `--mmproj` 让 CUDA 自动发现内置视觉权重。
+With two solid-color 448 × 448 images, testing red then blue and blue then red returned `RED, BLUE` and `BLUE, RED` respectively. Both runs reported `image_tokens=392`. Check `spec_proposed` and `spec_accepted` to confirm how many candidates the draft proposed and the main model accepted. Start `serve` with the same `--model`, `--mmproj` and `--dflash2` to send images from a client. When using the NVFP4 directory itself as the main model, omit `--mmproj` to let CUDA discover the embedded vision weights.
 
-### 5. 采样与纯调试开关
+### 5. Sampling and debugging
 
-- **采样与模板参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--presence-penalty`、`--seed`、`--json`（JSON 语法约束）、`--reasoning-effort off|low|medium|high|xhigh`、`--enable-thinking` / `--no-thinking`、`--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain`、`--chat-template-file PATH`。
-  - CLI 和 HTTP 都要求温度非负、重复惩罚至少为 1、存在惩罚在 `[-2, 2]` 内。需要确定性选词时用 `--temp 0` 或 `"temperature": 0`。关闭重复惩罚用 `--repeat-penalty 1` 或 `"repeat_penalty": 1`。
-- **服务循环保护**：`--max-identical-token-run N`（连续输出同一 token 达 `N` 次时主动止损，默认 `256`，`0` 关闭）。流式连接仅在网络持续写阻塞时超时，不再对正常长思考施加固定总时长限制。
-- **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
-  - CUDA 分层解码（如 Qwen4）使用 `run --profile-ops FILE` 时需生成到第二个 token 才有解码事件。标为 `layered_decode_stage` 的行按解码步汇总同类阶段的 CUDA 事件，`calls` 统计步数。未建模的字节数和 FLOPs 记为 0，不能据此计算利用率。追踪会同步并关闭 Graph 回放，测吞吐请另跑不带追踪的请求。
-  - 验证 CUDA MoE 预填时，先用 `eval-logits --mode prefill` 在关闭追踪的情况下保留基线。开启 `--trace-layers` 或算子追踪可能使单次预填改成分块执行。即使输入 ID 和专家槽数相同，计算顺序和末位分数也可能变化。核对两侧的 `logical_rows`、`window_calls` 和 `cpu_routes`，定位问题后再关闭追踪复验。`eval-ppl` 只走逐词路径，无法覆盖这个差异。
-  - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。
+- **Sampling and templates**: `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--seed`, `--json` (JSON grammar constraints), `--reasoning-effort off|low|medium|high|xhigh`, `--enable-thinking` / `--no-thinking`, `--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain`, `--chat-template-file PATH`.
+  - Both CLI and HTTP require nonnegative temperature, a repeat penalty of at least 1 and a presence penalty in `[-2, 2]`. For deterministic token selection, use `--temp 0` or `"temperature": 0`. Disable the repeat penalty with `--repeat-penalty 1` or `"repeat_penalty": 1`.
+- **Server loop protection**: `--max-identical-token-run N` stops generation after `N` identical tokens in a row (default `256`, `0` disables it). Streams time out only on sustained network write stalls. Long reasoning has no fixed total time limit.
+- **Debugging and benchmarks**: `--unfused` (disable IR fusion), `--cpu-moe-f32` (disable CPU MoE Q8 activations), `--profile-ops FILE`, `--trace-layers FILE`, `--trace-moe`, `--warmup N`.
+  - With layered CUDA decoding (for example Qwen4), `run --profile-ops FILE` needs at least two output tokens to report decode events. Rows marked `layered_decode_stage` aggregate CUDA events for the same stage across decode steps. `calls` counts steps. Unmodeled bytes and FLOPs appear as 0 and cannot support utilization estimates. Tracing synchronizes execution and disables graph replay. Measure throughput separately without tracing.
+  - For CUDA MoE prefill checks, save an untraced baseline using `eval-logits --mode prefill`. Enabling `--trace-layers` or operator tracing may split a single prefill into chunks. Even with identical input IDs and expert slot counts, operation order and low-order score bits can change. Compare `logical_rows`, `window_calls` and `cpu_routes` on both sides, then verify again without tracing once you identify the issue. `eval-ppl` uses only the token-by-token path and cannot test this difference.
+  - In CUDA benchmarks, `traced_wall_ms` measures an extra sampling run including collection overhead. Do not subtract trace `total_ms` from throughput run wall time to infer CPU time. CUDA event intervals may also include time the GPU spent waiting for host submissions.
 
-CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA 的生产 INT8 MMQ 候选核。将结果通过 `inferpeak --backend cuda --device 0 --calibrate --mmq-measurements mmq.json --export-profile profile.json` 导入同一张卡的画像。调度器只使用匹配格式、矩阵尺寸和 L2 驻留条件的测量。
-  - MoE 的 `moe_host_ms` 分开记录输入等待、冷权重打包和提交、CPU 投影、动态缓存换入。它们可能与 GPU 工作重叠，不应和 event 时间直接相加。`cpu_weight_scans` 按实际布局和 tile 次数估算权重扫描字节，不是 DDR 硬件计数；`routes.cold` 包含 `routes.cpu` 和 `routes.streamed`。
-- **`[experimental]` 虚拟循环层（`--experimental-loop-layers`）**：`--experimental-loop-layers START:END[:REPEATS[:LAMBDA[:pin]]]`（默认关闭，仅 CUDA，支持 `run`、`serve`、`eval-ppl` 和 `eval-logits`）。按虚拟执行轨迹额外重复执行物理层 `[START, END]` 共 `REPEATS` 次（总执行 `1 + REPEATS` 次，省略时默认 `1`，`0` 关闭）。重复轮次使用独立的 KV/GDN/QSA 槽位且不覆盖第 0 轮时序状态；`LAMBDA`（有限正数，默认 `1.0`）控制重复块末尾的残差混合系数，可选 `:pin` 在重复轮次复用第 0 轮 MoE 路由。与 `--dflash2`、`--spec-mtp`、`--mtp-model` 和 `--fit` 互斥（需加 `--no-fit`），且所选区间不能包含共享 KV 或被其他层作为 KV 来源。注意：未配合训练好的循环适配器时，对预训练权重直接做零样本循环执行会同时增加延迟并损害真实任务质量，仅用于实验验证。
-- **环境变量**：
-  - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
-  - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
-  - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
-  - `FUSIONRT_PRESETS_FILE`：覆盖默认 `presets.json` 查找路径。
-  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：环境变量兜底开关；优先使用 CLI 参数 `--dflash2-pin-graph` / `--no-dflash2-pin-graph`（配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph，默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
+On CUDA, run `fusionrt bench --suite mmq --output mmq.json` to measure candidate production INT8 MMQ kernels for Q5_KA. Import the results into the same GPU's profile with `inferpeak --backend cuda --device 0 --calibrate --mmq-measurements mmq.json --export-profile profile.json`. The scheduler uses only measurements matching the format, matrix dimensions and L2 residency conditions.
+  - For MoE, `moe_host_ms` separately records input waits, cold weight packing and submission, CPU projection and dynamic cache swaps. These can overlap GPU work. Do not add them directly to event times. `cpu_weight_scans` estimates weight bytes scanned from actual layouts and tile counts. It is not a DDR hardware counter. `routes.cold` includes `routes.cpu` and `routes.streamed`.
+- **`[experimental]` Virtual loop layers (`--experimental-loop-layers`)**: `--experimental-loop-layers START:END[:REPEATS[:LAMBDA[:pin]]]` (off by default, CUDA only, available in `run`, `serve`, `eval-ppl` and `eval-logits`). A virtual execution schedule runs physical layers `[START, END]` an additional `REPEATS` times (`1 + REPEATS` passes in total, default `1` extra pass, `0` disables looping). Repeat passes have separate KV/GDN/QSA slots and preserve pass 0 temporal state. `LAMBDA` (finite and positive, default `1.0`) controls residual mixing at the end of the repeated block. The optional `:pin` reuses pass 0 MoE routes on repeat passes. Incompatible with `--dflash2`, `--spec-mtp`, `--mtp-model` and `--fit` (pass `--no-fit`). The selected range cannot contain shared KV or supply KV to other layers. **Experimental only:** zero-shot repetition on pretrained weights without a trained loop adapter increases latency and hurts real task quality.
+- **Environment variables**:
+  - `FUSIONRT_DEVICE_PROFILE`: global hardware profile path.
+  - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`: shared KV tail pruning policy (default `last`).
+  - `FUSIONRT_DISABLE_FUSED_CB=1`: disable fused multi-request decoding while retaining continuous scheduling.
+  - `FUSIONRT_PRESETS_FILE`: override the default `presets.json` lookup path.
+  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`: fallback setting. Prefer the CLI flags `--dflash2-pin-graph` / `--no-dflash2-pin-graph`. With `--dflash2`, pinning enables segmented CUDA Graph for all verification widths `2..8`. By default, capture runs only when adaptive width is enabled or the width is `8`.
 
-#### 常用运行与调试环境变量
+#### Runtime and debugging environment variables
 
-| 环境变量 | 默认值 | 作用说明 |
+| Variable | Default | Purpose |
 |---|---|---|
-| `FUSIONRT_WATCHDOG_S` | `60` | 推理停滞看门狗阈值（秒）；`0` 关闭。超过阈值后 `GET /health` 返回 HTTP 503 与 `status="stalled"` |
-| `FUSIONRT_SHADER_DIR` | 自动查找 | 覆盖 Vulkan SPIR-V 着色器（`.spv`）搜索目录 |
-| `FUSIONRT_HOST_PIN_LIMIT_MIB` | 自动（按物理内存估算） | 限制 Windows CUDA 主机锁页内存上限（MiB） |
-| `FUSIONRT_DISABLE_NVME_KV` | `0`（启用） | 设为 `1` 禁用默认 8 GiB 临时 KV NVMe 溢出层 |
-| `FUSIONRT_DISABLE_VMM_MOE` | `0`（启用） | 设为 `1` 禁用 CUDA MoE VMM 弹性显存池 |
-| `FUSIONRT_VK_DISABLE_COOPMAT` | `0`（启用） | 设为 `1` 禁用 Vulkan `VK_KHR_cooperative_matrix` |
-| `FUSIONRT_VK_DISABLE_NV_COOPMAT` | `0`（启用） | 设为 `1` 禁用 Vulkan `VK_NV_cooperative_matrix_2` 路径 |
-| `FUSIONRT_SPEC_PROFILE` | 关闭 | 设为 `1` 时在解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池与验证宽度统计（详情见下方说明） |
-| `FUSIONRT_NVRTC_JIT_EXPERIMENTAL` | `0`（仅白名单） | 实验性开关：设为 `1` 允许 CUDA NVRTC 解码 JIT 对未列入发布白名单的形状进行预热 |
-| `FUSIONRT_MEGAKERNEL` | `0`（关闭） | 实验性开关：设为 `1` 启用单槽 CUDA 持久化 megakernel 解码（仅限标准 `qwen3` 稠密模型，无流式/MTP/PLE/MLA/滑动窗口） |
+| `FUSIONRT_WATCHDOG_S` | `60` | Inference stall watchdog threshold in seconds. `0` disables it. Above the threshold, `GET /health` returns HTTP 503 and `status="stalled"`. |
+| `FUSIONRT_SHADER_DIR` | Auto-detect | Override the search directory for Vulkan SPIR-V shaders (`.spv`). |
+| `FUSIONRT_HOST_PIN_LIMIT_MIB` | Auto (physical RAM estimate) | Cap CUDA host pinned memory on Windows in MiB. |
+| `FUSIONRT_DISABLE_NVME_KV` | `0` (enabled) | Set to `1` to disable the default 8 GiB temporary NVMe KV spill tier. |
+| `FUSIONRT_DISABLE_VMM_MOE` | `0` (enabled) | Set to `1` to disable elastic CUDA MoE VMM pools. |
+| `FUSIONRT_VK_DISABLE_COOPMAT` | `0` (enabled) | Set to `1` to disable Vulkan `VK_KHR_cooperative_matrix`. |
+| `FUSIONRT_VK_DISABLE_NV_COOPMAT` | `0` (enabled) | Set to `1` to disable the Vulkan `VK_NV_cooperative_matrix_2` path. |
+| `FUSIONRT_SPEC_PROFILE` | Off | Set to `1` to write `[SPEC_PROFILE]` draft, expert pool and verification width statistics to `stderr` after decoding (see below). |
+| `FUSIONRT_NVRTC_JIT_EXPERIMENTAL` | `0` (allowlist only) | Experimental. Set to `1` to let the CUDA NVRTC decode JIT warm up shapes outside the release allowlist. |
+| `FUSIONRT_MEGAKERNEL` | `0` (off) | Experimental. Set to `1` to enable single-slot CUDA persistent megakernel decoding. Standard dense `qwen3` only, without streaming, MTP, PLE, MLA or sliding windows. |
 
-  - `FUSIONRT_SPEC_PROFILE=1` 明细：解码结束后向 `stderr` 输出 `[SPEC_PROFILE]` 草稿、专家池和验证宽度统计。正式计速前请移除。
-    - DFlash 2 的 `draft_phases` 跳过首次提议，时间单位为毫秒，按请求累计。锚点上传的主机耗时除以 `anchors`，图回放的主机耗时和设备流跨度分别除以 `graphs`，与草稿并行的目标状态更新跨度除以 `folds`。各项仅在对应计数为正时有意义。
-    - `graph_host_ms` 已包含等待主流完成的 `sync_host_ms`。设备端的 `graph_stream_ms` 和 `fold_stream_ms` 可以重叠，包含流上的排队与调度影响。以上分项用于定位等待，不能相加或视作纯内核耗时。
-    - 异步专家工作按发起阶段归属。最后一块预填可能在首次解码时才回收，仍排除在这里的池和宽度统计之外。核对等待时，比较各池 `wait_ms` 之和与各宽度 `wait_ms_per_step × (calls + cap)` 之和，留出打印舍入误差。
-    - 按验证宽度分别读数。`cap` 是新捕获次数，`calls` 不含新捕获，`graph` 是其中使用图回放的次数。判断某个宽度是否回退到 Eager，要看该宽度的 `graph/calls`（要求 `calls > 0`）。同一请求可以混用两条路径。
-    - `mean_ms` 是每次非新捕获验证耗时，`mean_tok` 是对应的平均交付量。`wait_ms_per_step` 按 `calls + cap` 平摊 GPU 等待冷专家的时间，这段等待发生在验证期间，不要再加到验证耗时上。完整解码速度还受草稿、采样和首次捕获影响。
-    - Windows 若报告 `insufficient WDDM headroom`，先看后续回放次数。分层投机验证的常用宽度（M=2、4、6、8）因显存不足回退后，会在下次使用该宽度时重试一次。若仍被拒，同一请求进入新的 KV 页后可再检查余量，恢复时仍须通过包含待分配 KV 的完整预算检查。其他捕获错误不会触发此重试。
-    - 如需对照，可把日志中的缺口字节数向上取整到 MiB，用 `--vram-reserve-mib N` 试跑。它会减少可供专家常驻的空间。对照时同时记录回放次数、常驻数、接受量、预填时间及请求总耗时。桌面负载会改变缺口，单次测量值不宜作为固定默认值。
+  - `FUSIONRT_SPEC_PROFILE=1` writes `[SPEC_PROFILE]` draft, expert pool and verification width statistics to `stderr` after decoding. Unset it before timed runs.
+    - DFlash 2 `draft_phases` skips the first proposal and accumulates milliseconds per request. Divide anchor upload host time by `anchors`, graph replay host time and device stream duration each by `graphs`, and target state update time overlapping the draft by `folds`. Each value is meaningful only with a positive denominator.
+    - `graph_host_ms` includes `sync_host_ms` spent waiting for the main stream. Device-side `graph_stream_ms` and `fold_stream_ms` can overlap and include queueing and scheduling effects. Use these breakdowns to locate waits. Do not sum them or interpret them as pure kernel times.
+    - Asynchronous expert work is attributed to the phase that launched it. The last prefill chunk may finish cleanup during the first decode step and still stays out of these pool and width statistics. Compare `wait_ms` summed across pools with `wait_ms_per_step × (calls + cap)` summed across widths, allowing for rounding.
+    - Read each verification width separately. `cap` counts new captures. `calls` excludes them. `graph` counts calls using graph replay. To detect eager fallback at a given width, check `graph/calls` for that width when `calls > 0`. One request can use both paths.
+    - `mean_ms` measures time per verification excluding new captures. `mean_tok` measures the corresponding mean tokens delivered. `wait_ms_per_step` spreads GPU wait time for cold experts over `calls + cap`. This wait occurs during verification, so do not add it again. Overall decode speed also reflects drafting, sampling and initial capture.
+    - If Windows reports `insufficient WDDM headroom`, check subsequent replays first. After a memory-related fallback, common layered speculative verification widths (M=2, 4, 6, 8) retry once on the next use of that width. If denied again, the same request may recheck headroom after entering a new KV page. Recovery still requires a full budget check including pending KV allocations. Other capture errors do not trigger this retry.
+    - For comparison, round the logged byte shortfall up to whole MiB and try `--vram-reserve-mib N`. This reduces space for resident experts. Record replays, resident counts, accepted tokens, prefill time and total request time together. Desktop load changes the shortfall, so avoid setting a fixed default from a single measurement.
 
 ---
 
-### 6. 服务监控与思考档位
+### 6. Server monitoring and reasoning effort
 
-在 `webui/` 运行 `npm ci`。日常开发可在 CMake 配置时加 `-DFUSIONRT_BUILD_DASHBOARD=ON`，构建 CLI 时会同步仪表盘资源。也可运行 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。页面在服务启动时载入。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 查看同一面板。
+Run `npm ci` in `webui/`. For development, configure CMake with `-DFUSIONRT_BUILD_DASHBOARD=ON` to sync dashboard assets when building the CLI. Alternatively, run `npm run dashboard` and place the generated `build/dashboard/` directory beside the engine executable. The server loads the page at startup. After starting `serve`, open `/dashboard` on the API port. For an additional read-only port, if 5190 is free for example, add `--dashboard-port 5190` and open `http://127.0.0.1:5190/` for the same dashboard.
 
-- `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
-- 历史详情的“非思考 token / 总耗时”用生成量减去报告的思考量，再除以服务端总秒数（含排队、预填和生成）。仍含工具调用和分隔符，不能当成可见文字速度或任务正确率。缺少思考统计时不显示。生成速度只衡量解码阶段，包含思考。CUDA Graph 部分回退时可在同一处核对回退步数。
-- 核对跨重启恢复时，先确认 `/health` 中 `disk_prefix.hits` 增加，再检查请求的 `cached_tokens` 和 `prefilled_tokens`。DFlash 2 的草稿窗口需单独核对。例如，21,542 个输入词元中若从磁盘恢复了 21,504 个，主模型只需预填 38 个。此时草稿的 `draft_window_tokens` 可能只有 38，即使 `draft_window_expected_tokens` 为 2,048。
-- 核对一次 Chat 请求时，先用响应头里的请求 ID 找到 `recent` 中同一条记录。将 `usage.prompt_tokens`、`usage.completion_tokens`、`usage.completion_tokens_details.reasoning_tokens` 分别与 `prompt_tokens`、`generated_tokens`、`reasoning_tokens` 对照。流式请求需设置 `stream_options.include_usage=true` 才会收到末尾的用量事件。投机接受数和 CUDA Graph 使用情况见带 `finish_reason` 的事件。
-- 如果模型在思考中提前输出 EOS，服务可能自动补上思考结束符并续写一次。完成记录保留原始输入和缓存命中数，合并两段的输出用量与投机统计。补入的结束符占用输出预算，计算解码速度时只统计两段实际执行的解码步。
-- 预填充只计新增输入。分批处理时，已完成的层折算为带 **≈** 的进度，完整处理的词元单独计数。生成速度按最近约半秒已确认的词元计算，包含思考，排除未采纳的草稿。完成后显示后端整轮均速。
-- `GET /health` 的 `reasoning` 给出模板、可选档位和默认档。Chat 请求使用 `reasoning_effort`，Responses 用 `reasoning.effort`，Messages 用 `output_config.effort`。Qwen4 可选 `off / low / high / xhigh`，Qwen3.8 可选 `off / low / medium / xhigh`。Muse Glimmer 1.5 原版模板可选 `low / medium / high / xhigh`，默认 `xhigh`。`minimal` 映射为 `low`，`max` 和 `on` 映射为 `xhigh`。该模板不支持关闭思考或指定思考词元预算。只支持开关的模型显示开关。显式思考预算另行处理，档位不会规定最低思考长度。可在请求详情中核对实际生效的设置。
-- Qwen4 默认使用原生模板。显式指定 `--chat-template jinja` 运行已识别的 Qwen4 内置模板时，两条路径均默认使用 `high`，接受 `max` 作为 `xhigh` 的别名。Chat 请求可用 `thinking_budget` 设置思考词元上限。查看响应中的 `fusionrt_diagnostics.reasoning` 核对生效档位和预算，实际用量见 `usage.completion_tokens_details.reasoning_tokens`。通过 `--chat-template-file` 加载的自定义模板不套用这一规则。
-- CUDA 服务在主机内存允许时复用上次带图请求中相同位置、尺寸和像素完全一致的图像特征。缓存随编码器休眠或卸载释放。带图请求会自动停用不兼容的草稿解码。
+- `GET /v1/telemetry` returns active requests and the latest 50 records. `GET /v1/telemetry/stream` sends SSE updates roughly every 100 milliseconds when busy. Statistics cover streaming and non-streaming requests. Match them by the `X-FusionRT-Request-ID` response header. Input and output contents are excluded.
+- In request history, non-reasoning tokens per total second subtracts reported reasoning tokens from generated tokens, then divides by server time including queueing, prefill and generation. This still counts tool calls and delimiters. It measures neither visible text speed nor task correctness. The value is hidden when reasoning counts are unavailable. Generation speed covers decoding only and includes reasoning. The same view shows fallback step counts for partial CUDA Graph fallback.
+- For recovery across restarts, check that `disk_prefix.hits` increases in `/health`, then inspect `cached_tokens` and `prefilled_tokens` for the request. Check the DFlash 2 draft window separately. For example, restoring 21,504 of 21,542 input tokens from disk leaves only 38 tokens for the main model to prefill. `draft_window_tokens` can be just 38 even if `draft_window_expected_tokens` is 2,048.
+- For a Chat request, find its entry in `recent` by response header request ID. Compare `usage.prompt_tokens`, `usage.completion_tokens` and `usage.completion_tokens_details.reasoning_tokens` with `prompt_tokens`, `generated_tokens` and `reasoning_tokens` respectively. Streaming requests need `stream_options.include_usage=true` for the final usage event. The event with `finish_reason` reports speculative acceptances and CUDA Graph use.
+- If the model emits EOS early during reasoning, the server may insert a reasoning terminator and continue once. The completed record retains the original input and cache hit counts and combines output usage and speculative statistics across both segments. The inserted terminator consumes output budget. Decode speed counts only actual decode steps across both segments.
+- Prefill counts only input that needs processing. In batched execution, progress estimated from completed layers is marked **≈**. Fully processed tokens are counted separately. Live generation speed counts confirmed tokens over roughly the last half second, including reasoning and excluding rejected drafts. The final value is the backend average over the whole generation.
+- `reasoning` in `GET /health` lists the template, supported effort levels and default. Chat uses `reasoning_effort`, Responses uses `reasoning.effort` and Messages uses `output_config.effort`. Qwen4 supports `off / low / high / xhigh` and Qwen3.8 supports `off / low / medium / xhigh`. The original Muse Glimmer 1.5 template supports `low / medium / high / xhigh`, defaulting to `xhigh`. It maps `minimal` to `low` and both `max` and `on` to `xhigh`. This template cannot disable reasoning or set a reasoning token budget. Models supporting only on/off show a switch. Explicit reasoning budgets are handled separately. Effort levels do not impose minimum reasoning lengths. Check request details for effective settings.
+- Qwen4 defaults to the native template. When `--chat-template jinja` explicitly selects a recognized built-in Qwen4 template, both paths default to `high` and accept `max` as an alias for `xhigh`. Chat requests can cap reasoning tokens with `thinking_budget`. Check `fusionrt_diagnostics.reasoning` in the response for the applied level and budget and `usage.completion_tokens_details.reasoning_tokens` for actual consumption. This rule excludes custom templates loaded with `--chat-template-file`.
+- When host RAM permits, the CUDA server reuses matching image features from the last image request, including images at the same position with identical dimensions and pixels. Sleeping or unloading the encoder releases this cache. Image requests automatically disable incompatible draft decoding.
 
-## 三、常用场景示例
+## Common examples
+
+Run each command independently. The context lengths, cache formats and slot counts below are examples.
 
 ```bash
-# 1. 日常最省心启动（自动发现画像、伴生 mmproj、超显存自动分层、物理核亲和性）
+# 1. Start with the defaults (4K context)
 fusionrt serve --model /path/to/model.gguf
 
-# 2. 跑 32K 长上下文（启动时定死压缩 KV，不中途切换）
+# 2. Example: 32K context with K8V4 cache selected at startup
 fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4
 
-# 3. 申请 4 个 CUDA 调度槽，检查 /health 和请求日志确认实际合批情况
+# 3. Request four CUDA slots. Check /health and request logs for actual batching.
 fusionrt serve --model /path/to/model.gguf --slots 4
 
-# 4. 进阶用户手动关闭某项自动策略（例如纯 AR 对照、或纯文本不挂视觉）
+# 4. Override automatic policies for a pure AR comparison or text-only use without vision
 fusionrt serve --model /path/to/model.gguf --no-spec-mtp --no-mmproj
 
-# 5. 启动前估算 CUDA GGUF 的显存与权重分层
+# 5. Estimate CUDA GGUF memory use and weight placement before startup
 fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --preflight
 ```
 
-`serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。对支持按层上传视觉权重的 CUDA 服务，`attached_device_bytes` 包含 DFlash 2 的预留量。视觉编码器在主模型放置后才决定常驻或按层上传，因此它的权重不计入该字段。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。JSON 中的 `host_kv_budget_bytes` 与 `host_checkpoint_budget_bytes` 报告本次采用的主机 KV 溢出与递归状态检查点预算（显式或自适应）。
+`serve --preflight` uses the same load configuration and CUDA placement planner. It reads model structure, measures the device memory budget, prints `fusionrt.placement.v1` JSON and exits. For CUDA servers supporting layer-by-layer vision uploads, `attached_device_bytes` includes the DFlash 2 reserve. The vision encoder chooses between residency and layered uploads only after main model placement, so this field excludes its weights. Results reflect available VRAM at preflight time. After loading, `placement` in `/health` reports the actual initial placement. JSON fields `host_kv_budget_bytes` and `host_checkpoint_budget_bytes` report the applied host KV spill and recurrent checkpoint budgets, whether explicit or adaptive.
 
-### 多轮 Agent 缓存回归
+### Multi-turn agent cache regression
 
-单独启动一个全新的本地服务，等待预热完成。下例假设端口为 8080、模型支持图片和工具调用，并且上下文能容纳测试日志。脚本主动断开一次生成连接，请勿在有人使用的服务上运行。
+Start a fresh dedicated local server and wait for warmup. This example assumes port 21493, a model supporting images and tool calls, and enough context for the test log. The script deliberately disconnects during one generation. Do not run it on a shared active server.
 
 ```sh
-python scripts/replay_agent.py --port 8080 --vision --rows 128
+python scripts/replay_agent.py --port 21493 --vision --rows 128
 ```
 
-- `--rows` 控制合成日志行数。长上下文可增至 2048 行，实际输入长度看 `prompt_tokens`。去掉 `--vision` 可只走文本路径。
-- 固定回传工具调用、思考和助手回复，依次加入两张合成色块图、文本追问和历史分叉。取消测试单独使用无工具的文本请求，收到生成片段即断开，确认服务记录取消后重试。最后通过 Chat Completions、Responses 和 Messages 分别回放闭合思考并重复请求。
-- 标准输出每行一条 JSON，含请求体摘要、命中量、准备时间、预填时间和首词延迟。测试检查 API 与遥测的用量、追加轮的前缀、分叉保留的工具历史及取消重试和同协议重发的完整命中。异常时以非零状态退出。不同协议的模板可能不同，跨协议首次命中仅记录。
-- 判断缓存是否生效时，先对照 `prompt_tokens`、`cached_tokens` 和 `prefilled_tokens`。例如一轮输入 28,933 个词元，命中 28,880 个，只需预填 53 个。短追加的固定开销占比高，比较同一轮的 `prefill_ms` 和 `first_token_ms` 更能反映等待时间。若 `prefilled_tokens` 仍有数万，另查历史分歧位置和长预填路径。
-- 请求使用固定随机采样和短输出以检验服务行为。它不评估回答质量或工具选择能力。对比版本时使用相同模型、配置和行数，按 `case` 核对 `sha256`，取消耗时受断开时机影响。
+- `--rows` sets the number of synthetic log rows. For long contexts, try 2048 rows. Check `prompt_tokens` for the actual length. Omit `--vision` for text only.
+- Replay fixed tool calls, reasoning and assistant replies, then introduce two synthetic color patches, text follow-ups and a history branch. The cancellation case uses a separate tool-free text request, disconnects on a generation chunk and retries after the server records cancellation. Finally, replay completed reasoning and repeat requests through Chat Completions, Responses and Messages separately.
+- Each stdout line is JSON with a request body digest, cache hits, preparation time, prefill time and time to first token. The test checks API and telemetry usage, prefix reuse on appended turns, tool history retained after branching and full cache hits on cancellation retries and same-protocol resends. Failures exit nonzero. Templates can differ across protocols, so the first cross-protocol hit count is informational.
+- Check `prompt_tokens`, `cached_tokens` and `prefilled_tokens` together. For example, a request with 28,933 input tokens and 28,880 cached needs only 53 tokens of prefill. Fixed costs dominate short additions. Compare `prefill_ms` and `first_token_ms` for the same turn to understand latency. If `prefilled_tokens` is still in the tens of thousands, inspect where history diverged and which long prefill path ran.
+- Requests use fixed sampling settings and short outputs to test server behavior. They do not assess answer quality or tool selection. Compare versions with the same model, configuration and row count. Match `sha256` by `case`. Cancellation timing depends on when the connection closes.
 
-### CUDA 预填充诊断
+### CUDA prefill diagnostics
 
-设置 `FUSIONRT_PREFILL_PROFILE=1` 后，Qwen4 的非图路径会输出 `PREFILL_PROF` 和 `PREFILL_INNER` 分段时间。符合 CUDA Graph 执行条件的调用跳过同步分段计时，避免打断捕获。日志中的 `PREFILL_GRAPH` 表示该宽度至少成功捕获了一个片段。仍需检查后续是否有捕获失败或回退日志。诊断会改变同步和调度，测端到端速度前请移除该环境变量并重启进程。
+Set `FUSIONRT_PREFILL_PROFILE=1` to log Qwen4 stage timings in `PREFILL_PROF` and `PREFILL_INNER` on non-graph paths. Calls eligible for CUDA Graph skip synchronized stage timing to avoid interrupting capture. `PREFILL_GRAPH` means at least one segment was captured for that width. Check later logs for capture failures or fallback. Diagnostics change synchronization and scheduling. Unset the variable and restart before timing end-to-end performance.
 
-排查 Qwen4 的预填数值差异时，可在启动前设 `FUSIONRT_CANONICAL_PREFILL=1`。此模式在共享专家窗口中禁用随驻留和耗时变化的 CPU 分担，可能增加短提示的预填延迟。它使用独立的磁盘缓存版本，旧版该模式的快照需重新生成。比较恢复与重算时仍要保持相同的分段位置，不同长度的计算块可能走不同的内核。
+To investigate Qwen4 prefill numerical differences, set `FUSIONRT_CANONICAL_PREFILL=1` before startup. This disables CPU work sharing that varies with residency and timing in shared expert windows. It may increase short-prompt prefill latency. This mode has a separate disk cache version. Regenerate snapshots from earlier versions of the mode. Match chunk boundaries when comparing restoration with recomputation because different block lengths can select different kernels.
 
-用 `python scripts/compare_logits.py --window-reserves A B -- --model MODEL --prompt TEXT --profile PROFILE` 对照两档显存预留。A、B 是不同的非负 MiB 数，TEXT 需足够长以触发共享专家窗口。工具串行运行两次 CUDA `eval-logits --mode prefill`，保留自动分层与相同的 CPU 分担设置，报告实际规划的专家数、各池计划分担比例和实际 CPU 路由数。若未进入共享窗口、初始常驻总数相同或窗口调用次数不同，对照无效。退出码 0 表示最后一行分数逐位一致，1 表示有差异，2 表示对照无效或执行失败。分数不同本身不能判定答案对错。
+Run `python scripts/compare_logits.py --window-reserves A B -- --model MODEL --prompt TEXT --profile PROFILE` to compare two VRAM reserves. A and B must be distinct nonnegative MiB values. TEXT must be long enough to trigger a shared expert window. The tool runs CUDA `eval-logits --mode prefill` twice in sequence with automatic tiering and the same CPU sharing settings. It reports planned expert counts, planned shares per pool and actual CPU routes. The comparison is invalid if the shared window did not run, the initial resident totals were equal or window call counts differed. Exit code 0 means bitwise identical final-row scores, 1 means different scores and 2 means an invalid comparison or execution failure. Score differences alone cannot determine answer correctness.
 
-### Vulkan Q4_K INT8 预填充对照
+### Compare Vulkan Q4_K INT8 prefill
 
-`FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` 为符合条件的 Vulkan 文本模型 Q4_K 线性层启用 KHR INT8 候选。设备需支持 16×16×32 的 INT8×INT8→INT32 合作矩阵和 subgroup32 算术。候选覆盖每批 16–512 行、输出宽度至少 32、K 为 256 的倍数的连续矩阵。激活工作区上限为 32 MiB，每个 K32 激活块打包一次，供全部输出 tile 复用。其他形状沿用原有调度。
+`FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` enables the KHR INT8 candidate for eligible Q4_K linear layers in Vulkan text models. The device must support 16×16×32 INT8×INT8→INT32 cooperative matrices and subgroup32 arithmetic. The candidate handles contiguous matrices with 16 to 512 rows per batch, output width at least 32 and K divisible by 256. Activation workspace is capped at 32 MiB. Each K32 activation block is packed once and shared by all output tiles. Other shapes retain the existing dispatch.
 
-在同一设备上固定模型、KV 类型和硬件画像，按 ABBA 顺序测量吞吐。另采集 trace 核实候选实际运行。
+Keep the same device, model, KV type and hardware profile. Measure throughput in ABBA order. Collect separate traces to confirm the candidate actually ran.
 
 ```powershell
 $q4Bench = @('bench-model', '--backend', 'vulkan', '--vk-device', '0',
@@ -527,14 +533,14 @@ foreach ($route in @('0', '1')) {
 Remove-Item Env:FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL
 ```
 
-核对两份 trace 的 `device_uuid`。候选 trace 应同时含有 `execution` 为 `pack_q4k_int8_activation`、`gemm_q4k_int8_prefill` 的记录，且两者调用次数一致。比较时计入打包耗时，并以无 trace 的预填充吞吐判断收益。
+Compare `device_uuid` in both traces. The candidate trace should include both `pack_q4k_int8_activation` and `gemm_q4k_int8_prefill` as `execution` values with equal call counts. Include packing time in comparisons and judge gains by untraced prefill throughput.
 
-运行 `fusionrt_tests --vulkan-q4k-int8` 单独验证 INT8 候选的精度和尾部 tile。
+Run `fusionrt_tests --vulkan-q4k-int8` to check candidate INT8 accuracy and tail tiles independently.
 
-RTX 5070 Ti Laptop 上用 Qwen3.5-2B Q4_K_M、`pp512 / ubatch512` 做 ABBA 对照。默认路径两轮分别为 9887 和 8758 tok/s，候选为 3292 和 3307 tok/s，约为默认的 35%。按调用记录核实了激活打包和 INT8 GEMM 均实际执行。候选仅通过显式开关启用。
+On an RTX 5070 Ti Laptop with Qwen3.5-2B Q4_K_M and `pp512 / ubatch512`, an ABBA comparison measured 9887 and 8758 tok/s on the default path and 3292 and 3307 tok/s on the candidate, about 35% of default throughput. Call records confirmed both activation packing and INT8 GEMM. The candidate remains opt-in.
 
-### CUDA 宽 FFN gated MMQ 对照
+### Compare CUDA wide FFN gated MMQ
 
-`FUSIONRT_WIDE_GATED_MMQ=1` 为符合条件的宽 FFN Prefill 启用现有 MiniGraph 融合规则，直接生成 down projection 使用的 Q8_1 激活。默认路径保留原有的 512 列阈值。用 `fusionrt_tests --cuda-gated-mmq` 验证 CUDA Graph 捕获及重放，以及每批省去的 `16 × M × I` 逻辑字节，`I` 为 FFN 中间宽度。
+`FUSIONRT_WIDE_GATED_MMQ=1` enables the existing MiniGraph fusion rule for eligible wide FFN prefill and produces Q8_1 activations directly for the down projection. The default path retains the 512-column threshold. Run `fusionrt_tests --cuda-gated-mmq` to verify CUDA Graph capture and replay and the `16 × M × I` logical bytes saved per batch, where `I` is the intermediate FFN width.
 
-真模对照固定 `--profile`、`--kv-dtype f16 --pp 2048 --tg 0 --ubatch 512 --graph`，交错设置开关为 `0/1/1/0`。可用 `--profile-ops` 另采一轮确认 `cuda_gated_mmq` 命中。RTX 5070 Ti Laptop 上用 Qwen3-VL-4B Q4_K_M 对照，关闭约 6098 tok/s，开启约 5546 tok/s，下降 9.0%。两路单个长提示词的 16 个贪心输出 token ID 一致。当前保留默认关闭。
+For a real-model comparison, keep `--profile` and `--kv-dtype f16 --pp 2048 --tg 0 --ubatch 512 --graph` fixed and alternate the switch in `0/1/1/0` order. Collect a separate run with `--profile-ops` to confirm `cuda_gated_mmq` ran. On an RTX 5070 Ti Laptop with Qwen3-VL-4B Q4_K_M, throughput dropped 9.0% from about 6098 tok/s off to 5546 tok/s on. The 16 greedy output token IDs matched on a single long prompt. This option remains off by default.

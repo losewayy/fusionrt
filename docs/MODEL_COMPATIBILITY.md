@@ -1,5 +1,7 @@
 # FusionRT Model Compatibility Matrix
 
+**English** · [简体中文](MODEL_COMPATIBILITY.zh-CN.md)
+
 This document tracks the verified compatibility of model architectures, file formats, execution backends, and high-performance paths in FusionRT. It is updated as verification expands and explicitly separates real-checkpoint tests from synthetic math verification.
 
 Read each entry as evidence for the listed backend, format and workload. A model-level check does not certify every combination of vision, speculation, context length and concurrency. Use the [CLI guide](CLI_GUIDE.md) for configuration and the [benchmark protocol](BENCHMARK.md) for performance comparisons.
@@ -36,9 +38,9 @@ Keep all parts together and pass the first file (for example `model-00001-of-000
 | **Qwen3-MoE** (`qwen3_moe`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, MoE offload (all-GPU & split CPU/GPU), shared prefill window | **Tiny + Real-Dim Math Verified** | Verified all-GPU & offload (`--moe-gpu-experts 2`) on real-dim `Q8_0` (`head_dim=128`). |
 | **Qwen3.5 / Qwen3.8 Dense** (`qwen35`, `qwen3_5`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, GDN linear attention + gated-Q full attention, MTP / FastMTP | **Real-Weight Inference + Tiny Math Verified** | Vulkan supports text with MRoPE sections. Image positions require CUDA. Real checkpoints include `Qwen3.5-2B`, `Qwen3.8-27B` (`IQ2_M` + FastMTP), `Ternary-Bonsai-2.5-27B` (`PTQ1_0` + MTP). |
 | **Qwen3.5-MoE** (`qwen35moe`, `qwen3_5_moe`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, GDN + MoE offload + shared expert + gated-Q | **Tiny Math Verified** | Both GGUF and Safetensors verified against HF `Qwen3_5MoeForCausalLM`. |
-| **Qwen3-VL / Qwen3-VL-MoE** (`qwen3vl`, `qwen3vlmoe`) | Yes | Partial | Yes | Yes | Yes | IR, Graph, GGUF `mmproj` vision encoder | **Real-Weight Inference (GGUF)** | GGUF `mmproj` works (`Qwen3VL-4B`); Safetensors `vision.cpp` lacks `deepstack_merger_list` and Qwen2.5-VL ST vision config. |
+| **Qwen3-VL / Qwen3-VL-MoE** (`qwen3vl`, `qwen3vlmoe`) | Yes | Partial | Yes | Yes | Partial | IR, Graph, GGUF `mmproj` vision encoder | **Real-Weight Inference (GGUF)** | CUDA supports the GGUF projector for `Qwen3VL-4B`. Vulkan rejects DeepStack and `qwen3vl_merger`; Safetensors `vision.cpp` lacks `deepstack_merger_list` and Qwen2.5-VL ST vision config. |
 | **Qwen4-35B-A3B** (`qwen4exp`) | Yes | Yes | Yes | Yes | No | NVFP4 SM120, VMM Elastic Pool, Shared Prefill Window, DFlash 2 + ShadowSAM | **Real-Weight E2E (OpenCode Agent)** | CUDA-only (Vulkan rejects `qwen4exp`); primary benchmark & Agent target (`NVFP4` & `UD-Q4_K_M`). |
-| **Clover-MoE** (`clover_moe`) | Yes | No | Yes | Yes | Yes | Block diffusion + AR decode, MoE offload | **Real-Weight Inference (GGUF)** | Real checkpoint: `Clover-35B-A3B-Preview` (`IQ3_S/IQ3_XXS`); `inspect_model_config` fixed. |
+| **Clover-MoE** (`clover_moe`) | Yes | No | Yes | Yes | Yes | CUDA block diffusion, AR decode, MoE offload | **Real-Weight Inference (GGUF)** | Real checkpoint: `Clover-35B-A3B-Preview` (`IQ3_S/IQ3_XXS`); `inspect_model_config` fixed. |
 | **Mistral / Mistral3** (`mistral`, `mistral3`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, SWA KV, MMQ, Packed Q8_1 | **Tiny Math Verified** | Sliding window attention enabled for all architectures (removed `!gemma4` restriction). |
 | **Mixtral** (`mixtral`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, MoE offload | **Tiny Math Verified** | ST loader maps `block_sparse_moe.{gate,experts.*.w1/w3/w2}` into unified MoE layout. |
 | **Phi-3 / Phi-4** (`phi3`) | Yes | Yes | Yes | Yes | Partial | IR, Graph, fused `qkv_proj` & `gate_up_proj` | **Tiny Math Verified (Standard / SWA)** | `rope.scaling.type == "longrope"` (`short_factor`/`long_factor` + mscale) is not implemented yet. |
@@ -85,19 +87,20 @@ To avoid overstating coverage, the table below records what was actually tested 
 
 | Local Checkpoint | Format / Quant | Architecture | Verified Scope |
 | :--- | :--- | :--- | :--- |
+| `ThinkingCap-Qwen4-35B-A3B-NVFP4` | Safetensors NVFP4 | `qwen4exp` | CUDA with DFlash 2: text generation, a checked 200-object JSON response and prefill up to 262,143 tokens. Long-context accuracy was not evaluated. |
 | `Qwen4-35B-A3B-NVFP4` | Safetensors NVFP4 | `qwen4exp` | Real-weight CUDA inference, DFlash 2 + ShadowSAM, OpenCode multi-turn Agent E2E, config/sampling/reasoning recognition. |
 | [Swift-Qwen4-35B-A3B](#swift-qwen4) | Safetensors NVFP4 + FP8 | `qwen4exp` | CUDA fused planar `ChannelFp8` prefill/decode, packed-row PLE prefetch dedup, text, image, tool, multi-turn cache, and basic DFlash 2 smoke (`3/3`) checks. |
 | `Qwen4-35B-A3B` | GGUF `UD-Q4_K_M` | `qwen4exp` | Real-weight CUDA inference, config/template check, Jinja2 parity vs HF. |
 | `gemma-4-E2B` | GGUF `Q4_K_M` | `gemma4` | **Full HTTP server E2E** (thinking + tool calling), real-weight CUDA/Vulkan inference, Jinja2 parity vs HF. |
 | `gemma-4-E4B` | GGUF `Q4_K_M` + `mmproj-F16` | `gemma4` | Real-weight inference & config/protocol recognition (not full HTTP Agent E2E). |
 | `Qwen3.8-27B-CRACK-IQ2_M` + `FastMTP` | GGUF `IQ2_M` | `qwen35` | Real-weight CUDA inference + FastMTP acceleration, config/protocol recognition, Jinja2 parity vs HF. |
-| `Ternary-Bonsai-2.5-27B` | GGUF `PTQ1_0` + MTP | `qwen35` | Real-weight CUDA inference + native MTP, config/protocol recognition. |
+| `Ternary-Bonsai-2.5-27B` | GGUF `PTQ1_0` + MTP | `qwen35` | CUDA with native MTP and config/protocol recognition. Vulkan: prefill and decode without MTP. |
 | `Clover-35B-A3B-Preview` | GGUF `IQ3_S/IQ3_XXS` | `clover_moe` | Real-weight CUDA inference, config/protocol recognition, Jinja2 parity vs HF. |
-| `Qwen3.5-2B` | GGUF `Q4_K_M` / `Q6_K` | `qwen35` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
+| `Qwen3.5-2B` | GGUF `Q4_K_M` / `Q6_K` / `UD-Q4_K_XL` | `qwen35` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3-0.6B` | GGUF `Q4_K_M` / `Q6_K` | `qwen3` | Real-weight inference, config/protocol recognition, Jinja2 parity vs HF. |
 | `Qwen3VL-4B` | GGUF `Q4_K_M` + `mmproj-F16` | `qwen3vl` | Real-weight vision+text inference, config/protocol recognition, Jinja2 parity vs HF. |
 
-For Qwen4 on CUDA, both split GGUF and NVFP4 Safetensors can use a [matching DFlash 2 draft](CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2). The historical GGUF comparison in the README used AR. For image continuations, validate a text follow-up and a second image separately. Record the visible draft window, proposal counts and any graph fallback for the actual request. A completed HTTP request or a fixed-length reasoning trace alone cannot establish answer correctness.
+For Qwen4 on CUDA, both split GGUF and NVFP4 Safetensors can use a [matching DFlash 2 draft](CLI_GUIDE.md#qwen4-35b-a3b-with-dflash-2-on-blackwell). The [four-engine comparison](../README.md#benchmarks) uses DFlash 2 for FusionRT GGUF generation. The separate short-input suite runs without an external draft. For image continuations, validate a text follow-up and a second image separately. Record the visible draft window, proposal counts and any graph fallback for the actual request. A completed HTTP request or a fixed-length reasoning trace alone cannot establish answer correctness.
 
 ### Swift-Qwen4
 

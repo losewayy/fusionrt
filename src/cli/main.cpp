@@ -1007,7 +1007,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
 #endif
     std::string mmproj, route_trace_path, loop_spec;
     std::vector<std::string> image_paths;
-    int max_seq = 4096, steps = 512, port = 8080, slots = 1;
+    int max_seq = 4096, steps = 512, port = 21493, slots = 1;
     int dashboard_port = 0;
     std::optional<int> vk_device;
     std::optional<bool> graph;

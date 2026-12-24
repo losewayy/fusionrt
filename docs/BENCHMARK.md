@@ -1,79 +1,81 @@
-# FusionRT 性能验收
+# FusionRT performance checks
 
-固定对照：`main @ 2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01`。以该提交的 [README](https://github.com/losewayy/fusionrt/blob/2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01/README.md) 为历史记录，离线用 `git show 2ad7e6c:README.md`。不要用分支当前指向、最近一次实验或更低的复测值替换。
+**English** · [简体中文](BENCHMARK.zh-CN.md)
 
-更新对照前，须在相同测试条件下证明候选版本更快、关键负载无回退，并经项目维护者确认。更新时同步修改本文和[检查脚本](../scripts/check_perf_baseline.py)中的固定提交号。
+The fixed reference is `main @ 2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01`. See its [README](https://github.com/losewayy/fusionrt/blob/2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01/README.md) or run `git show 2ad7e6c:README.md` offline. Keep the historical results even when the branch moves or a recent run scores lower.
 
-## 先分清在回答哪个问题
+Before changing the reference, demonstrate a speedup under identical conditions with no regressions on key workloads and obtain maintainer approval. Update the pinned commit here and in the [checker](../scripts/check_perf_baseline.py) together.
 
-| 问题 | 比较依据 | 不能推出 |
+## Choose the comparison
+
+| Question | Evidence | Invalid inference |
 |---|---|---|
-| 历史成绩是否复现？ | 原始设备状态、输入、采样、窗口和执行路径下的记录与复测 | 同类题、同样长度就等于原题 |
-| 改动有没有回退？ | 固定提交 A 与候选 B，同机串行 A1、B1、B2、A2 | B 快于上个 dev 就超过 A |
-| 哪次改动影响了速度？ | 同一负载逐提交二分、单项开关、分段计时、路径证据 | 诊断开关或特殊资源条件可以替代正式成绩 |
+| Can we reproduce a published result? | Original device state, input, sampling, context window and execution path | A similar prompt of the same length reproduces the original |
+| Did performance regress? | Run fixed build A and candidate B serially on one machine in A1, B1, B2, A2 order | Beating the last dev build means beating A |
+| Which change affected speed? | Bisect the same workload, vary one option, time each stage and check the active paths | A diagnostic configuration or special resource conditions can stand in for the official run |
 
-固定提交不支持的能力单列。外屏连接、显存和内存余量等条件与历史不同时，README 峰值只作历史记录，不设为本次达标线；用当前环境下固定提交与候选的交错实测判断回退。原始输入找不到时注明历史条件无法复现。未完成有效对照写“对 main 未验证”。
+Report features unavailable in A separately. When display load or available RAM or VRAM differs, retain the README peaks as historical data and judge regressions by the interleaved runs under current conditions. Mark historical reproduction unavailable if the original input is missing. Label incomplete comparisons “unverified against main”.
 
-## 选用例
+## Workloads
 
-- **常规解码**：历史 Qwen4 NVFP4 + DFlash 2 的 Code 与 Thinking 是 16K **窗口**、热态 `pinned_l2`、512 输出。贪心和推荐随机采样各自成组。README 未给出完整请求时，不要由成绩反推提示词。
-- **常规预填**：256K 窗口中的 16K、64K、128K、256K **输入**分开记。依据实际 token 数预留输出，确认零前缀复用。历史四引擎 JSON 是 7.2K 输出，不能用 2,048 输出替代。
-- **长短切换**：同一短输入分别测常规窗口与大窗口，再测长输入、重复、首次切短、再次短请求、长会话回访。记录前缀准备、实际重算、归档 I/O、驻留及端到端耗时。恢复率不能替代绝对速度；缩短的试验不能验证完整长窗。
-- **真实任务**：覆盖受影响的格式、后端、分叉、图片、工具、取消与多槽路径。用 [Agent 回放](CLI_GUIDE.md#多轮-agent-缓存回归) 和独立答案判据；先验证任务成功，再比较完成时间。随机输出长度或缓存工作量不同时另报差异，不计算等长提速。
+- **Decode:** Historical Qwen4 NVFP4 + DFlash 2 Code and Thinking runs used a 16K **window**, warm `pinned_l2` and 512 output tokens. Separate greedy and recommended random sampling. Do not infer a missing prompt from a published score.
+- **Prefill:** In a 256K window, measure 16K, 64K, 128K and 256K **inputs** separately. Leave room for output using actual token counts and verify zero prefix reuse. The historical four-engine JSON comparison generated 7.2K tokens. A 2,048-token run is a different workload.
+- **Context transitions:** Run the same short input in regular and large windows, then a long input, a retry, the first short request, a second short request and a return to the long session. Record prefix preparation, recomputation, archive I/O, residency and elapsed time. Report absolute rates alongside recovery ratios. Shortened tests cannot validate a full window.
+- **Real tasks:** Cover affected formats, backends, conversation branches, images, tools, cancellation and multi-slot paths. Use [agent replay](CLI_GUIDE.md#multi-turn-agent-cache-regression) with an independent answer check. Verify success before comparing time to completion. Report differences in sampled output length or cache workload separately and avoid equal-work speedup claims.
 
-## 采集与复核
+## Collect and validate results
 
-1. 用干净的固定提交和相同工具链、构建选项生成 A，保留源码提交、构建日志、二进制 SHA-256。B 同样留档；工作区未提交时记录 HEAD、代码差异和实际二进制哈希。不能把 HEAD 当成未提交候选的唯一身份。
-2. 事先锁定非敏感请求或可重建脚本、顺序、模型和草稿权重、采样和思考参数、KV、并发、画像、热度表、预热和缓存策略。哈希能核对输入，不能重建输入。记录功耗档、显示负载、可用显存、内存、实际专家分布和锁页预热状态。出现明显不对称时先查明原因。
-3. 单卡串行，按实际执行顺序留存所有样本，含慢样本、失败和回退。用请求 ID 关联日志与遥测；核对草稿历史、提议和接受、图回放、CPU 回退和前缀复用。详见[请求级诊断](CLI_GUIDE.md#请求级前缀复用)。开追踪可能改变切分，关闭后复验。
-4. 等工作量下预填速度用实际预填量除以预填耗时；逐词解码从首词之后计，单输出不报解码速度。分别列首字、预填、解码、客户端总耗时和缓存情况。用总量除以总耗时汇总吞吐。不要用主频归一化、恢复比例、峰值或跨任务平均抵消退化。
-5. 逐项报告请求成功、所选路径、完整性、可见答案或工具调用、答案正确性、性能可比性。仅有思考或截断不能算任务正确。未评价写明，缺字段不可填零。新增复杂度的纯性能改动还须证明端到端收益稳定且至少为 3%；这不是退化容忍度。
+1. Build A from a clean checkout with the same toolchain and options as B. Record both commits, build logs and binary SHA-256 hashes. For an uncommitted candidate, include the diff and actual binary hash alongside HEAD.
+2. Fix the non-sensitive requests or generator, order, model and draft weights, sampling, thinking budget, KV settings, concurrency, device profile, heat table, warmup and cache policy in advance. Hashes verify inputs but cannot recreate them. Record power mode, display load, free VRAM and RAM, actual expert placement and pinned-memory warmup. Investigate material asymmetry first.
+3. Serialize runs on a single GPU. Retain every sample in order, including slow runs, failures and fallbacks. Join logs and telemetry by request ID. Check draft history, proposals, acceptance, graph replay, CPU fallback and prefix reuse. See [request diagnostics](CLI_GUIDE.md#request-level-prefix-reuse). Tracing can change chunking, so repeat with tracing off.
+4. For equal work, divide actual prefilled tokens by prefill time. Measure decode after the first token and omit the rate for a single output token. Report time to first token, prefill, decode, client elapsed time and cache usage separately. Aggregate rates as total work divided by total time. Avoid clock normalization, recovery ratios, peaks or cross-task averages that hide regressions.
+5. Report request success, active path, completeness, visible answer or tool call, correctness and performance comparability separately. Reasoning alone or truncated output cannot establish correctness. Mark unevaluated results and leave missing fields missing. A performance-only change that adds complexity must also show a stable end-to-end gain of at least 3%. This is not a regression allowance.
 
-## 任务是否完成，花了多久？
+## Time to a successful result
 
-从实际客户端发出首个请求开始，计到取得可用结果为止，包括排队、思考、工具往返和重试。用预先约定的判据验收，例如代码通过指定测试、工具参数正确且执行成功、结构化结果完整且字段正确。保留日用采样、思考预算和缓存策略，报告所有尝试的成功数、总数及耗时。固定词元探针能测引擎吞吐，不能回答用户多久拿到结果。若探针截断，另开同题对照，给双方同样充足的预算并允许自然结束；保留原始记录，历史复现仍按原题原设置验收。
+Measure from the client's first request until the result is usable, including queuing, reasoning, tool round trips and retries. Define success in advance: specified tests pass, a tool runs successfully with correct arguments, or structured output is complete with correct fields. Keep normal sampling, thinking and cache settings. Report successes, attempts and elapsed times. Fixed-token probes measure throughput. If truncated, retain the record and run the same task separately with equal, ample budgets and natural termination. Keep the original settings for historical reproduction.
 
-有序 JSON 对象数组可直接离线复核。准备原始请求字节、按题意独立生成的完整答案（UTF-8 非空对象数组），以及每次运行目录中的非流式 `/v1/completions` 响应和 `evidence.json`：
+For ordered JSON object arrays, prepare the raw request bytes, an independently constructed complete answer (a nonempty UTF-8 array of objects), and each run's non-streaming `/v1/completions` response and `evidence.json`:
 
 ```sh
 python -B scripts/check_json_task.py --request build/items.request.json --expected build/items.expected.json build/A1/items.reply.json build/B1/items.reply.json build/B2/items.reply.json build/A2/items.reply.json
 python -B -m unittest discover -s tests -p test_json_task.py -v
 ```
 
-每份证据含唯一 `run_id` 和 `rows`。用文件名中的任务名（例中为 `items`）及原始请求的 `body_sha256` 匹配唯一一行，核对请求 `id`、`phase=completed`、`status`（自然结束为 `completed`，触顶为 `length`）、`prompt_tokens`、`generated_tokens`，计时取客户端 `wall_ms`。建议采集时一并记录原始回复文件的 `reply_sha256`，旧记录缺此字段时无法证明回复文件未被替换。
+Each evidence file contains a unique `run_id` and `rows`. Match exactly one row by task name (`items` in the filename) and `body_sha256` of the raw request. Check request `id`, `phase=completed`, `status` (`completed` for natural termination, `length` at the limit), `prompt_tokens` and `generated_tokens`. Use client `wall_ms`. Record `reply_sha256` of the raw reply at collection time. Older records without it cannot establish that the reply file is unchanged.
 
-逐项检查顺序、键序、类型、数字写法和字符串值，忽略字符串外的 JSON 空白。仅完整匹配且自然结束才报 `completion_ms`。截断或违规时只数第一个错误前的完整正确对象，`prefix_objects_per_wall_s` 为该数量除以本次墙钟秒数，多次汇总用总量除以总时间。排版会改变同样词元预算能写多少对象；即使前缀全对，未闭合的数组仍不可交付。退出码 0 表示全部完成，1 表示有截断或错误，2 表示证据不合规。该检查不验证 ABBA 可比性，也不替代下方固定基线检查。
+Check object order, key order, types, numeric spelling and string values, ignoring JSON whitespace outside strings. Report `completion_ms` only for an exact match with natural termination. On truncation or error, count complete correct objects before the first error. Divide by wall seconds for `prefix_objects_per_wall_s` and aggregate by total count over total time. Formatting affects how many objects fit in a token budget. An unclosed array is unusable even with a correct prefix. Exit 0 means all completed, 1 indicates errors or truncation, and 2 indicates invalid evidence. Check ABBA comparability separately with the fixed-reference check below.
 
-### 用真实 Agent 验收多轮等待
+### Multi-turn latency with a real agent
 
-涉及长上下文、前缀缓存、工具调用或思考速度的变更，保留单次预填、长短切换、固定输出探针用于定位；日用结论另跑真实客户端。先用相同命令分别启动待比较的引擎，一次一台，使用新服务、相同权重、窗口和日用加速配置。记录版本、模型、启动参数、画像及服务日志。每次服务就绪后运行一次：
+For long contexts, prefix caching, tool calls or reasoning speed, keep individual prefill, transition and fixed-output probes for diagnosis. Evaluate daily use with a real client. Start each engine separately with equivalent commands, a fresh server, the same weights, window and normal accelerators. Record versions, model, arguments, profile and server logs. Run once after each server is ready:
 
 ```sh
-python scripts/bench_pi_agent.py --port 8080 --rows 850 --timeout 420
+python scripts/bench_pi_agent.py --port 21493 --rows 850 --timeout 420
 ```
 
-[Pi 无头测试](../scripts/bench_pi_agent.py) 在临时工作区使用本机 Pi、Responses 和 High，关闭用户配置加载、自动重试与会话持久化，只开放题目文件的读取和定点编辑。题目要求根据构建记录筛选发布变更，修改配置、回读并回答。脚本不执行模型生成的代码。输出只保留核验结果、工具步骤和请求指标。先确认答案、文件、流程和遥测都通过；失败、超时也计入总尝试。墙钟从调用 Pi 到进程退出，含启动，不含加载权重。
+The [headless Pi test](../scripts/bench_pi_agent.py) uses local Pi, Responses and High in a temporary workspace with user configuration, automatic retries and session persistence disabled. It permits only task file reads and targeted edits. The agent selects release changes from build records, edits configuration, reads it back and answers. The script never runs model-generated code. Output retains checks, tool steps and request metrics. Verify the answer, file, workflow and telemetry. Count failures and timeouts as attempts. Wall time spans Pi launch through exit, including startup but excluding weight loading.
 
-按真实负载再加长记录，例如 `--rows 3000`。行数不是 token 数，以首轮实际输入和每轮缓存命中为准。固定 Pi 版本、题目哈希、超时及参数，按 ABBA 交错。先报任务、实际输入量、首轮预填、后续增量预填和全程解码（`throughput`，tok/s）。多轮取实际处理量之和除以对应阶段用时之和，排除缓存命中和每次解码的首词。另列逐轮等待、重算量、思考占比、实际启用路径、成功率和整题耗时。若客户端截断、压缩或实际输入未达到目标，不得据此声称验了该长度。该题覆盖多轮文件编辑；不能外推到截图、任意开发任务、其他客户端或百万词元实用性。
+Increase the record count for longer workloads, for example `--rows 3000`. Rows are not tokens. Check actual first-turn input and cache hits per turn. Fix the Pi version, task hash, timeout and arguments and alternate in ABBA order. Lead with the task, actual input, initial prefill, incremental prefill and overall decode (`throughput`, tok/s). Divide total processed tokens by total time per stage, excluding cache hits and the first token of each decode. Also report per-turn waits, recomputation, reasoning share, active paths, success rate and full task time. Truncation, compaction or insufficient input invalidates a length claim. This file-editing task does not establish performance on screenshots, arbitrary development work, other clients or practical million-token sessions.
 
-## 固定工作量的离线检查
+## Offline check for fixed workloads
 
-安装带 `request-replay` 的 [kernprobe](https://github.com/losewayy/kernprobe)，或将其源码根目录加入当前进程的 `PYTHONPATH`。在仓库根目录运行：
+Install [kernprobe](https://github.com/losewayy/kernprobe) with `request-replay` or add its source root to `PYTHONPATH` for this process. From the repository root:
 
 ```sh
 python -B scripts/check_perf_baseline.py --reference-exe build/reference/fusionrt.exe build/a1.json build/b1.json build/b2.json build/a2.json
 python -B -m unittest discover -s tests -p test_perf_baseline.py -v
 ```
 
-四个输入沿用 kernprobe 的请求记录格式。每份文件包括：
+The four files use the kernprobe request record format. Each contains:
 
-- 顶层：唯一 `run_id`、实际 `exe_sha256`、完整 `source_commit`、含预热的 `expected_requests`、`config` 和按顺序排列的 `rows`。A 两次的提交必须等于固定 SHA，程序另算给定 A 二进制的哈希。保留可核对的构建来源；单凭自报提交和文件哈希不能证明源码来源。
-- `config`：`model_sha256`、`profile_sha256`、`heat_sha256`、`spec_policy`、`draft_sha256`（无独立草稿填 `none`）、`device`、`kv_dtype`、`max_seq`、`slots`、`warmup_policy`。其他影响运行的设置一并记录，四份必须完全一致。无画像或热度文件时可对明确标注其缺失的配置清单取摘要。
-- 每行含 `name`、`body_sha256`、`status`、`generated_tokens`、`spec_active`。第一行 `warmup` 不计时，可省略 `spec_active`，但四轮结束状态和实际生成数须相同。可用 `kernprobe.request_replay.request_row` 从原始请求字节、响应和遥测构造。摘要用小写十六进制。
-- 正式行要求 `status=length`、`expected_tokens` 等于实际生成数，补充 `prompt_tokens`、`prefilled_tokens`、`first_token_ms`、`wall_ms`。有预填时提供 `prefill_ms`，多于一词时提供 `decode_ms`。只生成一个词元的预填探针不提供解码成绩。解码计时必须从首词后开始，包含首词的批量生成计时不适用。自然结束、工作量有变的任务另做质量与端到端分析，不伪造字段以通过检查。
+- Top level: unique `run_id`, actual `exe_sha256`, full `source_commit`, `expected_requests` including warmup, `config` and ordered `rows`. Both A runs must match the pinned SHA. The checker hashes the supplied A binary independently. Retain build provenance because a reported commit and file hash alone cannot prove origin.
+- `config`: `model_sha256`, `profile_sha256`, `heat_sha256`, `spec_policy`, `draft_sha256` (`none` without a separate draft), `device`, `kv_dtype`, `max_seq`, `slots`, `warmup_policy`. Include every other setting affecting execution. All four configurations must match exactly. For absent profile or heat files, hash a manifest explicitly recording their absence.
+- Every row: `name`, `body_sha256`, `status`, `generated_tokens`, `spec_active`. The first `warmup` row is untimed and may omit `spec_active`, but termination status and generated counts must match across runs. Use `kernprobe.request_replay.request_row` with raw request bytes, response and telemetry. Use lowercase hexadecimal digests.
+- Measured rows: require `status=length` and `expected_tokens` equal to actual output. Include `prompt_tokens`, `prefilled_tokens`, `first_token_ms` and `wall_ms`. Supply `prefill_ms` for prefill and `decode_ms` for more than one output token. A one-token prefill probe has no decode score. Decode timing starts after the first token. Batch timing that includes it is unsuitable. Evaluate natural stops and unequal workloads separately for quality and elapsed time. Never fabricate missing fields.
 
-退出码 **2** 表示证据缺失或不可比，**1** 表示存在耗时均值上升的阶段，需复测归因，**0** 仅表示该组证据合规且未观察到阶段均值上升。检查不证明统计显著性、答案质量、套件覆盖或历史成绩复现。单独的 `kernprobe request-replay` 核对请求、配置和完成条件；`bench_regression_suite.py` 仅作快筛，`spec_regression_gate.py` 仅作投机诊断，按实测解码速度逐项比较，频率只供解释；缺计时、任务或工作量不一致时不放行。
+Exit **2** indicates missing or incomparable evidence. **1** indicates a higher mean stage time requiring investigation. **0** means only that evidence passed and no mean stage time increased. The checker cannot establish statistical significance, answer quality, coverage or historical reproduction. Standalone `kernprobe request-replay` checks requests, configuration and completion. Use `bench_regression_suite.py` for screening and `spec_regression_gate.py` for speculative decoding diagnostics. Compare measured decode rates per workload, using clock frequency only to explain results. Reject missing timings or mismatched tasks and work.
 
-## 报告格式
+## Report format
 
-首行列固定 SHA、候选 SHA/二进制哈希、负载。每项分列历史值、A1/A2、B1/B2、差值、原始证据、可比性与质量结论。先列退化、未测项和复现障碍，再列收益。原始输入与结果留在受保护的本地目录，不提交模型、私有提示或机器路径。
+Start with the reference SHA, candidate SHA or binary hash, and workload. For each item show historical results, A1/A2, B1/B2, differences, raw evidence, comparability and quality. Lead with regressions, missing coverage and reproduction limits, then report gains. Keep raw inputs and responses in protected local storage. Exclude models, private prompts and machine paths from commits.

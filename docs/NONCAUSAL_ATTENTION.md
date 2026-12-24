@@ -1,5 +1,7 @@
 # Non-causal attention in `fusionrt_ops`
 
+**English** · [简体中文](NONCAUSAL_ATTENTION.zh-CN.md)
+
 Link the `fusionrt_ops` static target and include [`fusionrt/ops.h`](../include/fusionrt/ops.h). The `_v1` symbols are a C ABI and the header does not require CUDA or C++. `FUSIONRT_BUILD_OPS_ONLY=ON` builds the library without the runtime, CLI, or Vulkan backend.
 
 Foreign-function bindings can call `fusionrt_ops_attention_layout_v1` to check descriptor and stride sizes, field offsets, and enum values before launching. The `fusionrt_attention_bench` library exposes the corresponding probe and versioned entry points for `ctypes` clients.

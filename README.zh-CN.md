@@ -1,82 +1,96 @@
-# fusionrt
+# FusionRT
 
-基于 C++20、CUDA 与 Vulkan 的单卡量化大模型推理引擎。
+[English](README.md) · **简体中文**　|　[快速开始](#快速开始) · [模型兼容表](docs/MODEL_COMPATIBILITY.zh-CN.md) · [实测数据](#实测数据) · [使用指南](docs/CLI_GUIDE.zh-CN.md)
 
-[English](README.md) | 简体中文
+FusionRT 是一个面向单张消费级显卡的本地大语言模型推理引擎。它直接读取 GGUF 文件或 Hugging Face Safetensors 目录，可以在终端生成文本，也可以为编程助手和聊天客户端提供本地 API。
 
-`fusionrt` 直接读取上游 GGUF 和 Hugging Face Safetensors 权重，无需提前转成私有格式。项目主要面向消费级单卡场景，重点解决 12 GB 显存下运行 35B 稀疏 MoE、混合注意力模型以及 256K 长上下文的问题。
+**模型比显存大时怎么办？** 以混合专家模型（MoE）为例，每个词元只需用到一部分专家。FusionRT 在 CUDA 上把常用专家留在显卡里，其余权重可以放在系统内存中。随着对话变长，引擎会调整专家和上下文缓存各自占用的显存。
 
-## 主要能力
+例如，在一台配备 12 GB 显存和 32 GB 内存的笔记本上，FusionRT 用 Qwen4-35B-A3B NVFP4 读入 64K 词元时达到 **6,546 tok/s**。另一次短提示对话启用 DFlash 2，生成速度为 **179 tok/s**。[查看测试条件和其他引擎的成绩](#实测数据)
 
-- **直接加载上游权重**：支持 GGUF（`Q4_K`、`Q6_K`、`Q8_0`、`IQ*`、`MXFP4`、`PTQ1_0`、`NVFP4` 等）以及 Hugging Face 目录（`FP16`、`BF16`、`FP8`、`NVFP4`、原生 `MXFP4`），覆盖 Dense、MoE、MLA/DSA 与混合注意力架构，详情见 [docs/MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md)。
-- **显存与分层存储**：支持按需增长的分页量化 KV（`F16`、`Q8_0`、`K8V4`、`K4V4`、`FP8`、`NVFP4`、`TQ3`）、预填充阶段临时借用显存、基于 Direct I/O 的双层弹性主机 L2 专家缓存（DMA 锁页 slab 与面向冷专家的可分页 CPU-L2 层，按冷优先多池切分，均受 `--ram-reserve-mib` 下限约束）与 L1↔L2 换出回收，以及 Windows WDDM 显存预算感知。
-- **推理与服务**：提供命令行工具（`run`、`chat`、`bench`、`serve`）和 OpenAI / Anthropic 兼容 HTTP 服务，支持连续合批、前缀复用、DFlash 2、原生 MTP、FastMTP、视觉输入、Clover 块扩散及 JSON 文法约束。
-- **模板与采样配置**：内置 C++20 Jinja2 引擎与常见家族模板，自动读取 `generation_config.json` 与 GGUF `general.sampling.*` 采样元数据，并将常见思考强度参数映射到模型原生协议。
-- **独立算子库**：`src/cuda/` 可单独编译为 `fusionrt_ops`（量化矩阵乘、`NVFP4` 与 [非因果注意力](docs/NONCAUSAL_ATTENTION.md)），供 [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) 等外部项目复用。
+## 快速开始
 
-## 编译与使用
+准备 CMake 3.24+、C++20 编译器和一个[已验证的模型](docs/MODEL_COMPATIBILITY.zh-CN.md#本地实模型验证记录)。按显卡选择后端：
 
-需要 CMake 3.24+ 与 C++20 编译器；CUDA 后端需 CUDA 12.0+（`sm_120` NVFP4 核函数需 12.8+），Vulkan 后端可选。
+| 后端 | 构建依赖 | 适用场景 |
+| --- | --- | --- |
+| CUDA | NVIDIA CUDA Toolkit 12.0+，`sm_120` 的 NVFP4 内核需要 12.8+ | 大模型分层加载、专家调度、多请求合批 |
+| Vulkan | Vulkan SDK，含 `glslc` | 在支持 Vulkan 的设备上运行兼容模型。显存要能容纳权重和运行时缓冲区，不支持 CUDA 的 `--fit` |
 
-```bash
+### 1. 编译
+
+已有源码时，跳过前两行，在仓库根目录运行 CMake。检查配置输出，确认目标后端已启用。
+
+```sh
+git clone https://github.com/losewayy/fusionrt.git
+cd fusionrt
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+cmake --build build --config Release --target fusionrt --parallel
 ```
 
-单次运行（自动分层放置与量化 KV）：
+下文使用 `./build/fusionrt`。Windows 使用 Visual Studio 多配置生成器时，将它替换为 `.\build\Release\fusionrt.exe`。
 
-```bash
-./build/fusionrt run --model /path/to/model.gguf --fit --kv-dtype k8v4 --max-seq 32768 --prompt "Hello" --steps 64
+### 2. 运行一个模型
+
+把 `model.gguf` 换成本地文件路径。[分片 GGUF](docs/MODEL_COMPATIBILITY.zh-CN.md#gguf-分片权重) 放在同一目录，只传第一片。Safetensors 则传包含配置、分词器和权重的目录。
+
+```sh
+./build/fusionrt run --model model.gguf --prompt "What is a key-value cache?" --steps 64
 ```
 
-启动 OpenAI / Anthropic 兼容服务（Blackwell 上使用 NVFP4 KV，自动启用锁页二级缓存与模型采样配置）：
+如果同时编译了两个后端，默认使用 CUDA。要选择 Vulkan，在命令后加 `--backend vulkan`。
 
-```bash
-./build/fusionrt serve --model /path/to/model-dir-or.gguf --kv-dtype nvfp4 --max-seq 262144
+### 3. 接入聊天客户端或编程助手
+
+最简启动只需指定模型路径。默认监听 `127.0.0.1:21493`，只允许本机访问。
+
+```sh
+./build/fusionrt serve --model model.gguf
 ```
 
-Qwen4-35B-A3B 的分片 GGUF 和 RadixArk NVFP4 Safetensors 都能[搭配匹配的 DFlash 2 草稿](docs/CLI_GUIDE.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2)。
+**上下文要开多大？** 默认是 4,096 个词元，输入和回答共用。系统提示、工具说明和历史消息都占空间。如果输入已经占满窗口，服务会返回 HTTP 400。
 
-CUDA 可直接加载 [Swift-Qwen4 混合 NVFP4/FP8 权重](docs/MODEL_COMPATIBILITY.md#swift-qwen4)，FP8 专家在融合 Gate+Up+激活 / BF16 down-projection Tensor Core 预填、带 M=2..8 验证去重的硬件 FP8 CUDA 解码、零拷贝 AVX-512/AVX2 CPU 冷专家执行与 L1/L2 缓存间统一采用零膨胀 128 B 对齐平面 `ChannelFp8` 布局，并启用紧致行 PLE `PrefetchVirtualMemory` 去重预取。文本、视觉、工具调用和 RadixArk DFlash 2（短上下文与 14K 上下文均快于自回归解码）已通过；256K 满长上下文质量及与原版 Qwen4 的质量对比尚未验证。下方 Qwen4 性能数据不适用于该版本。
+长对话或编程助手通常需要更大的窗口。用 `--max-seq` 指定模型和硬件能支持的长度。例如，需要 32K 时，改用下面这条命令启动：
 
-投机解码（`--dflash2`、`--spec-mtp`、`--mtp-model`）、视觉输入（`--mmproj`）与显存调度选项见 [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)。在支持的 CUDA 模型上，多模态图片输入后同样可以使用原生 MTP 或 DFlash 2。
+```sh
+./build/fusionrt serve --model model.gguf --max-seq 32768
+```
 
-安装[仪表盘资源](webui/README.md#build-and-install)后，可直接访问服务端口下的 `/dashboard` 查看实时请求状态。`GET /health` 返回预热进度、显存分配方案与思考控制信息，`GET /v1/telemetry/stream` 推送实时请求指标。
+如果默认端口已被占用，用 `--port` 指定空闲端口，并同步修改下方地址。
 
-CUDA `serve --lazy` 在首个推理请求通过输入解析后才加载权重，首问需等待加载。空闲时可用 `--idle-sleep SEC` 休眠并保留权重，或用 `--idle-unload SEC` 卸载权重。两项默认关闭，都从队列进入空闲时开始计时。查看 `GET /health` 的 `lifecycle` 可区分未加载（`unloaded`）、就绪（`ready`）和休眠（`sleeping`）。
+| 客户端设置 | 填写内容 |
+| --- | --- |
+| OpenAI 兼容接口的基础地址 | `http://127.0.0.1:21493/v1` |
+| 模型名称 | 打开 [模型列表](http://127.0.0.1:21493/v1/models)，复制 `data[0].id` |
+| Anthropic Messages 接口 | `POST http://127.0.0.1:21493/v1/messages` |
 
-休眠或已卸载时，`GET /health` 返回 HTTP 200 和 `service_ready=false`，仍可发送推理请求。若返回 HTTP 503 且 `lifecycle=fatal_gpu_error`，请记录 `fatal_error` 并重启服务；若停滞看门狗（`FUSIONRT_WATCHDOG_S`，默认 `60` 秒）检测到停滞请求，`GET /health` 也会返回 HTTP 503（`status="stalled"`、`service_ready=false`）。流式请求即使收到 HTTP 200，也要检查[流内错误](docs/CLI_GUIDE.md#健康检查与流式错误)。Chat 和 Completions 在报错后仍可能发送 `[DONE]`。
+用 [健康检查](http://127.0.0.1:21493/health) 查看加载状态。要实时查看预填、解码和缓存命中率，先[安装仪表盘资源](webui/README.zh-CN.md#构建与安装)，再打开同一端口的 [仪表盘](http://127.0.0.1:21493/dashboard)。
 
-`--max-seq` 默认为 `4096`（低于模型元数据上下文长度时启动日志会提示）。CUDA 稀疏注意力（QSA）的前沿检查点不包含实时 `pooled_k` 缓冲区，并共享归档备份以减少重复占用。Vulkan 遇到 CUDA 专用参数（KV 预算、CPU 线程、MoE 路由追踪、`--fit`）及 `qwen3vl_merger` 视觉投影会直接报错退出。`device_profile.v1` 画像现已兼容 `inferpeak` 的 `heuristic_l2_bytes`、`pcie_d2h_latency_us`、`pcie_latency_source` 及 `null` 可选上限字段。
+<details>
+<summary>示例：在 Blackwell 上用 Qwen4-35B-A3B 和 DFlash 2 加速生成</summary>
 
-CUDA 服务可用 `--kv-cache-dir` 指定私有目录，跨重启复用长文本前缀。关闭服务前等空闲卸载完成，重启后由客户端重新发送完整历史。对比请求前后 `GET /health` 中的 `disk_prefix.hits` 和 `disk_prefix.restored_tokens` 即可确认磁盘恢复。请求日志中的 `cached_tokens` 也包含内存复用。
+这个例子选用 256K 窗口和 NVFP4 缓存，需要支持该精度的显卡和匹配的草稿模型。用下面的命令替换上面的服务命令，两个目录都换成本地实际路径。
 
-裁剪会话历史前，可以将文本或图文请求发到 `POST /v1/messages/count_tokens` 或 `POST /v1/responses/input_tokens`。两个接口均返回 `input_tokens`，无需加载模型。缓存用量的核对方法见[生成前计算输入长度](docs/CLI_GUIDE.md#生成前计算输入长度)。
+```sh
+./build/fusionrt serve --model Qwen4-35B-A3B-NVFP4 --dflash2 RadixArk-Qwen4-35B-A3B-Dflash2 --kv-dtype nvfp4 --max-seq 262144
+```
 
-生成中断后，请重新发送完整提示。CUDA 和 Vulkan 可以复用已缓存的文本前缀。若要续写部分回答，请把已收到的内容放回输入。详见[断开生成后重试](docs/CLI_GUIDE.md#断开生成后重试)。
+`--kv-dtype` 选择上下文缓存精度，不会改动权重。生成后检查响应中的 `fusionrt_diagnostics.spec_proposed`，大于零表示草稿实际参与了生成。[配置说明](docs/CLI_GUIDE.zh-CN.md#qwen4-35b-a3b-在-blackwell-上使用-dflash-2)
 
-启动 `serve --slots 4` 后，查看 `GET /health` 的 `scheduler_slots` 确认实际并发上限。CUDA 请求按需从共享 KV 池取页。空间不足时，后来的请求可能暂停，让较早的请求先完成。请求日志中的 `fused_decode_steps` 大于零表示该请求参与过融合解码。Vulkan 的额外槽位用于缓存前缀。详见[多槽调度与前缀复用](docs/CLI_GUIDE.md#多槽调度与前缀复用)。
-
-Agent 连续截图时，请把新截图追加在后面，保留历史图片的位置。替换旧图会使从该图起的缓存失效。CUDA 可单独处理图片后的长文本，多槽服务还可在预填分段之间推进其他请求。
-
-使用 `/v1/completions` 时，可从 `usage.prompt_tokens_details.cached_tokens` 查看实际复用的输入 token 数。流式请求加上 `"stream_options":{"include_usage":true}`，即可在 `[DONE]` 前收到 `choices` 为空数组的用量事件。
-
-查看响应或流中带 `finish_reason` 的事件里的 `fusionrt_diagnostics`。只有 `spec_proposed` 大于 0 才能确认草稿实际提出了候选。使用 `--draft-model` 时，查看 `draft_cached_tokens` 和 `draft_prefilled_tokens` 可区分草稿复用量与重算量。Vulkan 主模型即使命中前缀，独立草稿仍可能重算整个提示。耗时与 DFlash 2 窗口字段见[请求级前缀复用](docs/CLI_GUIDE.md#请求级前缀复用)。
-
-复测随机采样时，给 `run` 传 `--seed 42`，或在每个 HTTP 请求体中设置 `"seed": 42`。种子控制随机数序列。DFlash 2 自适应验证和 MoE 动态调度仍可能改变输出。详见[固定种子复测](docs/CLI_GUIDE.md#固定种子复测)。
-
-Clover 预览版 GGUF 默认走自回归解码。CUDA 的 `run` 或 `serve` 加 `--block-diffusion` 可启用块扩散。命令行分别报告预览、采样和回放耗时 `diffusion_preview_ms`、`diffusion_sampling_ms`、`diffusion_replay_ms`。比较耗时前请确认解码模式和采样参数相同。
+</details>
 
 ## 实测数据
 
-2026 年 12 月 24 日，Windows 11，RTX 5070 Ti Laptop 12 GB，驱动 621.47，Ryzen 9 8945HX，32 GB DDR5。同一台机器依次运行，每次一个请求。以下均为实际 **tok/s**，不按频率折算。预填指读入新词元，解码指生成词元。模型加载和离线转换不计入吞吐。
-
-FusionRT [c5cc238](https://github.com/losewayy/fusionrt/commit/c5cc23830355742aa587b5291fba310059a7de40) 对比开测时的 Windows 官方发布包：[llama.cpp b13683](https://github.com/ggml-org/llama.cpp/releases/tag/b13683)、[Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0)、[Strata v0.2.41](https://github.com/Niko1221/Strata/releases/tag/v0.2.41)（q4-lite 0.1.93）。[历史成绩](https://github.com/losewayy/fusionrt/blob/2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01/README.zh-CN.md#实测数据)和[回归基线](docs/BENCHMARK.md)仍固定在 2ad7e6c。本轮桌面显存占用不同，不能直接用新旧两张表判断回退。
-
-### Qwen4-35B-A3B：长输入与实际生成
+**Qwen4-35B-A3B，RTX 5070 Ti Laptop（12 GB）。** 前四行看读入新内容的速度，后三行看开启 DFlash 2 后的生成速度。256K 是窗口容量，生成测试开始时只输入了 19 到 98 个词元。
 
 ![四引擎预填和解码吞吐，按行比较](docs/benchmarks_qwen4_engines.svg)
+
+<details>
+<summary>四引擎详细成绩、ThinkingCap 与测试配置</summary>
+
+2026 年 12 月 24 日，Windows 11，RTX 5070 Ti Laptop 12 GB，驱动 621.47，Ryzen 9 8945HX，32 GB DDR5。同一台机器依次运行，每次一个请求。以下均为实际 **tok/s**，不按频率折算。预填指读入新词元，解码指生成词元。模型加载和离线转换不计入吞吐。
+
+FusionRT [c5cc238](https://github.com/losewayy/fusionrt/commit/c5cc23830355742aa587b5291fba310059a7de40) 对比开测时的 Windows 官方发布包：[llama.cpp b13683](https://github.com/ggml-org/llama.cpp/releases/tag/b13683)、[Basalt v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0)、[Strata v0.2.41](https://github.com/Niko1221/Strata/releases/tag/v0.2.41)（q4-lite 0.1.93）。[历史成绩](https://github.com/losewayy/fusionrt/blob/2ad7e6cb4436dbf4bef43d566fb9e5a1331c5d01/README.zh-CN.md#实测数据)和[回归基线](docs/BENCHMARK.zh-CN.md)仍固定在 2ad7e6c。本轮桌面显存占用不同，不能直接用新旧两张表判断回退。
 
 **预填**，窗口 262,144，列名为实际输入词元数。各档均无前缀复用，使用同类重复长文，前缀和切分方式略有差别。
 
@@ -105,18 +119,18 @@ FusionRT [c5cc238](https://github.com/losewayy/fusionrt/commit/c5cc23830355742aa
 
 最后一档实际输入为 FusionRT 和 llama.cpp 各 262,143，Basalt 262,110，Strata 262,108。JSON 内容正确时长度也可能不同。原版 RadixArk 首次触及 8,192 上限，改用 12,288 上限后完整生成 10,030 个词元，FusionRT GGUF 为 7,230，llama.cpp 手动分配缓存为 7,630。表中两种 HTTP 服务的 JSON 均逐项匹配 200 个对象。Basalt 和 Strata 这里只报告速度。
 
-<details>
-<summary>配置、调参和可比范围</summary>
+**引擎配置**
 
 - FusionRT：直接加载 RadixArk NVFP4、ThinkingCap NVFP4 或分片 UD-Q4_K_M，NVFP4 KV，CUDA Graph，弹性显存，全局专家调度，自适应 DFlash 2。原版与 GGUF 使用已有专家画像，ThinkingCap 不加载原版画像。
 - llama.cpp：同一份 UD-Q4_K_M，单槽，Flash Attention，直接 I/O，16K 手动启用 `--moe-cache-fit --moe-cache-cpu-share 0.95`。16K 的 DFlash 2 用 `-ncmoe 32 -b 1024 -ub 1024 -fitt 900`、Q8_0 KV、7 个草稿词元。实测小批次缓存命中 38.6%。另测普通解码和原生 MTP，避免把一种配置当成所有任务的最优解。
 - llama.cpp 256K：Q4_0 KV。预填用 `-ncmoe 32 -b 2048 -ub 2048 -fitt 690`，自动分配 295 MiB。生成用 `-ncmoe 34 -b 1024 -ub 512 --moe-cache-mib 768` 和 DFlash 2。对照组自动分配加 `-ub 1024` 未留出缓存，三项仅 43.6 / 96.2 / 36.7。16K 普通解码沿用 16K DFlash 2 的分配方式，去掉草稿；MTP 用 `-ncmoe 28 -b 2048 -ub 1024` 和 3 个草稿词元，自动分配未留出缓存。
 - Basalt：转换 RadixArk 权重，`basalt-bench -r 1`，NVFP4 KV，直接读取 PLE，DFlash 2。Strata：转换 UD-Q4_K_M，使用随包专家画像，直接读取 PLE，自动专家缓存，INT8 KV，4,096 词元分块，DFlash 2 配 `--spec 7`。设置 `STRATA_KV_AUTO_RESIDENT=0` 并用 `--kv-grow` 后，专家权重可常驻内存，部分锁页。自动将 KV 转到内存时，常驻专家还差 0.75 GiB。本地没有 Strata 要求的 Q8_0 MTP 配套权重。
-- 对话与写作温度 0.6，top-p 0.95，top-k 20，最多各 1,200 个词元，JSON 贪心生成。每项展示一次完整测量，输出长度可不同。两种服务器按首词元之后的生成量除以解码时间计算，其他工具采用引擎报告值。不同量化、缓存精度、采样实现和预处理会影响速度，表中数据仅代表列出的实测配置，不能用来判断答案质量。
+- 对话与写作温度 0.6，top-p 0.95，top-k 20，最多各 1,200 个词元，JSON 贪心生成。本组 FusionRT 另加 `--graph --adaptive-draft --dflash2-pin-graph`。每项展示一次完整测量，输出长度可不同。两种服务器按首词元之后的生成量除以解码时间计算，其他工具采用引擎报告值。不同量化、缓存精度、采样实现和预处理会影响速度，表中数据仅代表列出的实测配置，不能用来判断答案质量。
 
 </details>
 
-### FusionRT 短任务：CUDA 投机解码
+<details>
+<summary>FusionRT 短任务：CUDA 投机解码</summary>
 
 16K 窗口，最多生成 512 个词元。代码题为实现 C++ 环形缓冲区，随机代码采样温度 1.0，对话温度 0.6，均用 top-p 0.95、top-k 20。
 
@@ -131,7 +145,10 @@ FusionRT [c5cc238](https://github.com/losewayy/fusionrt/commit/c5cc23830355742aa
 
 Clover 预览版，32K 窗口：16K 预填 / 随机代码解码，FusionRT **2,916.9 / 93.8**，llama.cpp **1,176.4 / 76.5**（22 层专家放 CPU，缓存 1,800 MiB）。FusionRT 在同一代码题开块扩散只有 24.9，因此对比采用普通解码。
 
-### 14 套权重：短输入与连续生成
+</details>
+
+<details>
+<summary>14 套权重：短输入与连续生成</summary>
 
 每格为 **预填 512 / 解码 192**，各三次的均值。分别使用 `bench-model` 与 `llama-bench`，独立进程，无外部草稿。CUDA 下 FusionRT 请求开启图执行，llama.cpp 开启 Flash Attention。Vulkan 指定独显。短输入更容易受启动后首次搬运权重影响；这里的 llama-bench 也没有服务器的动态专家缓存选项。长输入与调优后的服务速度见上表。
 
@@ -139,8 +156,7 @@ Clover 预览版，32K 窗口：16K 预填 / 随机代码解码，FusionRT **2,9
 
 ![14 套权重的解码](docs/benchmarks_decode.svg)
 
-<details>
-<summary>精确数值和缺测说明</summary>
+**精确数值和缺测说明**
 
 | 权重 | FusionRT CUDA | llama.cpp CUDA | FusionRT Vulkan | llama.cpp Vulkan |
 | --- | ---: | ---: | ---: | ---: |
@@ -163,12 +179,22 @@ Clover 预览版，32K 窗口：16K 预填 / 随机代码解码，FusionRT **2,9
 
 </details>
 
+## 使用指南
+
+- [按后端和权重格式查模型支持情况](docs/MODEL_COMPATIBILITY.zh-CN.md)
+- [启动参数、显存分配、视觉输入与投机解码](docs/CLI_GUIDE.zh-CN.md)
+- [工具调用与多轮对话](docs/CLI_GUIDE.zh-CN.md#responses-多轮对话)
+- [并发请求与前缀缓存](docs/CLI_GUIDE.zh-CN.md#多槽调度与前缀复用)
+- [健康检查与流式错误](docs/CLI_GUIDE.zh-CN.md#健康检查与流式错误)
+- [查看缓存复用与草稿接受情况](docs/CLI_GUIDE.zh-CN.md#请求级前缀复用)
+- [独立 CUDA 算子库的非因果注意力接口](docs/NONCAUSAL_ATTENTION.zh-CN.md)
+- [复测性能与判断回退](docs/BENCHMARK.zh-CN.md)
+
 ## 相关项目
 
-- [inferpeak](https://github.com/losewayy/inferpeak) — 硬件带宽与算力画像工具，生成 `device_profile.<backend>.json`。
-- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — 基于 `fusionrt_ops` 的 ComfyUI GGUF 与 `NVFP4` 扩散扩展。
-- [webui](webui/README.md) — `fusionrt serve` 自带的实时仪表盘，无需另启服务。
-- [kernprobe](https://github.com/losewayy/kernprobe) — 差分 logits 校验与算子 Roofline 工具。
+- [inferpeak](https://github.com/losewayy/inferpeak/blob/main/README.zh-CN.md)，硬件带宽与算力画像工具，生成 `device_profile.<backend>.json`。
+- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT/blob/main/README.zh-CN.md)，基于 `fusionrt_ops` 的 ComfyUI GGUF 与 `NVFP4` 扩散扩展。
+- [kernprobe](https://github.com/losewayy/kernprobe/blob/main/README.zh-CN.md)，差分 logits 校验与算子 Roofline 工具。
 
 ## License
 
