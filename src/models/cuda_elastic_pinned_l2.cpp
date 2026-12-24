@@ -164,6 +164,7 @@ void ElasticPinnedL2::start(int device_id,
     last_seen_trim_epoch_ = budget_->trim_epoch.load(std::memory_order_acquire);
 
     map_size_ = total_gids;
+    packing_targets_.resize(total_gids);
     map_ = std::make_unique<std::atomic<int32_t>[]>(total_gids);
     for (size_t i = 0; i < total_gids; ++i) map_[i].store(-1, std::memory_order_relaxed);
 
@@ -267,6 +268,13 @@ void ElasticPinnedL2::install_spares(Slab spare_slab) {
 bool ElasticPinnedL2::launch(std::vector<PinL2Candidate> candidates, Slab* upgrade,
                              std::optional<ReplacementJob> replace) {
     const bool is_replace = replace.has_value();
+    // Upgrades and replacements modify existing slabs. A refill publishes
+    // only its own destinations, so unrelated evictions can still swap back.
+    std::fill(packing_targets_.begin(), packing_targets_.end(), upgrade || is_replace);
+    for (const auto& c : candidates) {
+        if (c.pl < 0 || c.pl >= num_layers_ || c.e < 0 || c.e >= E_) continue;
+        packing_targets_[static_cast<size_t>(c.pl) * E_ + c.e] = 1;
+    }
     target_slots_.store((upgrade || is_replace) ? ready_slots() : (ready_slots() + static_cast<int>(candidates.size())),
                         std::memory_order_release);
     budget_->workers.fetch_add(1);
@@ -358,10 +366,17 @@ void ElasticPinnedL2::release() {
     pinned_slots_cap_ = 0;
 }
 
-int32_t ElasticPinnedL2::acquire_swap_spare() noexcept {
-    if (!enabled() || packing()) return -1;
+int32_t ElasticPinnedL2::acquire_swap_spare(int32_t victim_gid) noexcept {
+    if (!enabled()) return -1;
     std::lock_guard lock(mu_);
     if (swap_free_slots_.empty()) return -1;
+    if (victim_gid >= 0) {
+        const auto gid = static_cast<size_t>(victim_gid);
+        if (gid >= map_size_ || (packing() && packing_targets_[gid]) ||
+            map_[gid].load(std::memory_order_acquire) >= 0) return -1;
+    } else if (packing()) {
+        return -1;
+    }
     const int32_t slot = swap_free_slots_.back();
     swap_free_slots_.pop_back();
     return slot;

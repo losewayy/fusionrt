@@ -1439,6 +1439,28 @@ static void test_elastic_two_tier_l2_and_swap_recycling() {
     };
 
     ElasticPinnedL2 l2;
+    // Keep a replica refill pending while the foreground rotates a different
+    // expert. Only the worker's destinations must be excluded from swap-back.
+    l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
+             pinned_cap, pinned_cap, share, budget);
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.has(0, 0) && !l2.has(0, kCandExperts - 1), "Expected a partial replica set");
+    l2.begin_foreground_prefill();
+    require(l2.refill(cands) && l2.packing(), "Expected a pending replica refill");
+    require(l2.acquire_swap_spare(kCandExperts - 1) < 0 && l2.acquire_swap_spare(0) < 0,
+            "Refill destinations and existing replicas must not be overwritten");
+    const auto spare = l2.acquire_swap_spare(kCandExperts);
+    require(spare >= 0, "Unrelated refill must not disable resident expert exchange");
+    for (size_t plane : {0u, 2u}) {
+        std::memcpy(l2.writable_ptr(spare, plane), bytes->data() + kCandExperts * unit_plane, unit_plane);
+    }
+    l2.commit_swap(0, kCandExperts, spare, 0, 0, l2.slot_of(0, 0));
+    l2.reclaim_quarantined_spares();
+    l2.end_foreground_prefill();
+    while (l2.packing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(l2.has(0, kCandExperts - 1), "Pending replica was lost");
+    require(l2.slot_of(0, kCandExperts) == spare && !l2.has(0, 0), "Refill clobbered swap-back");
+    l2.release();
     l2.start(0, kLayers, kExperts, unit_plane, 0, unit_plane, 0, {store}, cands,
              pinned_cap, total_cap, share, budget);
     require(l2.enabled(), "Two-tier fixture must start with a usable budget");

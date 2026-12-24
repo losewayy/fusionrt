@@ -892,13 +892,13 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
             layers[static_cast<size_t>(v_layer)].expert_to_l2_slot[static_cast<size_t>(v_exp)] = dst_l2;
             l2_to_expert[static_cast<size_t>(dst_l2)] = op.evict_expert;
             swap_inflight_evicts_.push_back(op.evict_expert);
-        } else if (readonly_cache && pinned_l2.active() && !pinned_l2.packing() &&
+        } else if (readonly_cache && pinned_l2.active() &&
                    !pinned_l2.has(v_layer, v_exp)) {
             const int32_t src_s = pinned_l2.slot_of(n_layer, n_exp);
             // A late H2D prefetch may outlive the step. Keep its source
             // mapped; the L1 promotion itself can still proceed normally.
             if (src_s >= 0 && src_s != prefetch_l2_lease.load(std::memory_order_acquire)) {
-                const int32_t dst_s = pinned_l2.acquire_swap_spare();
+                const int32_t dst_s = pinned_l2.acquire_swap_spare(op.evict_expert);
                 if (dst_s >= 0) {
                     src_l2 = src_s;
                     dst_l2 = dst_s;
@@ -2056,16 +2056,19 @@ void CudaMoePool::maintain_pinned_l2(cudaStream_t stream, bool after_prefill) {
 }
 
 void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream) {
-    if (!async_ring || !async_ring->ready()) {
-        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
+    const auto finish_rotations = [&] {
+        // Publish completed copies before recycling their source slots at
+        // this quiescent boundary. A late prefetch still owns its lease.
         on_layer_step_begin(-1, stream);
+        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
         maintain_pinned_l2(stream, false);
+    };
+    if (!async_ring || !async_ring->ready()) {
+        finish_rotations();
         return;
     }
     if (!async_step_in_flight) {
-        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
-        on_layer_step_begin(-1, stream);
-        maintain_pinned_l2(stream, false);
+        finish_rotations();
         return;
     }
     const auto status = sync_stream ? cudaStreamSynchronize(stream) : cudaSuccess;
@@ -2089,9 +2092,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
     }
     if (!any_fired) {
-        pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
-        on_layer_step_begin(-1, stream);
-        maintain_pinned_l2(stream, false);
+        finish_rotations();
         return;
     }
 
@@ -2197,9 +2198,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
     }
 
-    pinned_l2.reclaim_quarantined_spares(prefetch_l2_lease.load(std::memory_order_acquire));
-    on_layer_step_begin(-1, stream);
-    maintain_pinned_l2(stream, false);
+    finish_rotations();
 
     auto& dp = decode_step_prof();
     auto* counters = ctx.moe_route_counters;

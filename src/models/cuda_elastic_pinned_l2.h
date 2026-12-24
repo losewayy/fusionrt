@@ -498,7 +498,7 @@ public:
     // `dst_slot` stays unmapped while swap_stream D2H writes the evicted L1
     // expert; `src_slot` is quarantined on commit and only returned to the free
     // list at the next quiescent finish_async_step() when zero CPU workers run.
-    int32_t acquire_swap_spare() noexcept;
+    int32_t acquire_swap_spare(int32_t victim_gid = -1) noexcept;
     void release_unused_swap_spare(int32_t slot) noexcept;
     uint8_t* writable_ptr(int32_t slot, size_t plane) noexcept;
     void commit_swap(int victim_pl, int victim_e, int32_t dst_slot,
@@ -629,6 +629,8 @@ private:
 
     std::atomic<bool> active_{false};
     std::atomic<bool> packing_{false};
+    // Written and queried by the model thread only, immutable for each job.
+    std::vector<uint8_t> packing_targets_;
     std::atomic<int> foreground_busy_{0};
     std::atomic<int> foreground_prefill_busy_{0};
     std::atomic<int64_t> last_fg_io_ns_{0};
