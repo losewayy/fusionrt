@@ -1755,10 +1755,12 @@ __global__ void k_hc_up_pre_gated_mean_q8_a_packed_multi(
         for (int m = 0; m < MaxRows; ++m) {
             if (m < M) {
                 const int64_t g0 = static_cast<int64_t>(m) * 4;
-                const float t0 = s_sig[m][0][tid] * (read_res(g0 + 0) * __ldg(&input.inverse_rms[g0 + 0]) * n0);
-                const float t1 = s_sig[m][1][tid] * (read_res(g0 + 1) * __ldg(&input.inverse_rms[g0 + 1]) * n1);
-                const float t2 = s_sig[m][2][tid] * (read_res(g0 + 2) * __ldg(&input.inverse_rms[g0 + 2]) * n2);
-                const float t3 = s_sig[m][3][tid] * (read_res(g0 + 3) * __ldg(&input.inverse_rms[g0 + 3]) * n3);
+                // Scalar decode rounds each product before the warp shuffle.
+                // Prevent FMA contraction across that boundary in the packed path.
+                const float t0 = __fmul_rn(s_sig[m][0][tid], read_res(g0 + 0) * __ldg(&input.inverse_rms[g0 + 0]) * n0);
+                const float t1 = __fmul_rn(s_sig[m][1][tid], read_res(g0 + 1) * __ldg(&input.inverse_rms[g0 + 1]) * n1);
+                const float t2 = __fmul_rn(s_sig[m][2][tid], read_res(g0 + 2) * __ldg(&input.inverse_rms[g0 + 2]) * n2);
+                const float t3 = __fmul_rn(s_sig[m][3][tid], read_res(g0 + 3) * __ldg(&input.inverse_rms[g0 + 3]) * n3);
                 out[static_cast<int64_t>(m) * H + h_out] = ((t0 + t1) + (t2 + t3)) * 0.25f;
             }
         }

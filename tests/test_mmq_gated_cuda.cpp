@@ -7,6 +7,7 @@
 #include "../src/models/cuda_ir.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../src/cuda/epilogue/gated_residual.h"
 namespace fusionrt::test {
 namespace {
 
@@ -45,6 +46,31 @@ Tensor make_gated_weight(CudaContext& ctx, std::mt19937_64& rng, DType dtype, in
         }
     }
     return ctx.upload(host, false);
+}
+
+void check_hc_rounding(CudaContext& ctx) {
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    std::mt19937_64 rng(508);
+    constexpr int rows = 8, width = 128, rank = 256;
+    const auto w = make_gated_weight<BlockQ8_A>(ctx, rng, DType::Q8_A, 4 * width, rank);
+    const auto x = ctx.upload(rand_f32({rows, rank}, rng), false);
+    const auto res = ctx.upload(rand_f32({rows * 4, width}, rng), false);
+    const auto norm = ctx.upload(rand_f32({4, width}, rng), false);
+    const auto inv = ctx.upload(rand_f32({rows, 4}, rng), false);
+    auto q = ctx.scratch_arena().alloc_tensor({rows, rank}, DType::Q8_1);
+    auto y = ctx.scratch_arena().alloc_tensor({rows, width}, DType::F32);
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), rows, rank, 0.f, ctx.stream());
+    const cuda_ops::HcReadRows input{res.ptr<float>(), norm.ptr<float>(), inv.ptr<float>()};
+    cuda_ops::hc_up_gemv_q8_a(q.ptr(), w.ptr(), input, y.ptr<float>(), width, ctx.stream(), rows);
+    const auto batch = ctx.download(y);
+    for (int i = 0; i < rows; ++i) {
+        const cuda_ops::HcReadRows row{input.residual + i * 4 * width, input.norm, input.inverse_rms + i * 4};
+        cuda_ops::hc_up_gemv_q8_a(q.ptr<BlockQ8_1>() + i * (rank / 32), w.ptr(), row,
+                                   y.ptr<float>() + i * width, width, ctx.stream(), 1);
+    }
+    const auto scalar = ctx.download(y);
+    if (std::memcmp(batch.data<float>(), scalar.data<float>(), rows * width * sizeof(float)) != 0)
+        throw std::runtime_error("Packed HC product rounding diverged from single-row decode");
 }
 
 void check_gated_ir(CudaContext& ctx, std::mt19937_64& rng, const Tensor& gate, const Tensor& down,
@@ -247,6 +273,7 @@ void test_wave_d_gated_mmq(CudaContext& ctx) {
     const int crossover = ctx.mmq_crossover_m();
     ctx.set_mmq_crossover_m(4);
     std::mt19937_64 rng(502);
+    check_hc_rounding(ctx);
     check_repacked_q5(ctx, rng);
     check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 512, 2048);
     check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 1024, 1024);
