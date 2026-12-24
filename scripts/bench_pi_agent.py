@@ -94,6 +94,23 @@ def judge(events, work, expected):
             "answer_ok": all(s in answer.lower() for s in ("auth", "search", "export"))}
 
 
+def throughput(requests):
+    """Weight by actual work; don't average per-request speeds or count cache hits."""
+    def rate(rows, tokens, ms, first=0):
+        if any(r.get(tokens) is None or r.get(ms) is None for r in rows):
+            return None
+        count = sum(max(0, r[tokens] - first) for r in rows)
+        duration = sum(r[ms] for r in rows)
+        return round(1000 * count / duration, 2) if count and duration > 0 else None
+
+    return {
+        "initial_prefill_tok_s": rate(requests[:1], "prefilled_tokens", "prefill_ms"),
+        "incremental_prefill_tok_s": rate(requests[1:], "prefilled_tokens", "prefill_ms"),
+        # As in cuda_serve, the first token of each request belongs to prefill.
+        "decode_tok_s": rate(requests, "generated_tokens", "decode_ms", first=1),
+    }
+
+
 def run(port, rows, timeout):
     health = get(port, "/health")
     feed = get(port, "/v1/telemetry")
@@ -149,6 +166,7 @@ def run(port, rows, timeout):
                                   for i, r in enumerate(recent, start=1)))
     result["passed"] = (code == 0 and result["file_ok"] and result["workflow_ok"] and result["answer_ok"]
                         and result["telemetry_ok"])
+    result["throughput"] = throughput(recent) if result["telemetry_ok"] else None
     return result
 
 

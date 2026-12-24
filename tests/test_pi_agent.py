@@ -3,10 +3,23 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.bench_pi_agent import fixture, judge
+from scripts.bench_pi_agent import fixture, judge, throughput
 
 
 class PiTaskTest(unittest.TestCase):
+    def test_speed_separates_cached_turns_and_excludes_first_tokens(self):
+        rows = [
+            dict(prefilled_tokens=1000, prefill_ms=500, generated_tokens=11, decode_ms=100),
+            dict(prefilled_tokens=30, cached_tokens=1000, prefill_ms=150, generated_tokens=21, decode_ms=400),
+            dict(prefilled_tokens=10, cached_tokens=1051, prefill_ms=10, generated_tokens=1, decode_ms=0),
+        ]
+        self.assertEqual(throughput(rows), dict(initial_prefill_tok_s=2000,
+                                                incremental_prefill_tok_s=250, decode_tok_s=60))
+        self.assertIsNone(throughput(rows[:1])["incremental_prefill_tok_s"])
+        self.assertIsNone(throughput([rows[-1]])["decode_tok_s"])
+        del rows[1]["decode_ms"]
+        self.assertIsNone(throughput(rows)["decode_tok_s"])
+
     def test_history_is_reproducible(self):
         for rows in (6, 900, 3000):
             prompt, files, expected = fixture(rows)
