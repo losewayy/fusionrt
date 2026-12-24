@@ -1558,8 +1558,8 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
                 ServeBehaviorDefaults behavior) {
     if (!speculation.dflash2_checkpoint.empty())
         throw std::invalid_argument("DFlash2 speculative decoding requires CUDA");
-    if (model.num_slots() > 1) {
-        std::clog << "serve: --slots " << model.num_slots()
+    if (const int slots = model.vulkan_cache_info().slots; slots > 1) {
+        std::clog << "serve: --slots " << slots
                   << " requested on Vulkan; continuous batching requires CUDA, serializing requests on 1 scheduler slot\n";
     }
     const auto& cfg = model.config();

@@ -1372,7 +1372,11 @@ void CudaGraphExec::capture_while(cudaStream_t stream,
     cond_params.conditional.type = cudaGraphCondTypeWhile;
     cond_params.conditional.size = 1;
     cudaGraphNode_t while_node = nullptr;
+#if CUDART_VERSION >= 13000
     FUSIONRT_CUDA_CHECK(cudaGraphAddNode(&while_node, next.graph_, &init_node, nullptr, 1, &cond_params));
+#else
+    FUSIONRT_CUDA_CHECK(cudaGraphAddNode(&while_node, next.graph_, &init_node, 1, &cond_params));
+#endif
     cudaGraph_t body_graph = cond_params.conditional.phGraph_out[0];
 
     FUSIONRT_CUDA_CHECK(cudaStreamBeginCaptureToGraph(
