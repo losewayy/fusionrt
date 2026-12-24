@@ -15,7 +15,7 @@ size_t cuda_dense_prefill_floats_per_row(const DenseGQAConfig& d, std::span<cons
     int64_t dense_extra = std::max<int64_t>(3LL * d.intermediate_size, 4LL * q_w + 2LL * kv_w);
     if (d.mla.latent_rank > 0) {
         const int64_t heads = d.num_attention_heads;
-        dense_extra = std::max(dense_extra, q_w + d.mla.latent_width() + 2LL * d.mla.query_rank +
+        dense_extra = std::max(dense_extra, q_w + d.mla.latent_width() + int64_t{2} * d.mla.query_rank +
             heads * (d.mla.latent_width() + d.mla.latent_rank + d.mla.value_dim));
     }
     for (const auto& layer : layers) {

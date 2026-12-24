@@ -814,7 +814,7 @@ void CudaExecutor::execute_prefill_phase(CudaContext& ctx, const int32_t* token_
                           rec_sub * sizeof(float),
                           moe_sub * sizeof(float) + kBorrowedGroupedFloor,
                           moe_chunk_bytes});
-            const size_t need_scratch = detail::checked_align_up(carry_bytes + draft_bytes + sub_bytes + (16ULL << 20), size_t{256});
+            const size_t need_scratch = detail::checked_align_up(carry_bytes + draft_bytes + sub_bytes + (size_t{16} << 20), size_t{256});
             const int saved_checkpoint = checkpoint;
             const size_t saved_next_cp = next_checkpoint;
             if (lean_checkpoints && count <= target_rows) {
