@@ -121,6 +121,7 @@ inline std::optional<MoeBorrowLayout> plan_moe_borrow_layout(
         bool slot_align_tail = false;
     };
 
+    bool widest_first = false;
     for (int iter = 0; iter < 32; ++iter) {
         std::vector<Item> items;
         items.reserve(8);
@@ -139,8 +140,9 @@ inline std::optional<MoeBorrowLayout> plan_moe_borrow_layout(
             }
         }
         // Pack largest window planes first so wide down-projections get priority on deep banks.
-        std::ranges::stable_sort(win_items, [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
         items.insert(items.end(), win_items.begin(), win_items.end());
+        const auto first = widest_first ? items.begin() : items.end() - win_items.size();
+        std::stable_sort(first, items.end(), [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
 
         std::vector<std::array<size_t, 3>> cursor(n_pools);
         std::vector<size_t> pool_retained(n_pools);
@@ -226,7 +228,13 @@ inline std::optional<MoeBorrowLayout> plan_moe_borrow_layout(
             else candidate.windows[item.window][item.plane] = placed;
         }
 
-        if (!ok) return std::nullopt;
+        if (!ok) {
+            // Scratch can steal the only bank wide enough for an upload.
+            // Keep successful layouts unchanged; retry with the widest spans first.
+            if (widest_first || (!scratch_bytes && !aux_bytes)) return std::nullopt;
+            widest_first = true;
+            continue;
+        }
 
         auto next_need = cold_bytes_fn(std::span<const size_t>(pool_retained));
         bool converged = true;

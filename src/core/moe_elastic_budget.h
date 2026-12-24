@@ -41,8 +41,11 @@ struct DecodeMemoryWindow {
 
 // A planning floor protects prefill bandwidth. At decode time the hard
 // constraint is the prefix that cannot be recovered from host storage.
-constexpr int elastic_expert_floor(int minimum, int planned, int fixed, int host_begin, bool live_pressure) {
-    if (host_begin < 0) return minimum;
+constexpr int elastic_expert_floor(int minimum, int planned, int fixed, int host_begin, bool live_pressure,
+                                   bool complete_source = false) {
+    // The loader's page-retention hint is optional. Under real pressure a
+    // complete immutable source can also restore any unhinted slot.
+    if (host_begin < 0 && !(live_pressure && complete_source)) return minimum;
     return std::max({host_begin, fixed, live_pressure ? 0 : planned});
 }
 

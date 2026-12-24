@@ -1857,8 +1857,7 @@ void CudaSessionManager::balance_elastic_experts(CudaContext& ctx, std::span<Cud
                 if (!pool || !pool->has_elastic_vmm() || !pool->readonly_cache ||
                     pool->prefill_active || pool->prefetch_slots > 0) continue;
                 const size_t unit = pool->slot_weight_bytes();
-                const size_t floor_bytes = static_cast<size_t>(std::max(0, pool->min_l1_slots)) * unit;
-                if (pool->elastic_vram_bytes() <= floor_bytes) continue;
+                if (!pool->elastic_shrinkable_bytes(/*allocation_failed=*/true, pressure)) continue;
                 has_shrinkable = true;
                 size_t step = 0;
                 if (pool->vmm_gate && pool->vmm_gate->initialized()) {

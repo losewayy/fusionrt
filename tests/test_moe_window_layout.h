@@ -60,6 +60,10 @@ inline void check_moe_window_layout() {
             throw std::runtime_error("Decode residency sampling missed a strided page crossing or repeated after rollback");
     }
     static_assert(detail::elastic_expert_floor(1024, 850, 0, -1, true) == 1024);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, -1, false, true) == 1024);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, -1, true, true) == 0);
+    static_assert(detail::elastic_expert_floor(1024, 850, 128, -1, true, true) == 128);
+    static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, true, true) == 70);
     static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, false) == 850);
     static_assert(detail::elastic_expert_floor(1024, 850, 0, 70, true) == 70);
     static_assert(detail::elastic_expert_floor(1024, 850, 128, 70, true) == 128);
@@ -190,6 +194,17 @@ inline void check_moe_window_layout() {
         if (!plan || plan->windows[1][0].valid())
             throw std::runtime_error("Compact window unavailable or allocated a second upload");
         verify_borrow_layout(tight, *plan, 256, cold(plan->retained), 1);
+    }
+
+    {
+        // Both pools can hold scratch. Only the second can hold a full plane.
+        const std::array<detail::MoeBorrowPool, 2> mixed{{
+            {8, 3 * unit, stride}, {7, 6 * unit, {2 * unit, 2 * unit, 2 * unit}}}};
+        const auto cold = [&](std::span<const size_t>) -> Triple { return {10 * unit, 10 * unit, 10 * unit}; };
+        const auto plan = detail::plan_moe_borrow_layout(mixed, 6 * unit, 2 * unit, 256, cold, 1);
+        if (!plan || plan->scratch.pool != 0)
+            throw std::runtime_error("Narrow scratch stranded the only wide upload bank");
+        verify_borrow_layout(mixed, *plan, 256, cold(plan->retained), 1);
     }
 
     // 2. Single-pool unequal-stride (Clover IQ3_XXS/IQ3_XXS/IQ3_S): succeeds where plan_moe_windows rejects.

@@ -203,8 +203,13 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
 
 static int reclaim_floor(const CudaMoePool& pool, bool live_pressure) {
     const int host_begin = pool.disjoint_l2 || pool.prefetch ? -1 : pool.host_copy_begin;
+    const bool recoverable = live_pressure && host_begin < 0 && pool.readonly_cache &&
+        !pool.disjoint_l2 && !pool.prefetch && !pool.layers.empty() &&
+        std::ranges::all_of(pool.layers, [](const auto& ref) {
+            return ref.layer && ref.layer->expert_store;
+        });
     return detail::elastic_expert_floor(pool.min_l1_slots, pool.prefill_floor_slots,
-                                        pool.vmm_gate->config().fixed_cells, host_begin, live_pressure);
+                                        pool.vmm_gate->config().fixed_cells, host_begin, live_pressure, recoverable);
 }
 
 size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live_pressure) {
@@ -235,8 +240,7 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes, bool live
             clear_deferred_plan();
         }
     }
-    // Only use the extra band when the mapped loader retained a host copy.
-    // The prefix may have been retired after upload; do not evict that prefix.
+    // Respect the same recoverability floor used to advertise capacity.
     const int floor = reclaim_floor(*this, live_pressure);
     const int min_safe = std::max(floor, static_cast<int>(layers.size()));
     if (l1_slots <= min_safe) return freed_deferred;
