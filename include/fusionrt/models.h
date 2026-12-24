@@ -67,6 +67,7 @@ struct GenerationOptions {
     const BpeTokenizer* spec_tokenizer = nullptr;  // Enables lazy JSON/diff shadow SAM on BPE-shifted copies.
     std::string dflash2_checkpoint;   // Optional HF draft using this target's embedding and head.
     std::optional<bool> adaptive_draft = std::nullopt;  // Opt in for greedy DFlash 2 on partially offloaded MoE.
+    std::optional<bool> dflash2_pin_graph = std::nullopt;  // Pin segmented CUDA Graphs for all DFlash 2 widths (2..8).
     // New prompt rows only. Layer-major execution can report equivalent
     // rows in the unfinished chunk separately from fully committed rows.
     std::function<void(int cached, int completed, double partial)> on_prefill_progress;

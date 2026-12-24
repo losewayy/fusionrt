@@ -94,6 +94,7 @@ struct RealBenchMeasureOptions {
     bool report_token_ids = false;
     std::string dflash2_checkpoint;
     std::optional<bool> adaptive_draft = std::nullopt;
+    std::optional<bool> dflash2_pin_graph = std::nullopt;
     SamplingParams sampling = [] {
         SamplingParams p;
         p.temperature = 0.0f;

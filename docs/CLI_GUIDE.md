@@ -65,6 +65,7 @@ fusionrt serve --model /models/Swift-Qwen4-35B-A3B-mixed-NVFP4-FP8-PLE-NVFP4 --k
 | `--vk-device N` | `0` | 选择 Vulkan 设备编号 | 仅 `--backend vulkan` |
 | `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
 | `--dashboard-port` | 不额外监听 | 让 `serve` 在单独的本机端口提供只读仪表盘 | 需安装 `dashboard/`，选择与 API 不同的空闲端口 |
+| `--preset NAME` / `--preset-file PATH` | 不启用 | 从 `presets.json` 载入已保存参数并前置到命令行 | 默认依次查找 `FUSIONRT_PRESETS_FILE`、`./presets.json`、可执行文件目录、`~/.fusionrt/presets.json`。命令行后传参数覆盖预设；`fusionrt presets` 查看列表 |
 | `--max-seq N` | `4096` | 单条上下文最大长度上限 | 低于模型元数据 `context_length` 时启动日志会提示；跑 32K/256K 长上下文时按需调大并搭配压缩 KV |
 | `--slots N` | `1` | 请求的槽位数 | CUDA 可同时调度多个请求，Vulkan 用于多槽前缀缓存。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
@@ -419,7 +420,8 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
   - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
-  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：显式设为 `1` 时，配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph（默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
+  - `FUSIONRT_PRESETS_FILE`：覆盖默认 `presets.json` 查找路径。
+  - `FUSIONRT_DFLASH2_PIN_GRAPH=1`：环境变量兜底开关；优先使用 CLI 参数 `--dflash2-pin-graph` / `--no-dflash2-pin-graph`（配合 `--dflash2` 为全部 `2..8` 验证宽度启用分段 CUDA Graph，默认仅在自适应宽度启用或宽度为 `8` 时捕获）。
 
 #### 常用运行与调试环境变量
 

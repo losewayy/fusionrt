@@ -346,6 +346,7 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     gen.draft_model = options.draft_model;
     gen.dflash2_checkpoint = options.dflash2_checkpoint;
     gen.adaptive_draft = options.adaptive_draft;
+    gen.dflash2_pin_graph = options.dflash2_pin_graph;
     gen.draft_tokens = options.draft_tokens;
     gen.spec_p_min = options.spec_p_min;
     gen.auto_draft_tokens = options.auto_draft_tokens;

@@ -49,6 +49,7 @@ struct ServeSpeculation {
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     std::string dflash2_checkpoint;
     std::optional<bool> adaptive_draft = std::nullopt;
+    std::optional<bool> dflash2_pin_graph = std::nullopt;
 
     const char* mode() const {
         return !dflash2_checkpoint.empty() ? "dflash2" : mtp ? "mtp" : draft ? "draft" : ngram > 0 ? "ngram" : "none";
@@ -72,6 +73,7 @@ struct ServeSpeculation {
             options.spec_p_min = p_min;
             options.dflash2_checkpoint = dflash2_checkpoint;
             options.adaptive_draft = adaptive_draft;
+            options.dflash2_pin_graph = dflash2_pin_graph;
         }
         if (embeds.empty()) {
             options.spec_ngram = ngram;

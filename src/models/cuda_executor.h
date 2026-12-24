@@ -143,7 +143,7 @@ public:
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr, const Tensor* caller_logits = nullptr, DraftProvider* draft = nullptr,
                      bool adaptive_draft = false, const VerifyTopK* topk = nullptr,
-                     bool* freshly_captured = nullptr);
+                     bool* freshly_captured = nullptr, bool pin_dflash2_graph = false);
     // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
     bool replay_records_active(const Verify&) const;
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);

@@ -26,6 +26,7 @@
 #include "test_support.h"
 #include "test_adaptive_tier23.h"
 #include "../src/cli/auto_defaults.h"
+#include "../src/cli/presets.h"
 #include <future>
 #include <tuple>
 
@@ -1375,6 +1376,105 @@ void test_vulkan_q4k_int8() {
 }
 #endif
 
+void test_cli_presets() {
+    TestTempDirectory root("presets_test");
+    const auto presets_path = root.dir / "presets.json";
+    {
+        std::ofstream out(presets_path, std::ios::binary);
+        out << R"({
+  "qwen4": {
+    "command": "serve",
+    "description": "Qwen4 daily server",
+    "args": ["--model", "/models/qwen4", "--kv-dtype", "nvfp4", "--max-seq", "262144", "--port", "21493"]
+  },
+  "quick": ["--model", "/models/tiny.gguf", "--steps", "32"]
+})";
+    }
+    const auto catalog = cli::load_presets_file(cli::fs_path_to_utf8(presets_path));
+    require(catalog.entries.size() == 2 && catalog.entries[0].name == "quick" && catalog.entries[1].name == "qwen4",
+            "Preset catalog must load and sort array and object definitions");
+
+    // Expansion prepends preset args so trailing CLI flags override them.
+    std::string log_msg;
+    const std::vector<std::string> raw_override = {
+        "fusionrt", "serve", "--preset", "qwen4", "--preset-file", cli::fs_path_to_utf8(presets_path),
+        "--port", "8080", "--no-dflash2-pin-graph"
+    };
+    const auto expanded = cli::expand_preset_args(raw_override, &log_msg);
+    require(expanded.has_value() && expanded->size() == 13 &&
+            (*expanded)[0] == "fusionrt" && (*expanded)[1] == "serve" &&
+            (*expanded)[2] == "--model" && (*expanded)[9] == "21493" &&
+            (*expanded)[10] == "--port" && (*expanded)[11] == "8080" &&
+            (*expanded)[12] == "--no-dflash2-pin-graph" &&
+            log_msg.find("qwen4") != std::string::npos,
+            "Preset expansion must place preset args before CLI overrides");
+
+    // Discovery precedence: first matching directory wins.
+    const auto dir_a = root.dir / "dir_a";
+    const auto dir_b = root.dir / "dir_b";
+    std::filesystem::create_directories(dir_a);
+    std::filesystem::create_directories(dir_b);
+    {
+        std::ofstream out(dir_b / "presets.json", std::ios::binary);
+        out << R"({"only_b": ["--model", "/b"]})";
+    }
+    const std::vector<std::filesystem::path> dirs = {dir_a, dir_b};
+    const auto from_b = cli::expand_preset_args({"fusionrt", "run", "--preset", "only_b"}, nullptr, &dirs);
+    require(from_b.has_value() && from_b->size() == 4 && (*from_b)[3] == "/b",
+            "Preset discovery must fall through to later directories");
+    {
+        std::ofstream out(dir_a / "presets.json", std::ios::binary);
+        out << R"({"only_b": ["--model", "/a"]})";
+    }
+    const auto from_a = cli::expand_preset_args({"fusionrt", "run", "--preset", "only_b"}, nullptr, &dirs);
+    require(from_a.has_value() && from_a->size() == 4 && (*from_a)[3] == "/a",
+            "Earlier preset directory must take precedence");
+
+    // Command restriction enforcement and generate->run alias normalization.
+    bool rejected_cmd = false;
+    try {
+        (void)cli::expand_preset_args({"fusionrt", "run", "--preset", "qwen4", "--preset-file", cli::fs_path_to_utf8(presets_path)});
+    } catch (const std::invalid_argument&) {
+        rejected_cmd = true;
+    }
+    require(rejected_cmd, "Serve-restricted preset must reject run command");
+
+    // Nested --preset and unknown preset must fail loudly.
+    const auto nested_path = root.dir / "nested.json";
+    {
+        std::ofstream out(nested_path, std::ios::binary);
+        out << R"({"bad": ["--preset", "other"]})";
+    }
+    bool rejected_nested = false;
+    try {
+        (void)cli::load_presets_file(cli::fs_path_to_utf8(nested_path));
+    } catch (const std::invalid_argument&) {
+        rejected_nested = true;
+    }
+    require(rejected_nested, "Nested --preset inside preset args must be rejected");
+
+    bool rejected_unknown = false;
+    try {
+        (void)cli::expand_preset_args({"fusionrt", "serve", "--preset", "missing", "--preset-file", cli::fs_path_to_utf8(presets_path)});
+    } catch (const std::invalid_argument&) {
+        rejected_unknown = true;
+    }
+    require(rejected_unknown, "Unknown preset name must throw invalid_argument");
+
+    bool rejected_orphan_file = false;
+    try {
+        (void)cli::expand_preset_args({"fusionrt", "serve", "--preset-file", cli::fs_path_to_utf8(presets_path)});
+    } catch (const std::invalid_argument&) {
+        rejected_orphan_file = true;
+    }
+    require(rejected_orphan_file, "--preset-file without --preset must be rejected");
+
+    // No --preset leaves argv untouched.
+    require(!cli::expand_preset_args({"fusionrt", "serve", "--model", "/m"}).has_value(),
+            "Command without --preset must not expand");
+    std::cout << "  [PASS] CLI presets discovery, expansion, override ordering, and validation\n";
+}
+
 void test_wave1_inputs() {
     test_vision_row_limits();
     test_vision_prompt_count();
@@ -1382,6 +1482,7 @@ void test_wave1_inputs() {
     test_hf_tokenizer_pipelines();
     test_http_response_pipe_budget();
     test_profile_discovery();
+    test_cli_presets();
     test_auto_mmproj_identity();
     test_wave2_rc4_server_contracts();
     test_wave3_rc5_device_profile();

@@ -664,7 +664,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         DraftRouteHistory recent_routes;
         if (started_adaptive) route_counters.start(); // Also needed when the caller omitted GenerationStats.
         const char* pin_df2_env = std::getenv("FUSIONRT_DFLASH2_PIN_GRAPH");
-        const bool pin_df2_graph = pin_df2_env && pin_df2_env[0] == '1' && pin_df2_env[1] == '\0';
+        const bool pin_df2_env_on = pin_df2_env && pin_df2_env[0] == '1' && pin_df2_env[1] == '\0';
+        const bool pin_df2_graph = options.dflash2_pin_graph.value_or(pin_df2_env_on);
         VerificationGraphAdmission admission[9]{};
         bool pending_on_device = greedy, reset_decode_position = true;
         // Draft conditioning is committed immediately. Target recurrence
@@ -1065,7 +1066,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
-                             (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr, &verify_freshly_captured);
+                             (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr, &verify_freshly_captured,
+                             pin_df2_graph);
             if (spec_prof && width >= 1 && width <= 9) {
                 const double spec_verify_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - spec_verify_t0).count();

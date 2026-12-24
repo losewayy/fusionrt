@@ -9,6 +9,7 @@
 #include "fusionrt/vision.h"
 #include "cli_args.h"
 #include "auto_defaults.h"
+#include "presets.h"
 #include "../bench/real_bench.h"
 #include "../io/spec_corpus.h"
 #include "../server/agent.h"
@@ -103,7 +104,7 @@ void print_usage(std::string_view command = {}) {
                            "  [--pin-l2 auto|0|GiB|--no-pin-l2] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
-    const auto cuda_draft = "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
+    const auto cuda_draft = "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft] [--dflash2-pin-graph|--no-dflash2-pin-graph]\n"
                             "        DFlash 2 defaults to 7 proposals. Adaptive width is automatic for eligible partial MoE offload.\n"
                             "        [--mtp-draft-head auto|native|q4] (MTP only)\n";
     const auto vision_source = "  --mmproj accepts a GGUF projector or, on CUDA, a matching Safetensors vision directory.\n";
@@ -112,8 +113,9 @@ void print_usage(std::string_view command = {}) {
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
     const auto experimental_loop = "  [--experimental-loop-layers START:END[:REPEATS[:LAMBDA[:pin]]]] [experimental] (CUDA)\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
-        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl|eval-logits> [options]\n"
-        << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
+        << "\nUsage: fusionrt <info|presets|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl|eval-logits> [options]\n"
+        << "Use fusionrt <command> --help for details. generate is an alias for run.\n"
+        << "Any command accepts [--preset NAME [--preset-file PATH]] to prepend saved CLI options.\n";
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
         << "  [--ubatch N (CUDA prefill chunk limit)]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
@@ -162,6 +164,43 @@ void print_usage(std::string_view command = {}) {
         << experimental_loop
         << placement << vulkan << "  Dump raw FP32 logits and prefill/step/KV-reuse parity JSON for verification.\n";
     if (command == "info") std::cout << "fusionrt info\n";
+    if (show("presets")) std::cout << "fusionrt presets [--preset-file PATH]\n"
+        << "  List saved CLI presets from --preset-file, FUSIONRT_PRESETS_FILE, ./presets.json, <exe>/presets.json, or ~/.fusionrt/presets.json.\n";
+}
+
+int cmd_presets(int argc, char** argv) {
+    std::string preset_file;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--preset-file" && i + 1 < argc) {
+            if (!preset_file.empty()) throw std::invalid_argument("Duplicate --preset-file option");
+            preset_file = argv[++i];
+        } else {
+            throw std::invalid_argument("Unknown or incomplete presets option: " + arg);
+        }
+    }
+    if (preset_file.empty()) preset_file = cli::discover_default_presets_file(argv[0]);
+    if (preset_file.empty()) {
+        const auto hint = cli::default_user_presets_path();
+        std::cout << "No presets.json found (create "
+                  << (hint.empty() ? std::string("~/.fusionrt/presets.json") : hint)
+                  << " or pass --preset-file PATH).\n";
+        return 0;
+    }
+    const auto catalog = cli::load_presets_file(preset_file);
+    std::cout << "Presets from " << catalog.source_path << " (" << catalog.entries.size() << "):\n";
+    for (const auto& entry : catalog.entries) {
+        std::cout << "  " << entry.name;
+        if (!entry.command.empty()) std::cout << " [" << entry.command << "]";
+        if (!entry.description.empty()) std::cout << " - " << entry.description;
+        std::cout << "\n    args:";
+        for (const auto& token : entry.args) {
+            if (token.find(' ') != std::string::npos) std::cout << " \"" << token << '"';
+            else std::cout << ' ' << token;
+        }
+        std::cout << '\n';
+    }
+    return 0;
 }
 
 int cmd_info() {
@@ -263,6 +302,7 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     int mtp_draft_head = 1;  // 0=native, 1=auto, 2=q4
     std::string dflash2_checkpoint;
     std::optional<bool> adaptive_draft;
+    std::optional<bool> dflash2_pin_graph;
 
     bool parse_adaptive(std::string_view option) {
         if (option != "--adaptive-draft" && option != "--no-adaptive-draft") return false;
@@ -270,6 +310,12 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
         if (adaptive_draft && *adaptive_draft != enabled)
             throw std::invalid_argument("Conflicting adaptive draft flags");
         adaptive_draft = enabled;
+        return true;
+    }
+
+    bool parse_dflash2_pin_graph(std::string_view option) {
+        if (option != "--dflash2-pin-graph" && option != "--no-dflash2-pin-graph") return false;
+        dflash2_pin_graph = (option == "--dflash2-pin-graph");
         return true;
     }
 
@@ -314,6 +360,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
         if (ngram > 0 && no_ngram) throw std::invalid_argument("Cannot combine --spec-ngram and --no-spec-ngram");
         if (adaptive_draft.has_value() && dflash2_checkpoint.empty())
             throw std::invalid_argument("Adaptive draft flags require --dflash2");
+        if (dflash2_pin_graph.has_value() && dflash2_checkpoint.empty())
+            throw std::invalid_argument("--dflash2-pin-graph and --no-dflash2-pin-graph require --dflash2");
         if (!dflash2_checkpoint.empty()) {
             if (!has_target || !allow_dflash2 || cli::SpeculativeArgs::enabled() || ngram < 0 || p_min_set ||
                 draft_tokens <= 0)
@@ -1005,6 +1053,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             continue;
         }
         if (cmd == "serve" && speculative.parse_adaptive(arg)) continue;
+        if (cmd == "serve" && speculative.parse_dflash2_pin_graph(arg)) continue;
         if (cmd == "serve" && arg == "--spec-mtp") {
             speculative.mtp = true;
             continue;
@@ -1264,6 +1313,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             vk_spec.draft_tokens = speculative.proposal_limit();
             vk_spec.auto_draft_tokens = speculative.auto_draft_tokens();
             vk_spec.adaptive_draft = speculative.adaptive_draft;
+            vk_spec.dflash2_pin_graph = speculative.dflash2_pin_graph;
             vk_spec.p_min = speculative.p_min;
             serve_http(ctx, model, tokenizer, model_filename(path), host, port, vision.get(), preset_images,
                        vk_spec, {}, dashboard_port, behavior_defaults);
@@ -1468,7 +1518,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.proposal_limit(), speculative.mtp, speculative.p_min,
                 speculative.auto_draft_tokens(), speculative.load_corpus(tokenizer, model.config().vocab_size),
-                speculative.dflash2_checkpoint, speculative.adaptive_draft},
+                speculative.dflash2_checkpoint, speculative.adaptive_draft, speculative.dflash2_pin_graph},
                {}, block_diffusion, std::move(lifecycle));
     return 0;
 #endif
@@ -1739,6 +1789,7 @@ int cmd_bench_real(int argc, char** argv) {
         else if (a == "--output" && i + 1 < argc) output = argv[++i];
         else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
         else if (speculative.parse_adaptive(a)) continue;
+        else if (speculative.parse_dflash2_pin_graph(a)) continue;
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
@@ -1825,6 +1876,7 @@ int cmd_bench_real(int argc, char** argv) {
     measure.draft_model = draft.get();
     measure.dflash2_checkpoint = speculative.dflash2_checkpoint;
     measure.adaptive_draft = speculative.adaptive_draft;
+    measure.dflash2_pin_graph = speculative.dflash2_pin_graph;
     measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
@@ -2325,6 +2377,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--json" || a == "--json-grammar") json_grammar = true;
         else if (speculative.parse_adaptive(a)) continue;
+        else if (speculative.parse_dflash2_pin_graph(a)) continue;
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
@@ -2529,6 +2582,7 @@ int cmd_run(int argc, char** argv) {
         options.draft_model = draft.get();
         options.dflash2_checkpoint = speculative.dflash2_checkpoint;
         options.adaptive_draft = speculative.adaptive_draft;
+        options.dflash2_pin_graph = speculative.dflash2_pin_graph;
         options.draft_tokens = speculative.proposal_limit();
         options.auto_draft_tokens = speculative.auto_draft_tokens();
         options.inputs_embeds = prepared.inputs_embeds;
@@ -2844,6 +2898,23 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "info") return cmd_info();
+        if (cmd == "presets") return cmd_presets(argc, argv);
+        std::vector<std::string> expanded_args;
+        std::vector<char*> expanded_ptrs;
+        {
+            std::vector<std::string> raw_args;
+            raw_args.reserve(static_cast<size_t>(argc));
+            for (int i = 0; i < argc; ++i) raw_args.emplace_back(argv[i]);
+            std::string preset_log;
+            if (auto expanded = cli::expand_preset_args(raw_args, &preset_log)) {
+                if (!preset_log.empty()) std::clog << preset_log << '\n';
+                expanded_args = std::move(*expanded);
+                expanded_ptrs.reserve(expanded_args.size());
+                for (auto& s : expanded_args) expanded_ptrs.push_back(s.data());
+                argc = static_cast<int>(expanded_ptrs.size());
+                argv = expanded_ptrs.data();
+            }
+        }
         if (cmd == "run" || cmd == "generate") return cmd_run(argc, argv);
         if (cmd == "inspect" || cmd == "chat" || cmd == "serve") return cmd_daily(cmd, argc, argv);
         if (cmd == "bench-model") return cmd_bench_model(argc, argv);
