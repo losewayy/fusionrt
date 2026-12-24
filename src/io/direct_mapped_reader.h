@@ -477,11 +477,18 @@ public:
                     std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
             }
         };
-        // A shared prefill sweep may have just read these immutable bytes.
-        // Encoded sources have separate value/scale spans, so keep direct I/O.
-        if (reuse_resident && src.file_backed && !src.encode && !src.planar_concat && src.values &&
-            offset <= src.bytes && length <= src.bytes - offset &&
-            resident_pages({src.values + offset, length}, scratch.values_buf)) {
+        // A shared sweep may have just read both planes. Require the complete
+        // backing to be hot; sliced encoded transfers keep the direct path.
+        const auto resident = [&] {
+            if (!src.encode && !src.planar_concat)
+                return resident_pages({src.values + offset, length}, scratch.values_buf);
+            return !offset && length == src.bytes && src.values_bytes &&
+                (!src.scales || (src.scales_bytes &&
+                    resident_pages({src.scales, src.scales_bytes}, scratch.scales_buf))) &&
+                resident_pages({src.values, src.values_bytes}, scratch.values_buf);
+        };
+        if (reuse_resident && src.file_backed && src.values &&
+            offset <= src.bytes && length <= src.bytes - offset && resident()) {
             const auto t_enc = encode_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             src.pack(dst, offset, length);
             if (encode_ns) add_ns(encode_ns, t_enc);

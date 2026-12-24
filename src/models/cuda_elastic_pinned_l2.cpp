@@ -209,6 +209,10 @@ void ElasticPinnedL2::start(int device_id,
 }
 
 size_t ElasticPinnedL2::allocate_spares(size_t slots, size_t pins, size_t missing_cold) {
+    // Repartition only our own empty startup grant. Never displace live
+    // experts on refill, or turn complete cold coverage into partial coverage.
+    const bool partial = !resident_bytes_ && share_.can_rotate_partial(slots, pins, missing_cold);
+    if (partial) missing_cold = slots - share_.swap_wave;
     if (swap_spare_slab_.count || !share_.swap_slots(slots, pins, missing_cold)) return 0;
     std::lock_guard lock(budget_->allocation);
     const size_t unit = bytes_for_slots(1);
@@ -216,7 +220,7 @@ size_t ElasticPinnedL2::allocate_spares(size_t slots, size_t pins, size_t missin
     // Startup workers have disjoint grants but can see a smaller live
     // window. Keep every pool's outstanding cold share ahead of staging.
     const size_t debt = share_.all_cold - std::min(share_.all_cold, budget_->resident.load());
-    const size_t cold = std::max(missing_cold * unit, debt - std::min(debt, budget_->pending_pageable));
+    const size_t cold = partial ? 0 : std::max(missing_cold * unit, debt - std::min(debt, budget_->pending_pageable));
     const size_t free = avail - std::min(avail, floor_bytes_);
     if (free <= cold) return 0;
     const auto page = cuda_host_page_span(1);

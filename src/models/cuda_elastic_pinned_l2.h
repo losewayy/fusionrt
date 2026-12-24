@@ -62,6 +62,12 @@ struct PinL2Share {
         return {cold, tail + own, all_cold, all_tail + total, user_cap, swap_wave};
     }
 
+    // When cold coverage is already partial, keep a destination for each
+    // concurrent victim as long as a matching source wave still fits.
+    bool can_rotate_partial(size_t slots, size_t pins, size_t missing_cold) const noexcept {
+        return slots < missing_cold && swap_wave && pins >= swap_wave && slots / 2 >= swap_wave;
+    }
+
     // A promotion can evict at most one L1 expert. Preserve the full cold
     // complement first. Cold rows can use ordinary pages, but simultaneous
     // D2H copies each need a distinct pinned destination until completion.

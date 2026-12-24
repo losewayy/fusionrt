@@ -771,6 +771,9 @@ void unified_cost_planner_tests() {
         const PinL2Share first{3 * gib, gib, 4 * gib, 4 * gib, 6 * gib};
         const PinL2Share second{gib, 3 * gib, 4 * gib, 4 * gib, 6 * gib};
         const PinL2Share exchange{128, 32, 128, 32, 160, 9};
+        require(exchange.can_rotate_partial(18, 9, 128) && !exchange.can_rotate_partial(17, 9, 128) &&
+                !exchange.can_rotate_partial(127, 8, 128) && !exchange.can_rotate_partial(128, 128, 128) &&
+                !first.can_rotate_partial(127, 100, 128), "Partial exchange requires both sides of a full wave");
         require(exchange.swap_slots(128, 128, 128) == 0 && exchange.swap_slots(129, 129, 128) == 1 &&
                 exchange.swap_slots(131, 131, 128) == 3 && exchange.swap_slots(160, 160, 128) == 9 &&
                 exchange.swap_slots(160, 100, 128) == 9 && exchange.swap_slots(160, 0, 128) == 0 &&
@@ -1106,12 +1109,18 @@ void direct_io_l2_reader_and_parity() {
             src.pack(ref_out.data(), 0, out_bytes);
             require(direct_out == ref_out,
                     "Direct-IO NVFP4 encoded output must match PackedWeightSource::pack() bit-for-bit");
+#ifdef _WIN32
+            std::fill(direct_out.begin(), direct_out.end(), 0);
+            require(!reader.pack_source_or_fallback(src, direct_out.data(), 0, out_bytes, scratch, true),
+                    "Restore should reuse resident values and scales together");
+            require(direct_out == ref_out, "Resident encoded restore must preserve every byte");
+#endif
 
             // Also verify sliced block-boundary packing (used by CudaExpertCache staging slots).
             const size_t split_blocks = (out_bytes / block_bytes) / 3;
             const size_t split_off = split_blocks * block_bytes;
             std::vector<uint8_t> sliced_out(out_bytes, 0);
-            require(reader.pack_source(src, sliced_out.data(), 0, split_off, scratch) &&
+            require(reader.pack_source_or_fallback(src, sliced_out.data(), 0, split_off, scratch, true) &&
                     reader.pack_source(src, sliced_out.data() + split_off, split_off, out_bytes - split_off, scratch),
                     "Sliced Direct-IO NVFP4 pack_source must succeed across block boundaries");
             require(sliced_out == ref_out,
