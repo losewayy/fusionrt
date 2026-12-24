@@ -190,6 +190,10 @@ inline size_t retire_registered_readonly_views() noexcept {
     }
     return retired;
 }
+#else
+inline bool host_memory_healthy() noexcept {
+    return !under_pressure();
+}
 #endif
 
 // A low free-memory watermark includes clean, readily reclaimable mappings.
